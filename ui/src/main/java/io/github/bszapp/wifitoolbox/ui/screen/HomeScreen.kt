@@ -289,9 +289,9 @@ private fun InfoNumberCard(
 
 internal fun StartupMode?.displayName(): String = when (this) {
     StartupMode.SHIZUKU -> "Shizuku"
-    StartupMode.SHIZUKU_TERMINAL -> "Terminal"
+    StartupMode.SHIZUKU_TERMINAL -> "Terminal[Shizuku]"
     StartupMode.ROOT -> "Root"
-    StartupMode.OTHER -> "Other"
+    StartupMode.OTHER -> "Terminal[Custom]"
     null -> "未知"
 }
 

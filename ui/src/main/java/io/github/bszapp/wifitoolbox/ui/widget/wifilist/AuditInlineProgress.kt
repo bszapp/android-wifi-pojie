@@ -347,6 +347,12 @@ private fun WpsAuditInline(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
+                Text("PIN检测", style = MiuixTheme.textStyles.footnote1,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                record.window?.let { window ->
+                    Text(window, style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                }
                 Text(
                     record.stateLabel(),
                     style = MiuixTheme.textStyles.footnote1,

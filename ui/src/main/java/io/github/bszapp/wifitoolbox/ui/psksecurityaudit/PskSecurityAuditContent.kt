@@ -61,7 +61,8 @@ fun PskSecurityAuditSheets(model: PskSecurityAuditUiState) {
     val maxHeight = LocalConfiguration.current.screenHeightDp.dp * .8f
     SingleOverlayBottomSheet(
         show = form.show, title = when (form.page) {
-            PskSecurityAuditSheetPage.CONFIGURATION -> "弱密码检测运行行为"
+            PskSecurityAuditSheetPage.TYPE -> "创建漏洞检测任务"
+            PskSecurityAuditSheetPage.CONFIGURATION -> "漏洞检测运行行为"
             PskSecurityAuditSheetPage.DICTIONARIES -> "选择字典"
             PskSecurityAuditSheetPage.DETAIL -> "弱密码检测详情"
             PskSecurityAuditSheetPage.SAVED -> "已保存的网络"
@@ -81,12 +82,25 @@ fun PskSecurityAuditSheets(model: PskSecurityAuditUiState) {
                 contentPadding = PaddingValues(bottom = 8.dp)
             ) {
                 when (form.page) {
+                    PskSecurityAuditSheetPage.TYPE -> item {
+                        Text(form.ssid, style = MiuixTheme.textStyles.subtitle)
+                        Text("任务类型", style = MiuixTheme.textStyles.subtitle)
+                        Card(Modifier.fillMaxWidth()) {
+                            AuditChoice("弱密码检测", false, { model.selectTaskType(AuditRecordKind.DICTIONARY) }, "使用字典尝试网络密码")
+                            AuditChoice("PIN检测", false, { model.selectTaskType(AuditRecordKind.WPS) }, "检查WPS弱PIN和随机数缺陷")
+                        }
+                    }
                     PskSecurityAuditSheetPage.CONFIGURATION -> item {
-                        AuditConfiguration(
-                            form.config,
-                            model::changeConfig,
-                            availableInterfaces,
-                        )
+                        var kind by rememberSaveable { mutableStateOf(AuditRecordKind.DICTIONARY) }
+                        val pinConfig by model.wpsConfig.collectAsStateWithLifecycle()
+                        LegacyTabRow(listOf("弱密码检测", "PIN检测"), kind.ordinal,
+                            { kind = AuditRecordKind.entries[it] })
+                        if (kind == AuditRecordKind.DICTIONARY)
+                            AuditConfiguration(form.config, model::changeConfig, availableInterfaces)
+                        else {
+                            AuditInterfaceSelection(form.config, model::changeConfig, availableInterfaces)
+                            WpsAuditConfiguration(pinConfig, model::changeWpsConfig, availableInterfaces)
+                        }
                     }
 
                     PskSecurityAuditSheetPage.DICTIONARIES -> {
@@ -286,6 +300,7 @@ fun PskSecurityAuditSheets(model: PskSecurityAuditUiState) {
                     )
 
                     PskSecurityAuditSheetPage.CONFIGURATION -> Unit
+                    PskSecurityAuditSheetPage.TYPE -> Unit
                 }
             }
             Spacer(Modifier.height(safeBottom))
@@ -313,6 +328,26 @@ internal fun AuditDisclosure(title: String, detail: String) {
     AnimatedVisibility(expanded) {
         Text(detail, style = MiuixTheme.textStyles.footnote1,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+    }
+}
+
+@Composable
+internal fun AuditInterfaceSelection(config: PskSecurityAuditConfig, onChange: (PskSecurityAuditConfig) -> Unit,
+    availableInterfaces: List<String>) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("使用网卡（实验性）", style = MiuixTheme.textStyles.subtitle)
+                (listOf("wlan0") + availableInterfaces + config.selectedInterfaces).distinct().forEach { name ->
+                    AuditChoice(
+                        if (name in availableInterfaces) name else "$name（未发现）",
+                        name in config.selectedInterfaces,
+                        onClick = {
+                            val selected = if (name in config.selectedInterfaces) config.selectedInterfaces - name
+                                else config.selectedInterfaces + name
+                            onChange(config.copy(selectedInterfaces = selected))
+                        },
+                    )
+                }
+                AuditDisclosure("网卡多选（实验性）", "选中的可用网卡各运行一项尝试；全部取消时保持排队。未选wlan0时保持系统Wi-Fi连接。")
     }
 }
 
@@ -345,19 +380,7 @@ private fun AuditConfiguration(
                         onChange(config.copy(macChangeThreshold = it.toInt()))
                     }
                 }
-                Text("使用网卡（实验性）", style = MiuixTheme.textStyles.subtitle)
-                (listOf("wlan0") + availableInterfaces + config.selectedInterfaces).distinct().forEach { name ->
-                    AuditChoice(
-                        if (name in availableInterfaces) name else "$name（未发现）",
-                        name in config.selectedInterfaces,
-                        onClick = {
-                            val selected = if (name in config.selectedInterfaces) config.selectedInterfaces - name
-                                else config.selectedInterfaces + name
-                            onChange(config.copy(selectedInterfaces = selected))
-                        },
-                    )
-                }
-                AuditDisclosure("网卡多选（实验性）", "选中的可用网卡各运行一项尝试；全部取消时保持排队。未选wlan0时保持系统Wi-Fi连接。")
+                AuditInterfaceSelection(config, onChange, availableInterfaces)
             }
         }
         Text(
@@ -657,12 +680,14 @@ fun PskSecurityAuditTaskSheet(
     onDetailedLoggingChanged: (Boolean) -> Unit = {},
     onLogPanelChanged: (AuditLogPanelConfig) -> Unit = {},
     onClearLogPanel: () -> Unit = {},
+    pinDetailedLogging: Boolean = false,
+    onPinDetailedLoggingChanged: (Boolean) -> Unit = {},
 ) {
     var show by rememberSaveable(task?.snapshot?.taskId) { mutableStateOf(true) }
     val running = task?.snapshot?.state == TaskExecutionState.RUNNING
     val safeBottom = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()
     SingleOverlayBottomSheet(
-        show = show, title = "弱密码检测",
+        show = show, title = "漏洞检测",
         onDismissRequest = { show = false }, onDismissFinished = onDismiss
     ) {
         Column(
@@ -679,6 +704,10 @@ fun PskSecurityAuditTaskSheet(
                 },
                 style = MiuixTheme.textStyles.subtitle,
             )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("PIN详细日志", style = MiuixTheme.textStyles.footnote1)
+                Switch(checked = pinDetailedLogging, onCheckedChange = onPinDetailedLoggingChanged)
+            }
             AuditTaskLogView(
                 task = task,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -687,6 +716,7 @@ fun PskSecurityAuditTaskSheet(
                 detailedLogging = config.detailedLogging,
                 onDetailedLoggingChanged = onDetailedLoggingChanged,
                 onClearLogPanel = onClearLogPanel,
+                detailedLoggingLabel = "弱密码详细日志",
             )
             if (running) {
                 Button(
@@ -711,6 +741,7 @@ internal fun AuditTaskLogView(
     detailedLogging: Boolean? = null,
     onDetailedLoggingChanged: (Boolean) -> Unit = {},
     onClearLogPanel: () -> Unit = {},
+    detailedLoggingLabel: String = "详细日志",
 ) {
     val softWrap = logPanel.softWrap
     val autoScroll = logPanel.autoScroll
@@ -741,7 +772,7 @@ internal fun AuditTaskLogView(
             if (detailedLogging != null) {
                 Row(verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("详细日志", style = MiuixTheme.textStyles.footnote1)
+                    Text(detailedLoggingLabel, style = MiuixTheme.textStyles.footnote1)
                     Switch(
                         checked = detailedLogging,
                         onCheckedChange = onDetailedLoggingChanged,
@@ -802,7 +833,7 @@ fun PskSecurityAuditHistoryContent(
         topBar = {
             BlurredBar(backdrop) {
                 TopAppBar(
-                    title = "弱密码检测历史",
+                    title = "漏洞检测历史",
                     color = if (backdrop != null) Color.Transparent else MiuixTheme.colorScheme.surface,
                     navigationIcon = {
                         IconButton(onClick = { navigator.pop() }) {
@@ -834,7 +865,7 @@ fun PskSecurityAuditHistoryContent(
                 ),
                 verticalArrangement = Arrangement.spacedBy(8.dp), overscrollEffect = null
             ) {
-                if (sorted.isEmpty()) item { Text("暂无弱密码检测历史") }
+                if (sorted.isEmpty()) item { Text("暂无漏洞检测历史") }
                 items(
                     sorted,
                     key = { if (it is AuditHistoryRecord.Dictionary) "dictionary-${it.ssid}" else "wps-${it.id}" }) { record ->
@@ -846,7 +877,7 @@ fun PskSecurityAuditHistoryContent(
                                 }
                             }) {
                             Text(record.ssid.ifEmpty { "隐藏网络" }, style = MiuixTheme.textStyles.subtitle)
-                            Text(if (record.kind == AuditRecordKind.WPS) "PIN漏洞检测" else "密码弱密码检测",
+                            Text(if (record.kind == AuditRecordKind.WPS) "PIN检测" else "弱密码检测",
                                 style = MiuixTheme.textStyles.footnote1)
                             Text(record.historySummary(), style = MiuixTheme.textStyles.body2)
                             Text(timestamp(record.updatedAt), style = MiuixTheme.textStyles.footnote1,

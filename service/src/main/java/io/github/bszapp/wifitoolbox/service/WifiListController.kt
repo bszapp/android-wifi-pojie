@@ -291,8 +291,10 @@ internal class WifiListController(
             monitorCapturePlan = MonitorCapturePlan.Stopped
             monitorCaptureChangeActive = false
             monitorFrequencyChange = null
-            monitorModeController.start()
-            monitorScanner.initialize().get(SCAN_START_CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            val statisticsReady = monitorModeController.start()
+            val scannerReady = monitorScanner.initialize()
+            statisticsReady.get(SCAN_START_CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            scannerReady.get(SCAN_START_CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             publishModeState(modeState.copy(
                 monitorStatistics = monitorModeController.statisticsHeader(),
                 availableChannels = monitorScanner.availableChannels(),

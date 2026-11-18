@@ -7,6 +7,7 @@ import android.system.OsConstants
 import android.system.ErrnoException
 import android.util.Base64
 import android.util.Log
+import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChange
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChannel
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCaptureClearProgress
@@ -17,8 +18,11 @@ import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorDevice
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorDeviceProtocol
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorDecryptionStatus
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationDetailPage
+import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationChannel
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationRange
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationPage
+import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationRecord
+import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationSearchHit
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationSearchPage
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorDeviceRealtime
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorDisconnectionRecord
@@ -42,8 +46,12 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Service 侧拥有监听模式的录制终端、统计终端、FIFO 和 pcap 文件状态。 */
@@ -86,7 +94,10 @@ internal class MonitorModeController(
     private var mirrorGeneration = 0L
     private var activeMirror = CaptureMirror()
     private var preparedMirror = CaptureMirror()
-    private var communicationStore: MonitorCommunicationStore? = null
+    private var communicationEpoch: Long? = null
+    private var latestCommunicationId = 0L
+    private val communicationRequests = mutableMapOf<String, CompletableFuture<JSONObject>>()
+    private val communicationSummaries = mutableMapOf<Pair<String, String>, CommunicationSummary>()
     private val changes get() = activeMirror.changes
     private val activeHandshakes get() = activeMirror.activeHandshakes
     private val handshakeArtifacts get() = activeMirror.handshakeArtifacts
@@ -145,8 +156,9 @@ internal class MonitorModeController(
             mirrorGeneration++
             activeMirror = CaptureMirror()
             preparedMirror = CaptureMirror()
-            communicationStore?.close()
-            communicationStore = MonitorCommunicationStore(File(pipes.directory, "communications")).also { it.reset() }
+            communicationEpoch = null
+            latestCommunicationId = 0L
+            communicationSummaries.clear()
             captureFile = capture
             captureParts = if (resumeCapture) previousParts else listOf(capture)
             nonHandshakeBytes = 0L
@@ -240,15 +252,16 @@ internal class MonitorModeController(
                 clearing = false
                 activeMirror = CaptureMirror()
                 preparedMirror = CaptureMirror()
-                communicationStore?.close()
-                communicationStore = null
+                communicationEpoch = null
+                latestCommunicationId = 0L
+                communicationSummaries.clear()
                 captureParts = emptyList()
                 nonHandshakeBytes = 0L
                 clearProgress = null
             }
         }
 
-        publishCommunicationChanges()
+        onCommunicationChanged(communicationRange(), longArrayOf())
         resources.pending.forEach { it.completeExceptionally(IOException("监听模式已停止")) }
         runCatching { resources.eventInput?.close() }
         runCatching { resources.commandWriter?.close() }
@@ -327,7 +340,7 @@ internal class MonitorModeController(
         }
     }
 
-    private fun sendCommand(command: JSONObject) {
+    private fun sendCommand(command: JSONObject, expectedGeneration: Long? = null) {
         val started = SystemClock.elapsedRealtime()
         val type = command.optString("type")
         val session = diagnosticSession?.generation
@@ -336,11 +349,12 @@ internal class MonitorModeController(
             "requestId=${command.opt("requestId")}")
         val writer = synchronized(lock) {
             check(statisticsTerminalId != null && !stopping) { "监听统计进程已退出" }
+            check(expectedGeneration == null || generation == expectedGeneration) { "监听统计会话已结束" }
             commandWriter ?: error("监听命令通道尚未连接")
         }
         try {
-            val bytes = (command.toString() + "\n").toByteArray(Charsets.UTF_8)
-            require(bytes.size <= 4096) { "监听命令超过 FIFO 原子写入上限" }
+            val bytes = commandBytes(command)
+            require(bytes.size <= COMMAND_FIFO_MAX_BYTES) { "监听命令超过 FIFO 原子写入上限" }
             synchronized(writer) { writer.write(bytes) }
             Log.d(TAG, "[MonitorDiagnostic] commandSendEnd session=$session type=$type elapsedMs=${SystemClock.elapsedRealtime() - started}")
         } catch (error: Throwable) {
@@ -349,6 +363,8 @@ internal class MonitorModeController(
             throw error
         }
     }
+
+    private fun commandBytes(command: JSONObject) = (command.toString() + "\n").toByteArray(Charsets.UTF_8)
 
     /** 凭据只走 FIFO。短暂满管道允许重试，旧会话不得向新会话写入。 */
     private fun sendCredential(command: JSONObject, session: Long) {
@@ -415,55 +431,131 @@ internal class MonitorModeController(
         }
     }
 
-    fun communicationRange(): MonitorCommunicationRange = synchronized(lock) {
-        communicationStore?.range(mirrorGeneration) ?: MonitorCommunicationRange(mirrorGeneration, 1, 0)
-    }
+    fun communicationRange(): MonitorCommunicationRange = synchronized(lock) { communicationRangeLocked() }
 
-    fun communicationRecords(session: Long, ranges: LongArray, keyword: String): MonitorCommunicationPage = synchronized(lock) {
-        if (session != mirrorGeneration || stopping || communicationStore == null)
-            MonitorCommunicationPage(communicationRange(), longArrayOf(), emptyList(), keyword)
-        else requireNotNull(communicationStore).records(session, ranges, keyword)
-    }
+    private fun communicationRangeLocked() = MonitorCommunicationRange(mirrorGeneration, 1L, latestCommunicationId)
 
-    fun searchCommunications(session: Long, keyword: String, after: Long, through: Long): MonitorCommunicationSearchPage = synchronized(lock) {
-        if (session != mirrorGeneration || stopping || communicationStore == null)
-            MonitorCommunicationSearchPage(mirrorGeneration, keyword, through, through, emptyList())
-        else requireNotNull(communicationStore).search(session, keyword, after, through)
-    }
-
-    private fun publishCommunicationChanges() {
-        val notification = synchronized(lock) {
-            communicationRange() to (communicationStore?.takeUpdatedIds() ?: longArrayOf())
-        }
-        onCommunicationChanged(notification.first, notification.second)
-    }
-
-    fun communicationDetail(session: Long, bssid: String, mac: String, id: String, cursor: Long, channel: String): MonitorCommunicationDetailPage = synchronized(lock) {
-        check(session == mirrorGeneration && !stopping) { "抓包数据已重置" }
-        requireNotNull(communicationStore).detail(session, bssid, mac, id, cursor,
-            io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationChannel.valueOf(channel))
-    }
-
-    private fun handleCommunication(event: JSONObject, session: Long, mirror: CaptureMirror) {
-        synchronized(lock) {
-            if (generation != session || stopping || mirror !== activeMirror) return
-            val store = requireNotNull(communicationStore)
-            if (event.getString("type") == "communication") store.record(event)
-            else store.append(event, Base64.decode(event.getString("data"), Base64.NO_WRAP))
-            val bssid = event.getString("bssid")
-            val mac = event.getString("deviceMac")
-            val point = mirror.accessPoints[bssid]
-            val device = point?.devices?.get(mac)
-            if (point != null && device != null) {
-                store.identity(bssid, mac, point.ssid, device.name)
-                val (count, revision) = store.summary(bssid, mac)
-                val updated = device.copy(communicationCount = count, communicationRevision = revision,
-                    parsedCommunicationCount = store.parsedCount(bssid, mac))
-                point.devices[mac] = updated
-                mirror.changes.put("device:$bssid:$mac", MonitorChange.Device(bssid, updated))
+    fun communicationRecords(session: Long, ranges: LongArray, keyword: String): MonitorCommunicationPage {
+        require(ranges.size in 2..200 && ranges.size % 2 == 0 && keyword.length <= 512)
+        val requested = linkedSetOf<Long>()
+        for (index in ranges.indices step 2) {
+            val from = ranges[index]
+            val to = ranges[index + 1]
+            require(from > 0L && to >= from && to - from < 100)
+            for (id in from..to) {
+                requested.add(id)
+                require(requested.size <= 100)
             }
         }
-        scheduleStatisticsPublish(session)
+        val result = queryCommunications(session, "records", JSONObject()
+            .put("ids", JSONArray(requested)).put("keyword", keyword))
+            ?: return MonitorCommunicationPage(communicationRange(), longArrayOf(), emptyList(), keyword)
+        val range = MonitorCommunicationRange(session, 1L, result.getLong("latestId"))
+        val entries = result.getJSONArray("entries")
+        val records = ArrayList<MonitorCommunicationRecord>()
+        val processed = ArrayList<Long>()
+        var bytes = PagedDataTransport.bytes(MonitorCommunicationPage(range, longArrayOf(), emptyList(), keyword)).size
+        for (index in 0 until entries.length()) {
+            val entry = entries.getJSONObject(index)
+            val record = entry.optJSONObject("record")?.let(::monitorCommunicationRecord)
+            val size = 16 + (record?.let(PagedDataTransport::bytes)?.size ?: 0)
+            if (bytes + size > PagedDataTransport.MAX_PAGE_BYTES && processed.isNotEmpty()) break
+            require(bytes + size <= PagedDataTransport.MAX_PAGE_BYTES) { "单条通信元数据超出传输预算" }
+            bytes += size
+            processed.add(entry.getLong("id"))
+            if (record != null) records.add(record)
+        }
+        return MonitorCommunicationPage(range, processed.toLongArray(), records, keyword)
+    }
+
+    fun searchCommunications(session: Long, keyword: String, after: Long, through: Long): MonitorCommunicationSearchPage {
+        require(keyword.length in 1..512 && after >= 0L && through >= after)
+        val result = queryCommunications(session, "search", JSONObject()
+            .put("keyword", keyword).put("after", after).put("through", through))
+            ?: return MonitorCommunicationSearchPage(communicationRange().sessionGeneration, keyword, through, through, emptyList())
+        val hits = result.getJSONArray("hits")
+        return MonitorCommunicationSearchPage(session, keyword, result.getLong("nextId"), through, List(hits.length()) { index ->
+            val hit = hits.getJSONArray(index)
+            MonitorCommunicationSearchHit(hit.getLong(0), hit.getLong(1))
+        })
+    }
+
+    fun communicationDetail(session: Long, bssid: String, mac: String, id: String, cursor: Long, channel: String): MonitorCommunicationDetailPage {
+        val recordId = id.toLong()
+        require(recordId > 0L && cursor >= 0L)
+        val detailChannel = MonitorCommunicationChannel.valueOf(channel)
+        val result = queryCommunications(session, "detail", JSONObject().put("bssid", bssid)
+            .put("mac", mac).put("id", recordId).put("cursor", cursor).put("channel", detailChannel.name))
+            ?: error("抓包数据已重置")
+        val record = monitorCommunicationRecord(result.getJSONObject("record"))
+        return MonitorCommunicationDetailPage(session, id, cursor, result.getLong("previousCursor"),
+            result.getLong("nextCursor"), Base64.decode(result.getString("data"), Base64.NO_WRAP),
+            result.getLong("totalBytes"), record.complete, detailChannel, record, result.getLong("startLine"))
+    }
+
+    private fun queryCommunications(session: Long, operation: String, command: JSONObject): JSONObject? {
+        val requestId = UUID.randomUUID().toString()
+        val future = CompletableFuture<JSONObject>()
+        val (processGeneration, epoch) = synchronized(lock) {
+            if (session != mirrorGeneration || stopping) return null
+            val epoch = communicationEpoch ?: return null
+            check(statisticsTerminalId != null) { "监听统计进程已退出" }
+            communicationRequests[requestId] = future
+            generation to epoch
+        }
+        try {
+            command.put("type", "communicationQuery").put("operation", operation)
+                .put("requestId", requestId).put("epoch", epoch)
+            // 保留请求的前缀；剩余 ID 由 App 根据 processedIds 续拉。
+            command.optJSONArray("ids")?.let { ids ->
+                while (ids.length() > 1 && commandBytes(command).size > COMMAND_FIFO_MAX_BYTES) {
+                    ids.remove(ids.length() - 1)
+                }
+            }
+            sendCommand(command, processGeneration)
+            val response = future.get(10L, TimeUnit.SECONDS)
+            val current = synchronized(lock) {
+                generation == processGeneration && mirrorGeneration == session && !stopping && communicationEpoch == epoch
+            }
+            if (!current || response.getLong("epoch") != epoch) return null
+            if (response.has("error")) throw IOException(response.getString("error"))
+            return response.getJSONObject("result")
+        } catch (error: ExecutionException) {
+            throw IOException("通信查询中断", error.cause ?: error)
+        } catch (error: TimeoutException) {
+            throw IOException("等待监听脚本响应通信查询超时", error)
+        } finally {
+            synchronized(lock) { communicationRequests.remove(requestId) }
+        }
+    }
+
+    private fun handleCommunicationChanged(event: JSONObject, session: Long) {
+        val updates = event.getJSONArray("updatedIds")
+        val updatedIds = LongArray(updates.length()) { updates.getLong(it) }
+        val devices = event.getJSONArray("summaries")
+        val range = synchronized(lock) {
+            if (generation != session || stopping) return
+            val epoch = event.getLong("epoch")
+            if (communicationEpoch == null) communicationEpoch = epoch
+            if (communicationEpoch != epoch) return
+            latestCommunicationId = event.getLong("latestId")
+            for (index in 0 until devices.length()) {
+                val row = devices.getJSONArray(index)
+                val bssid = row.getString(0)
+                val mac = row.getString(1)
+                val summary = CommunicationSummary(row.getLong(2), row.getLong(3), row.getLong(4))
+                communicationSummaries[bssid to mac] = summary
+                val point = activeMirror.accessPoints[bssid] ?: continue
+                val device = point.devices[mac] ?: continue
+                val updated = device.copy(communicationCount = summary.count, communicationRevision = summary.revision,
+                    parsedCommunicationCount = summary.parsed)
+                point.devices[mac] = updated
+                changes.put("device:$bssid:$mac", MonitorChange.Device(bssid, updated))
+            }
+            communicationRangeLocked()
+        }
+        onCommunicationChanged(range, updatedIds)
+        if (devices.length() > 0) scheduleStatisticsPublish(session)
     }
 
     fun exportPcap(
@@ -719,7 +811,13 @@ internal class MonitorModeController(
         }
         when (event.optString("type")) {
             "credentialRequest" -> provideCredential(event, sessionGeneration)
-            "communication", "communicationPart" -> handleCommunication(event, sessionGeneration, mirror)
+            "communicationChanged" -> handleCommunicationChanged(event, sessionGeneration)
+            "communicationResult" -> {
+                val future = synchronized(lock) {
+                    communicationRequests[event.getString("requestId")].takeIf { generation == sessionGeneration && !stopping }
+                }
+                future?.complete(event)
+            }
             "health" -> {
                 diagnosticSession?.takeIf { it.generation == sessionGeneration }?.lastHealthAt = SystemClock.elapsedRealtime()
                 val mainStalled = event.getLong("mainAgeMillis") > HEALTH_TIMEOUT_MILLIS
@@ -729,7 +827,9 @@ internal class MonitorModeController(
                 if (mainStalled || copyStalled) throw IOException("监听工作线程无响应：解析=$mainStalled，复制=$copyStalled；现有抓包文件保留")
             }
             "ready" -> synchronized(lock) {
-                processReady?.takeIf { generation == sessionGeneration && !stopping }
+                if (generation != sessionGeneration || stopping) return
+                check(communicationEpoch != null) { "容器监听脚本不支持通信存储，请更新容器" }
+                processReady
             }?.complete(Unit)
             "captureState" -> {
                 val requestId = event.optLong("requestId", -1L)
@@ -767,7 +867,9 @@ internal class MonitorModeController(
             "captureReset" -> {
                 synchronized(lock) {
                     if (generation != sessionGeneration || stopping) return
-                    communicationStore?.reset(retainDhcpNames = event.getBoolean("retainPrepared"))
+                    communicationEpoch = event.getLong("communicationEpoch")
+                    latestCommunicationId = event.getLong("latestCommunicationId")
+                    communicationSummaries.clear()
                     if (event.getBoolean("retainPrepared")) {
                         activeMirror = preparedMirror.fork()
                         if (!event.isNull("addedSegment")) {
@@ -777,15 +879,6 @@ internal class MonitorModeController(
                         activeMirror = CaptureMirror()
                         preparedMirror = CaptureMirror()
                         captureParts = listOf(requireNotNull(captureFile))
-                    }
-                    activeMirror.accessPoints.forEach { (bssid, point) ->
-                        point.devices.toMap().forEach { (mac, device) ->
-                            val (count, revision) = communicationStore?.summary(bssid, mac) ?: (0L to 0L)
-                            val updated = device.copy(communicationCount = count, communicationRevision = revision,
-                                parsedCommunicationCount = communicationStore?.parsedCount(bssid, mac) ?: 0L)
-                            point.devices[mac] = updated
-                            activeMirror.changes.put("device:$bssid:$mac", MonitorChange.Device(bssid, updated))
-                        }
                     }
                     // 切换预备镜像；App 按新世代通过原有分页接口同步。
                     mirrorGeneration++
@@ -898,9 +991,7 @@ internal class MonitorModeController(
                     for (deviceIndex in 0 until devices.length()) {
                         val deviceJson = devices.getJSONObject(deviceIndex)
                         val mac = deviceJson.getString("mac")
-                        val (communicationCount, communicationRevision) =
-                            if (mirror === activeMirror) communicationStore?.summary(bssid, mac) ?: (0L to 0L)
-                            else 0L to 0L
+                        val communication = if (mirror === activeMirror) communicationSummaries[bssid to mac] else null
                         accessPoint.devices[mac] = MonitorDevice(
                             mac = mac,
                             name = if (deviceJson.isNull("name")) {
@@ -943,11 +1034,10 @@ internal class MonitorModeController(
                                 "loading" -> MonitorDecryptionStatus.LOADING
                                 else -> MonitorDecryptionStatus.PROTOCOL_UNKNOWN
                             },
-                            communicationCount = communicationCount,
-                            communicationRevision = communicationRevision,
-                            parsedCommunicationCount = if (mirror === activeMirror) communicationStore?.parsedCount(bssid, mac) ?: 0L else 0L,
+                            communicationCount = communication?.count ?: 0L,
+                            communicationRevision = communication?.revision ?: 0L,
+                            parsedCommunicationCount = communication?.parsed ?: 0L,
                         )
-                        if (mirror === activeMirror) communicationStore?.identity(bssid, mac, accessPoint.ssid, accessPoint.devices.getValue(mac).name)
                         changes.put("device:$bssid:$mac", MonitorChange.Device(bssid, accessPoint.devices.getValue(mac)))
                     }
                 }
@@ -1215,9 +1305,6 @@ internal class MonitorModeController(
         if (!record.canValidate) return
         mirror.changes.put("handshake:${key.bssid}:${key.deviceMac}:${key.handshakeId}",
             MonitorChange.Handshake(key.bssid, key.deviceMac, record))
-        if (mirror === activeMirror) {
-            communicationStore?.handshake(key.bssid, key.deviceMac, record)
-        }
     }
 
     private fun MutableAccessPoint.toMetadata() = MonitorAccessPoint(
@@ -1382,7 +1469,6 @@ internal class MonitorModeController(
                 statisticsSnapshotLocked()
             }
             snapshot?.let {
-                publishCommunicationChanges()
                 diagnosticSession?.apply { publishedHeaders.incrementAndGet(); lastPublishedAt = SystemClock.elapsedRealtime() }
                 onStatisticsChanged(it)
             }
@@ -1405,7 +1491,6 @@ internal class MonitorModeController(
             statisticsSnapshotLocked()
         }
         diagnosticSession?.apply { publishedHeaders.incrementAndGet(); lastPublishedAt = SystemClock.elapsedRealtime() }
-        publishCommunicationChanges()
         onStatisticsChanged(statistics)
     }
 
@@ -1423,10 +1508,11 @@ internal class MonitorModeController(
         }
     }
 
-    private fun takePendingCommandsLocked(): List<CompletableFuture<Unit>> =
-        (captureRequests.values.toList() + listOfNotNull(processReady)).also {
+    private fun takePendingCommandsLocked(): List<CompletableFuture<*>> =
+        (captureRequests.values.toList() + listOfNotNull(processReady) + communicationRequests.values).also {
             captureRequests.clear()
             requestedCaptureStates.clear()
+            communicationRequests.clear()
             processReady = null
         }
 
@@ -1482,8 +1568,10 @@ internal class MonitorModeController(
         val eventInput: FileInputStream?,
         val commandWriter: FileOutputStream?,
         val pipeFiles: PipeFiles?,
-        val pending: List<CompletableFuture<Unit>> = emptyList(),
+        val pending: List<CompletableFuture<*>> = emptyList(),
     )
+
+    private data class CommunicationSummary(val count: Long, val revision: Long, val parsed: Long)
 
     private data class PipeFiles(
         val directory: File,
@@ -1638,6 +1726,7 @@ internal class MonitorModeController(
         const val TAG = "MonitorModeController"
         const val CAPTURE_FILE_RELATIVE_PATH = "tmp/wlanlogs.pcap"
         const val PIPE_DIRECTORY_NAME = "wlantool-monitor"
+        const val COMMAND_FIFO_MAX_BYTES = 4096
         const val EXPORT_DIRECTORY_NAME = "exports"
         const val CONTAINER_EXPORT_DIRECTORY = "/tmp/wlantool-monitor/exports"
         const val PCAP_GLOBAL_HEADER_BYTES = 24

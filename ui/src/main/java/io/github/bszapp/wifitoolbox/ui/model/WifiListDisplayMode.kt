@@ -20,11 +20,11 @@ internal fun resolveWifiListDisplayMode(
     val running = currentTask?.takeIf { it.state == TaskExecutionState.RUNNING }
         ?: return WifiListDisplayMode(mode ?: WifiMode.NORMAL, submode, taskRunning = false)
     return when (running.request.payload) {
-        is TaskRequestPayload.PskSecurityAudit -> WifiListDisplayMode(
-            WifiMode.NORMAL, NormalWifiSubmode.PSK_SECURITY_AUDIT, taskRunning = true,
+        is TaskRequestPayload.SecurityAudit, is TaskRequestPayload.PskSecurityAudit -> WifiListDisplayMode(
+            WifiMode.NORMAL, NormalWifiSubmode.SECURITY_AUDIT, taskRunning = true,
         )
         is TaskRequestPayload.WpsSecurityAudit -> WifiListDisplayMode(
-            WifiMode.NORMAL, NormalWifiSubmode.WPS_SECURITY_AUDIT, taskRunning = true,
+            WifiMode.NORMAL, NormalWifiSubmode.SECURITY_AUDIT, taskRunning = true,
         )
         is TaskRequestPayload.ConnectWifi,
         is TaskRequestPayload.WpsPbc,

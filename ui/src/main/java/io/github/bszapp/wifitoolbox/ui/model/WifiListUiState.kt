@@ -26,7 +26,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-enum class NormalWifiSubmode { SCAN, PSK_SECURITY_AUDIT, WPS_SECURITY_AUDIT }
+enum class NormalWifiSubmode { SCAN, SECURITY_AUDIT }
 
 class WifiListUiState(
     private val controller: IAppController,

@@ -7,7 +7,8 @@ import kotlinx.parcelize.Parcelize
  * # PIN漏洞检测
  *
  * 评估弱 PIN、随机数缺陷（pixie dust）漏洞与本次批量 PIN 尝试的实际结果。
- * 一批网络占用一个通用任务；同一 SSID 在运行队列中只出现一次。
+ * PIN记录与弱密码记录归属同一个漏洞检测任务，共用排队与网卡窗口。
+ * 同一网络可创建不同类型的独立记录，各记录分别保存阶段和运行状态。
  *
  * ## 三阶段状态机
  *
@@ -76,7 +77,7 @@ data class WpsSecurityAuditConfig(
     /** 单网络握手次数上限，0 表示不限。达到上限只记录测试已结束，不推断防护结论。 */
     val maxAttemptsPerNetwork: Int = 0,
     val detailedLogging: Boolean = false,
-    /** 单会话使用的普通网卡；只有wlan0接管系统supplicant。 */
+    /** 旧版单网卡设置保留读取；新任务使用统一调度配置的selectedInterfaces。 */
     val interfaceName: String = "wlan0",
 ) : Parcelable
 
@@ -99,4 +100,6 @@ fun wpsAuditTargetKey(ssid: String, mac: String?): String =
 data class WpsSecurityAuditTaskInput(
     val config: WpsSecurityAuditConfig,
     val targets: List<WpsSecurityAuditTarget>,
+    /** 与弱密码记录共用的网卡选择及调度配置。 */
+    val schedulerConfig: PskSecurityAuditConfig = PskSecurityAuditConfig(),
 ) : Parcelable

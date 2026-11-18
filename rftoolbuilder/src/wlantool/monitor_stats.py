@@ -24,6 +24,7 @@ from scapy.layers.dns import DNS, DNSRR
 from scapy.layers.dot11 import Dot11, Dot11Elt, RadioTap
 from scapy.layers.eap import EAPOL
 from scapy.layers.inet import UDP
+from monitor_communication_store import MonitorCommunicationStore
 from monitor_diagnostics import interface_snapshot, process_snapshot
 from monitor_decrypt import CommunicationDecoder, CredentialStore, dhcp_device_name, eapol_security
 
@@ -1452,6 +1453,7 @@ def handoff_handshake_updates(
                 )
                 record["transferredHc22000"] = hc22000
 
+            event_writer.record_handshake(handshake_event_metadata(record, hc22000), hc22000)
             if record["status"] != "inProgress":
                 event_writer.write(
                     {
@@ -2122,12 +2124,27 @@ class CaptureAnalysis:
 
 
 class AnalysisEventWriter:
-    def __init__(self, writer, source):
+    def __init__(self, writer, source, communication_store=None):
         self.writer = writer
         self.source = source
+        self.communication_store = communication_store
 
     def write(self, event):
+        if event["type"] == "communication":
+            if self.communication_store is not None:
+                self.communication_store.record(event)
+            return
+        if event["type"] == "communicationPart":
+            if self.communication_store is not None:
+                self.communication_store.append(event)
+            return
+        if event["type"] == "statistics" and self.communication_store is not None:
+            self.communication_store.update_identities(event["accessPointUpdates"])
         self.writer.write(dict(event, source=self.source))
+
+    def record_handshake(self, metadata, validation):
+        if self.communication_store is not None:
+            self.communication_store.handshake(metadata, validation)
 
 
 class CaptureFiles:
@@ -2354,6 +2371,7 @@ def command_loop(
     allowed_directory,
     event_writer,
     commands,
+    communication_queries,
 ):
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="monitor-commands")
     DIAGNOSTICS.phase("commands", "openCommandFifo")
@@ -2382,6 +2400,12 @@ def command_loop(
                 elif command_type in ("capture", "clear"):
                     commands.put(command)
                     diagnostic("commandQueued", type=command_type, queued=commands.qsize())
+                elif command_type == "communicationQuery":
+                    try:
+                        communication_queries.put_nowait(command)
+                    except queue.Full:
+                        event_writer.write(dict(type="communicationResult", requestId=command["requestId"],
+                                                epoch=command["epoch"], error="通信查询队列已满"))
                 else:
                     raise ValueError(f"未知监听模式命令: {command_type}")
             except Exception as error:
@@ -2404,12 +2428,14 @@ def main():
     reader = GrowingPcapReader(args.pcap)
     reader_lock = threading.Lock()
     commands = queue.Queue()
+    communication_queries = queue.Queue(maxsize=32)
     full = CaptureAnalysis()
     retained = CaptureAnalysis(decode_communications=False)
     next_publish = time.monotonic()
     pending_clear = None
     capture = None
     files = None
+    communication_store = None
     interface_diagnostics = None
     next_interface_diagnostics = 0.0
     main_progress_at = time.monotonic()
@@ -2457,7 +2483,9 @@ def main():
             diagnostic("eventFifoOpened", fifoId=os.path.basename(args.event_pipe))
             DIAGNOSTICS.phase("main", "prepareCapture")
             writer = EventWriter(event_pipe)
-            full_writer = AnalysisEventWriter(writer, "full")
+            communication_store = MonitorCommunicationStore(os.path.join(directory, "communications"))
+            communication_store.publish_changes(writer, initial=True)
+            full_writer = AnalysisEventWriter(writer, "full", communication_store)
             retained_writer = AnalysisEventWriter(writer, "retained")
             files = CaptureFiles(args.pcap, os.path.join(directory, "capture"))
             capture = CaptureSession(args.pcap, writer)
@@ -2471,7 +2499,7 @@ def main():
             writer.write({"type": "captureFiles", "paths": files.paths()})
             threading.Thread(target=command_loop,
                              args=(args.command_pipe, reader, reader_lock, files,
-                                   allowed_export_directory, writer, commands),
+                                   allowed_export_directory, writer, commands, communication_queries),
                              name="monitor-commands", daemon=True).start()
             # 故障恢复沿用历史 PCAP；按有界批次重建解析状态，不清空已录制文件。
             for part in files.segments:
@@ -2493,6 +2521,7 @@ def main():
                         full.publish(replay.global_header, full_writer, records[-1][5])
                         retain_delayed_names(full, retained, files, retained_writer)
                         retained.publish(replay.global_header, retained_writer, records[-1][5])
+                        communication_store.publish_changes(writer)
                 finally:
                     replay.close()
             recovering = bool(args.resume_part)
@@ -2501,6 +2530,9 @@ def main():
                 writer.write({"type": "ready"})
             while True:
                 main_progress_at = time.monotonic()
+                if not communication_queries.empty():
+                    DIAGNOSTICS.phase("main", "communicationQuery")
+                    communication_store.respond(communication_queries.get_nowait(), writer)
                 if pending_clear is None and not commands.empty():
                     command = commands.get()
                     diagnostic("commandExecuteBegin", type=command["type"],
@@ -2562,6 +2594,7 @@ def main():
                     if pending_clear is None:
                         full.publish(reader.global_header, full_writer, timestamp)
                         retain_delayed_names(full, retained, files, retained_writer)
+                        communication_store.publish_changes(writer)
                     DIAGNOSTICS.phase("main", "publishRetained")
                     retained.publish(reader.global_header, retained_writer, timestamp)
                     DIAGNOSTICS.phase("main", "flushRetained")
@@ -2576,6 +2609,7 @@ def main():
                 if ready:
                     command = pending_clear
                     pending_clear = None
+                    resetting_store = False
                     try:
                         diagnostic("clearSwitchBegin", handshakesOnly=command["handshakesOnly"],
                                    resume=command["resume"], readerOffset=reader.offset)
@@ -2587,8 +2621,9 @@ def main():
                             full.decoder.flush_details(full_writer, force=True)
                             next_full = retained.fork()
                             next_full.decode_communications = True
-                            # 服务保留了 DHCP 通信 ID，新通信不可复用这些 ID。
+                            # 已保留的通信和握手来源 ID 不能被新记录复用。
                             next_full.decoder.next_id = max(next_full.decoder.next_id, full.decoder.next_id)
+                            next_full.next_handshake_id = max(next_full.next_handshake_id, full.next_handshake_id)
                             next_retained = retained
                         else:
                             next_full = CaptureAnalysis()
@@ -2602,9 +2637,14 @@ def main():
                             capture.analyzed_offset = reader.offset
                         full = next_full
                         retained = next_retained
+                        resetting_store = True
+                        communication_store.reset(command["handshakesOnly"])
+                        resetting_store = False
                         DIAGNOSTICS.phase("main", "publishCaptureReset")
                         writer.write({"type": "captureReset", "retainPrepared": command["handshakesOnly"],
-                                      "addedSegment": added_segment})
+                                      "addedSegment": added_segment, "communicationEpoch": communication_store.epoch,
+                                      "latestCommunicationId": communication_store.latest})
+                        communication_store.publish_changes(writer, initial=True)
                         if command["resume"]:
                             DIAGNOSTICS.phase("main", "resumeCapture")
                             capture.start()
@@ -2615,6 +2655,8 @@ def main():
                         diagnostic("clearSwitchEnd", handshakesOnly=command["handshakesOnly"],
                                    resumed=capture.process is not None, readerOffset=reader.offset)
                     except Exception as error:
+                        if resetting_store:
+                            raise
                         diagnostic("clearSwitchFailed", errorType=type(error).__name__)
                         writer.write({"type": "commandFailed", "message": str(error),
                                       "requestId": command.get("requestId")})
@@ -2624,7 +2666,8 @@ def main():
                     has_backlog = reader.offset < os.path.getsize(args.pcap)
                 except FileNotFoundError:
                     has_backlog = False
-                if (has_backlog and records) or pending_clear is not None or not commands.empty():
+                if ((has_backlog and records) or pending_clear is not None or not commands.empty()
+                        or not communication_queries.empty()):
                     continue
                 DIAGNOSTICS.phase("main", "idle")
                 time.sleep(max(0, next_publish - time.monotonic()))
@@ -2636,6 +2679,8 @@ def main():
         DIAGNOSTICS.phase("main", "cleanupFiles")
         if files is not None:
             files.close()
+        if communication_store is not None:
+            communication_store.close()
         reader.close()
         DIAGNOSTICS.stop_event.set()
         diagnostic("analysisCleanupEnd")

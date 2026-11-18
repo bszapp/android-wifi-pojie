@@ -83,7 +83,7 @@ fun DefaultUI(
         if (openPskSecurityAudit) {
             navigator.backStack.clear()
             navigator.backStack.add(Route.Main)
-            viewModel.wifiList.selectSubmode(io.github.bszapp.wifitoolbox.ui.model.NormalWifiSubmode.PSK_SECURITY_AUDIT)
+            viewModel.wifiList.selectSubmode(io.github.bszapp.wifitoolbox.ui.model.NormalWifiSubmode.SECURITY_AUDIT)
         }
     }
 

@@ -7,6 +7,11 @@ import android.system.StructPollfd
 import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiStage
 import io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditConfig
 import io.github.bszapp.wifitoolbox.contract.task.TaskProgress
+import io.github.bszapp.wifitoolbox.contract.task.WpsCapturedNetwork
+import io.github.bszapp.wifitoolbox.contract.task.WpsHandshake
+import io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeProgress
+import io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeStage
+import io.github.bszapp.wifitoolbox.contract.task.WpsPacketDirection
 import io.github.bszapp.wifitoolbox.service.TerminalManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -32,6 +37,77 @@ internal class PskSecurityAuditNetworkCardWorker(
     }
 
     @Volatile private var session: Session? = null
+
+    /** 与密码尝试共用本张网卡的持久会话，结果确认清理后才交还窗口。 */
+    fun performPin(request: JSONObject, timeoutMillis: Long, context: TaskContext,
+        onProgress: (WpsHandshakeProgress) -> Unit): WpsFifoSession.Result {
+        context.ensureRunning()
+        val current = ensureSession(20_000, context)
+        check(current.activeRequestId == null) { "上一轮网卡尝试尚未清理" }
+        val requestId = UUID.randomUUID().toString()
+        current.activeRequestId = requestId
+        sendCommand(current, request.put("type", "run").put("taskType", "pin").put("requestId", requestId))
+        val submittedAt = android.os.SystemClock.elapsedRealtime()
+        var started: Long? = null
+        var cancelledAt: Long? = null
+        var timedOut = false
+        while (true) {
+            context.ensureRunning()
+            val now = android.os.SystemClock.elapsedRealtime()
+            val attemptStarted = started
+            if (!timedOut && (attemptStarted != null && now - attemptStarted >= timeoutMillis ||
+                    attemptStarted == null && now - submittedAt >= 30_000)) {
+                sendCommand(current, JSONObject().put("type", "cancel").put("requestId", requestId))
+                timedOut = true
+                cancelledAt = now
+            }
+            if (cancelledAt?.let { now - it >= 15_000 } == true) {
+                throw ConnectionCleanupException(IOException("PIN尝试超时后未确认清理"))
+            }
+            when (val event = current.events.poll(100, TimeUnit.MILLISECONDS)) {
+                null -> Unit
+                is Event.Pipe -> {
+                    val value = event.value
+                    when (value.optString("type")) {
+                        "wpsAttemptStarted" -> if (value.optString("requestId") == requestId)
+                            started = android.os.SystemClock.elapsedRealtime()
+                        "output", "wpsLog" -> if (value.optString("requestId") == requestId)
+                            context.log(value.optString("text"))
+                        "wpsProgress" -> if (value.optString("requestId") == requestId) {
+                            onProgress(WpsHandshakeProgress(
+                                WpsHandshakeStage.valueOf(value.getString("stage")),
+                                value.optString("packet").takeIf { it.isNotEmpty() },
+                                value.optString("direction").takeIf { it.isNotEmpty() }?.let(WpsPacketDirection::valueOf),
+                            ))
+                        }
+                        "result" -> if (value.optString("requestId") == requestId) {
+                            current.activeRequestId = null
+                            if (!value.optBoolean("cleanupCompleted"))
+                                throw ConnectionCleanupException(IOException("PIN尝试未完成本轮资源清理"))
+                            val network = value.optJSONObject("network")?.let {
+                                WpsCapturedNetwork(it.getString("ssid"), it.getString("mac"), it.getString("password"))
+                            }
+                            val failure = value.optJSONObject("failure")?.let {
+                                WpsFifoSession.Failure(it.optString("code"), it.optString("detail"), it.optInt("maxMMessage"))
+                            }
+                            val handshake = value.optJSONObject("handshake")?.let {
+                                WpsHandshake(it.optString("pke"), it.optString("pkr"), it.optString("eNonce"),
+                                    it.optString("authKey"), it.optString("eHash1"), it.optString("eHash2"), it.optString("essid"))
+                                    .takeIf(WpsHandshake::complete)
+                            }
+                            return WpsFifoSession.Result(network, value.optBoolean("success"), false,
+                                value.optBoolean("firstHalfValid"), value.optInt("maxMMessage"), failure,
+                                handshake, value.optString("message"), timedOut)
+                        }
+                        "error", "stopped" -> throw ConnectionCleanupException(
+                            IOException("PIN网卡会话异常：${value.optString("message")}"))
+                    }
+                }
+                is Event.Exit -> throw ConnectionCleanupException(IOException("PIN网卡会话退出：${event.code}"))
+                is Event.Failure -> throw ConnectionCleanupException(event.error)
+            }
+        }
+    }
 
     /** mac 由调度器按 MAC 策略在每次连接前决定；null 表示本轮使用设备原 MAC。 */
     fun performTaskLogic(
@@ -124,8 +200,8 @@ internal class PskSecurityAuditNetworkCardWorker(
                 when (event) {
                     null -> Unit
                     is Event.Pipe -> when (event.value.optString("type")) {
-                        "output" -> if (event.value.optString("requestId") == requestId) {
-                            logLine(event.value.optString("text"), context)
+                        "output", "wpsLog" -> if (event.value.optString("requestId") == requestId) {
+                            context.log(event.value.optString("text"))
                         }
                         "result" -> if (event.value.optString("requestId") == requestId) {
                             current.activeRequestId = null
@@ -294,7 +370,7 @@ internal class PskSecurityAuditNetworkCardWorker(
                     is Event.Pipe -> when (event.value.optString("type")) {
                         "output" -> receiveLine(event.value.optString("text"), context, ConnectionAttemptResult.ERROR)
                         "ready" -> {
-                            check(event.value.optInt("protocol") == 2) { "网卡脚本 FIFO 协议版本不匹配" }
+                            check(event.value.optInt("protocol") == 3) { "请更新容器系统以支持统一漏洞检测会话" }
                             context.log("弱密码检测网卡 FIFO 会话已就绪")
                             context.logAuditResult("${interfaceName}控制终端已启动")
                             return current
@@ -549,7 +625,7 @@ internal class PskSecurityAuditNetworkCardWorker(
     }
 
     private companion object {
-        const val SCRIPT_READY = "[*] Managed Wi-Fi diagnostic ready (protocol=2)"
+        const val SCRIPT_READY = "[*] Managed Wi-Fi diagnostic ready (protocol=3)"
         val LOG_PREFIXES = listOf("[*] ", "[-] ", "[+] ")
         val INTERFACE_NAME = Regex("[A-Za-z0-9_.-]{1,15}")
     }

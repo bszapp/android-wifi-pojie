@@ -76,6 +76,7 @@ import io.github.bszapp.wifitoolbox.contract.wifilist.connection
 import io.github.bszapp.wifitoolbox.contract.wifilist.hasData
 import io.github.bszapp.wifitoolbox.contract.wifilist.scanResults
 import io.github.bszapp.wifitoolbox.contract.wifilist.supportsWps
+import io.github.bszapp.wifitoolbox.contract.wifilist.supportsWpsPin
 import io.github.bszapp.wifitoolbox.ui.component.TagItem
 import io.github.bszapp.wifitoolbox.ui.component.TagStyle
 import io.github.bszapp.wifitoolbox.ui.component.WifiIcon
@@ -195,17 +196,11 @@ fun WifiListContent(
     val connectWifiSheetCloseRequest = state.connectWifiSheetCloseRequest
     val capturedAccessPoints = modeState?.monitorStatistics?.accessPoints.orEmpty()
     val selectedMode = displayMode.mode
-    val wpsAuditMode = selectedMode == WifiMode.NORMAL &&
-        submode == NormalWifiSubmode.WPS_SECURITY_AUDIT
     val auditMode = selectedMode == WifiMode.NORMAL &&
         submode != NormalWifiSubmode.SCAN
-    val auditKind = if (wpsAuditMode) AuditRecordKind.WPS else AuditRecordKind.DICTIONARY
-    val latestAuditTask = auditTasks.filter {
-        if (wpsAuditMode) it.snapshot.request.payload is TaskRequestPayload.WpsSecurityAudit
-        else it.snapshot.request.payload is TaskRequestPayload.PskSecurityAudit
-    }.maxByOrNull { it.snapshot.taskId }
-    val latestAuditResults = remember(latestAuditTask?.auditNetworks, auditKind) {
-        val records = latestAuditTask?.auditNetworks.orEmpty().filter { it.kind == auditKind }
+    val latestAuditTask = auditTasks.maxByOrNull { it.snapshot.taskId }
+    val latestAuditResults = remember(latestAuditTask?.auditNetworks) {
+        val records = latestAuditTask?.auditNetworks.orEmpty()
         val successfulPools = records.filterIsInstance<AuditRecord.Dictionary>()
             .filter { it.state == PskSecurityAuditNetworkState.SUCCEEDED }
             .mapTo(mutableSetOf()) { it.ssid to (it.groupId ?: it.id) }
@@ -266,8 +261,8 @@ fun WifiListContent(
     }
     val dictionaryAuditNetworks = auditTasks.filter { it.snapshot.state == TaskExecutionState.RUNNING }
         .flatMap { it.auditNetworks }.filterIsInstance<AuditRecord.Dictionary>().filter { it.active }
-    val runningAuditNetworks = if (wpsAuditMode) auditBatch?.auditNetworks.orEmpty()
-        .filter { it.active && it.kind == auditKind } else dictionaryAuditNetworks
+    val runningAuditNetworks = auditTasks.filter { it.snapshot.state == TaskExecutionState.RUNNING }
+        .flatMap { it.auditNetworks }.filter { it.active }
     val groups = remember(scanResults, savedNetworks, connection, capturedMetadata, selectedMode, auditMode, runningAuditNetworks) {
         val scanned = MergedWifiGroup.buildFrom(
             results = scanResults,
@@ -357,18 +352,10 @@ fun WifiListContent(
                         val dictMemberGroups = dictionaryAuditNetworks.filter { it.ssid == group.ssid }
                             .groupBy { it.groupId ?: it.id }.values
                             .filter { members -> members.any { it.active } }
-                        val wpsRecords = auditBatch?.auditNetworks
-                            ?.filterIsInstance<AuditRecord.Wps>()
-                            ?.filter { it.ssid == group.ssid && it.active }
-                            .orEmpty()
-                        val auditActive = auditMode &&
-                            (if (wpsAuditMode) {
-                                // 隐藏网络目标审计记为空 ssid，允许并入隐藏网络分组展示。
-                                wpsRecords.isNotEmpty() && (!group.ssid.isEmpty() || wpsRecords.all { it.ssid.isEmpty() })
-                            } else {
-                                dictMemberGroups.isNotEmpty() && group.ssid.isNotEmpty()
-                            })
-                        val hasAuditHistory = auditMode && auditHistory.any { it.ssid == group.ssid && it.kind == auditKind }
+                        val wpsRecords = runningAuditNetworks.filterIsInstance<AuditRecord.Wps>()
+                            .filter { it.ssid == group.ssid }
+                        val auditActive = auditMode && (dictMemberGroups.isNotEmpty() || wpsRecords.isNotEmpty())
+                        val hasAuditHistory = auditMode && auditHistory.any { it.ssid == group.ssid }
                         Column(Modifier.animateItem()) {
                         WifiGroupCard(
                                 group = group,
@@ -380,10 +367,10 @@ fun WifiListContent(
                                 hasAuditHistory = hasAuditHistory,
                                 auditRunning = auditActive,
                                 auditResult = latestAuditResults[group.ssid].takeIf { auditMode },
-                                onAppendAudit = if (!wpsAuditMode) ({
+                                onAppendAudit = if (auditActive) ({
                                     actions.auditOpenNetwork(group.ssid, group.savedWifiList.isNotEmpty(), append = true)
                                 }) else null,
-                                auditStopAll = (if (wpsAuditMode) wpsRecords.size else dictMemberGroups.size) > 1,
+                                auditStopAll = wpsRecords.size + dictMemberGroups.size > 1,
                                 allowWpsPin = selectedMode == WifiMode.NORMAL && submode == NormalWifiSubmode.SCAN,
                                 monitorMode = selectedMode == WifiMode.MONITOR,
                                 onClick = {
@@ -393,14 +380,9 @@ fun WifiListContent(
                                 onConnect = {
                                     if (auditMode) {
                                         if (auditActive) {
-                                            if (wpsAuditMode) wpsRecords.forEach {
-                                                actions.auditStopNetwork(it.ssid, it.mac)
-                                            }
-                                            else actions.auditStopDictionaryNetwork(group.ssid)
-                                        }
-                                        else if (wpsAuditMode) actions.auditOpenWpsNetwork(
-                                            group.ssid, group.savedWifiList.isNotEmpty(), group.networks)
-                                        else actions.auditOpenNetwork(group.ssid, group.savedWifiList.isNotEmpty())
+                                            wpsRecords.forEach { actions.auditStopRecord(it.id) }
+                                            if (dictMemberGroups.isNotEmpty()) actions.auditStopDictionaryNetwork(group.ssid)
+                                        } else actions.auditOpenNetwork(group.ssid, group.savedWifiList.isNotEmpty())
                                         return@WifiGroupCard
                                     }
                                     dismissConnectSheet = false
@@ -419,20 +401,15 @@ fun WifiListContent(
                                 },
                                 footer = if (auditActive) {
                                     {
-                                        if (wpsAuditMode) {
-                                            WpsAuditInlines(records = wpsRecords) { record ->
-                                                actions.auditStopNetwork(record.ssid, record.mac)
-                                            }
-                                        } else {
-                                            DictionaryAuditInlineGroups(
-                                                groups = dictMemberGroups,
-                                                onStopGroup = { groupId -> actions.auditStopGroup(group.ssid, groupId) },
-                                                onAddMember = { ssid, groupId ->
-                                                    actions.auditAddMember(ssid, groupId)
-                                                },
-                                                onRemoveMember = { recordId -> actions.auditStopRecord(recordId) },
-                                            )
+                                        if (wpsRecords.isNotEmpty()) WpsAuditInlines(records = wpsRecords) { record ->
+                                            actions.auditStopRecord(record.id)
                                         }
+                                        if (dictMemberGroups.isNotEmpty()) DictionaryAuditInlineGroups(
+                                            groups = dictMemberGroups,
+                                            onStopGroup = { groupId -> actions.auditStopGroup(group.ssid, groupId) },
+                                            onAddMember = { ssid, groupId -> actions.auditAddMember(ssid, groupId) },
+                                            onRemoveMember = { recordId -> actions.auditStopRecord(recordId) },
+                                        )
                                     }
                                 } else null,
                         )
@@ -736,7 +713,7 @@ private fun MonitorDevice.hasCompleteSuccessfulHandshake(): Boolean = handshakes
         record.captureQuality == MonitorHandshakeCaptureQuality.COMPLETE
 }
 
-private enum class WifiGroupTagKind { HISTORY, CONNECTED, WPS, WPS_RISK, ACCESS_POINTS, SAVED, HANDSHAKES, HIDDEN_NAMES }
+private enum class WifiGroupTagKind { HISTORY, CONNECTED, WPS, PIN, WPS_RISK, ACCESS_POINTS, SAVED, HANDSHAKES, HIDDEN_NAMES }
 
 private data class WifiGroupTag(
     val kind: WifiGroupTagKind,
@@ -794,6 +771,7 @@ internal fun WifiGroupCard(
         if (hasAuditHistory) add(WifiGroupTag(WifiGroupTagKind.HISTORY, "有历史"))
         if (isConnected) add(WifiGroupTag(WifiGroupTagKind.CONNECTED, "已连接"))
         if (group.networks.any { it.supportsWps() }) add(WifiGroupTag(WifiGroupTagKind.WPS, "WPS"))
+        if (group.networks.any { it.supportsWpsPin() }) add(WifiGroupTag(WifiGroupTagKind.PIN, "PIN", TagStyle.Secondary))
         if (assessments.any { it.potentiallyVulnerable }) {
             add(WifiGroupTag(WifiGroupTagKind.WPS_RISK, "WPS潜在风险", TagStyle.Tertiary, Icons.Rounded.WarningAmber))
         }

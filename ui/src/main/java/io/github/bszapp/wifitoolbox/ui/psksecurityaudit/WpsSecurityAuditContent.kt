@@ -45,9 +45,13 @@ import io.github.bszapp.wifitoolbox.contract.task.TaskExecutionState
 import io.github.bszapp.wifitoolbox.contract.task.TrackedTaskState
 import io.github.bszapp.wifitoolbox.contract.task.WpsSecurityAuditConfig
 import io.github.bszapp.wifitoolbox.contract.task.WpsSecurityAuditPhase
+import io.github.bszapp.wifitoolbox.contract.wifilist.supportsWps
+import io.github.bszapp.wifitoolbox.contract.wifilist.supportsWpsPin
 import io.github.bszapp.wifitoolbox.ui.component.LegacyTabRow
 import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
 import io.github.bszapp.wifitoolbox.ui.component.WeakPasswordResult
+import io.github.bszapp.wifitoolbox.ui.component.TagItem
+import io.github.bszapp.wifitoolbox.ui.component.TagStyle
 import io.github.bszapp.wifitoolbox.ui.component.WifiInterfaceSelector
 import io.github.bszapp.wifitoolbox.ui.model.PskSecurityAuditUiState
 import io.github.bszapp.wifitoolbox.ui.model.WpsAuditSheetPage
@@ -68,10 +72,11 @@ fun WpsAuditSheets(model: PskSecurityAuditUiState) {
     val form by model.wpsForm.collectAsStateWithLifecycle()
     val history by model.history.collectAsStateWithLifecycle()
     val availableInterfaces by model.availableInterfaces.collectAsStateWithLifecycle()
+    val schedulerConfig by model.config.collectAsStateWithLifecycle()
     val safeBottom = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()
     val maxHeight = LocalConfiguration.current.screenHeightDp.dp * .8f
     SingleOverlayBottomSheet(show = form.show, title = when (form.page) {
-        WpsAuditSheetPage.TARGET -> "PIN漏洞检测"
+        WpsAuditSheetPage.TARGET -> "PIN检测"
         WpsAuditSheetPage.ACCESS_POINTS -> "选择接入点"
         WpsAuditSheetPage.CONFIGURATION -> "PIN漏洞检测运行行为"
         WpsAuditSheetPage.DETAIL -> "PIN漏洞检测详情"
@@ -81,13 +86,24 @@ fun WpsAuditSheets(model: PskSecurityAuditUiState) {
             LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(bottom = 8.dp)) {
                 when (form.page) {
-                    WpsAuditSheetPage.CONFIGURATION -> item { WpsAuditConfiguration(form.config, model::changeWpsConfig, availableInterfaces) }
+                    WpsAuditSheetPage.CONFIGURATION -> item {
+                        AuditInterfaceSelection(schedulerConfig, model::changeConfig, availableInterfaces)
+                        WpsAuditConfiguration(form.config, model::changeWpsConfig, availableInterfaces)
+                    }
                     WpsAuditSheetPage.ACCESS_POINTS -> {
                         item { Text("选择接入点", style = MiuixTheme.textStyles.subtitle) }
                         items(form.accessPoints, key = { it.BSSID }) { accessPoint ->
                             Card(Modifier.fillMaxWidth()) {
                                 AuditChoice(accessPoint.BSSID, accessPoint.BSSID.equals(form.selectedMac, true),
                                     { model.selectWpsAccessPoint(accessPoint.BSSID) })
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    if (accessPoint.supportsWps()) TagItem("WPS", style = TagStyle.Secondary)
+                                    if (accessPoint.supportsWpsPin()) TagItem("PIN", style = TagStyle.Secondary)
+                                }
                                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text("频率 ${accessPoint.frequency} 兆赫", style = MiuixTheme.textStyles.footnote1)
@@ -102,8 +118,7 @@ fun WpsAuditSheets(model: PskSecurityAuditUiState) {
                         if (form.saved) item {
                             Text("此网络已有保存配置，测试成功后保存配置的密码可能随之变化。", style = MiuixTheme.textStyles.body2)
                         }
-                        item { WifiInterfaceSelector(form.config.interfaceName, availableInterfaces,
-                            { model.changeWpsConfig(form.config.copy(interfaceName = it)) }, enabled = !form.busy) }
+                        item { AuditInterfaceSelection(schedulerConfig, model::changeConfig, availableInterfaces) }
                         if (!form.supportsWps) item { Text("此网络未广播 WPS 能力，无法进行PIN漏洞检测。", style = MiuixTheme.textStyles.body2) }
                         form.selectedMac?.let { mac -> item {
                             Card(Modifier.fillMaxWidth()) {
@@ -213,7 +228,6 @@ private fun WpsResumeSummary(record: AuditHistoryRecord.Wps) {
 internal fun WpsAuditConfiguration(config: WpsSecurityAuditConfig, onChange: (WpsSecurityAuditConfig) -> Unit,
     availableInterfaces: List<String> = emptyList()) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        WifiInterfaceSelector(config.interfaceName, availableInterfaces, { onChange(config.copy(interfaceName = it)) })
         Text("MAC 策略", style = MiuixTheme.textStyles.subtitle)
         LegacyTabRow(tabs = listOf("设备 MAC", "异常时更换", "每次更换"), selectedTabIndex = config.macMode.ordinal,
             onTabSelected = { onChange(config.copy(macMode = PskSecurityAuditMacMode.entries[it])) })
@@ -330,7 +344,7 @@ fun WpsSecurityAuditTaskSheet(task: TrackedTaskState?, onStop: () -> Unit, onDis
     var show by rememberSaveable(task?.snapshot?.taskId) { mutableStateOf(true) }
     val running = task?.snapshot?.state == TaskExecutionState.RUNNING
     val safeBottom = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()
-    SingleOverlayBottomSheet(show = show, title = "PIN漏洞检测",
+    SingleOverlayBottomSheet(show = show, title = "PIN检测",
         onDismissRequest = { show = false }, onDismissFinished = onDismiss) {
         Column(Modifier.fillMaxWidth().heightIn(max = LocalConfiguration.current.screenHeightDp.dp * .8f),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {

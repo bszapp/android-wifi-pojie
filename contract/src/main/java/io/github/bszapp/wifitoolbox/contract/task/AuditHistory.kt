@@ -110,6 +110,8 @@ sealed class AuditRecord : Parcelable {
         override val lastAttemptIndex: Int = -1,
         /** 本轮实际提交的PIN，仅用于实时快照；本轮结束后清除，不写入历史。 */
         val attemptPin: String? = null,
+        /** 当前实际执行本条记录的网卡。 */
+        val window: String? = null,
     ) : AuditRecord() {
         override val kind: AuditRecordKind get() = AuditRecordKind.WPS
         override val progress: Float?

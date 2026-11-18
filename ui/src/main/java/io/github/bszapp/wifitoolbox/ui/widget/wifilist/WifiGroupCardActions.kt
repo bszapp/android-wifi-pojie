@@ -58,6 +58,16 @@ fun WifiGroupCardActions(
                 icon = null,
                 title = null,
                 items = buildList {
+                    if (auditMode && auditRunning && onAppendAudit != null) add(
+                        MenuItemConfig(
+                            title = "追加任务",
+                            icon = Icons.Outlined.PlayArrow,
+                            onCheckedChange = {
+                                menuExpanded = false
+                                onAppendAudit()
+                            },
+                        )
+                    )
                     if (allowWpsPin && group.ssid.isNotBlank() && group.networks.any { it.supportsWps() }) add(
                         MenuItemConfig(
                             title = "使用PIN获取密码",
@@ -151,19 +161,6 @@ fun WifiGroupCardActions(
             )
         }
 
-        if (auditMode && auditRunning && onAppendAudit != null) {
-            add(
-                MenuGroupConfig(
-                    title = null, items = listOf(
-                        MenuItemConfig(
-                            title = "追加任务",
-                            icon = Icons.Outlined.PlayArrow,
-                            onCheckedChange = { menuExpanded = false; onAppendAudit() },
-                        )
-                    )
-                )
-            )
-        }
     }
 
     // auditRunning + auditStopAll 时按钮文案改为"停止全部"，块级停止由展开区承担。

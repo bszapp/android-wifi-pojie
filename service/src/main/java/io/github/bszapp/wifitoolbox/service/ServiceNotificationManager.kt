@@ -73,7 +73,7 @@ internal class ServiceNotificationManager(
                     if (hashcatCount > 0) "正在运行${hashcatCount}个 WPA Hashcat 任务" else null,
                 ).takeIf { it.isNotEmpty() }?.joinToString("；")
                 val api = backend ?: NotificationBackend(appUserIdProvider(), {
-                    taskProvider()?.request?.payload is TaskRequestPayload.PskSecurityAudit
+                    taskProvider()?.request?.payload is TaskRequestPayload.SecurityAudit
                 }).also { backend = it }
                 update(api, MODE_NOTIFICATION_ID, modeText)
                 update(api, TASK_NOTIFICATION_ID, taskText)
@@ -118,6 +118,7 @@ internal class ServiceNotificationManager(
     }
 
     private fun taskName(task: TaskSnapshot): String = when (val payload = task.request.payload) {
+        is TaskRequestPayload.SecurityAudit -> "漏洞检测"
         TaskRequestPayload.UsbMonitor -> "电脑控制"
         is TaskRequestPayload.WpsPbc -> "WPS-PBC"
         is TaskRequestPayload.WpsPin -> "WPS PIN"

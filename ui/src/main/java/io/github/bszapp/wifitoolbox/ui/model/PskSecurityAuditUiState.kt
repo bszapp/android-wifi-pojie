@@ -3,6 +3,7 @@ package io.github.bszapp.wifitoolbox.ui.model
 import android.app.Application
 import android.net.wifi.ScanResult
 import io.github.bszapp.wifitoolbox.contract.wifilist.supportsWps
+import io.github.bszapp.wifitoolbox.contract.wifilist.scanResults
 import io.github.bszapp.wifitoolbox.contract.IAppController
 import io.github.bszapp.wifitoolbox.contract.task.*
 import io.github.bszapp.wifitoolbox.contract.settings.AuditLogPanelConfig
@@ -26,7 +27,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
-enum class PskSecurityAuditSheetPage { CONFIGURATION, DICTIONARIES, DETAIL, SAVED, RECOVERY, MANUAL }
+enum class PskSecurityAuditSheetPage { TYPE, CONFIGURATION, DICTIONARIES, DETAIL, SAVED, RECOVERY, MANUAL }
 enum class WpsAuditSheetPage { TARGET, ACCESS_POINTS, CONFIGURATION, DETAIL, RECOVERY }
 
 data class WpsAuditSheetState(
@@ -61,6 +62,7 @@ data class PskSecurityAuditSheetState(
     val useSavedPassword: Boolean = false,
     val recordId: String? = null,
     val sharedSourceRecordId: String? = null,
+    val append: Boolean = false,
     val busy: Boolean = false,
     val message: String? = null,
 )
@@ -96,19 +98,20 @@ class PskSecurityAuditUiState(
     // 字典专属逻辑在消费侧用 filterIsInstance 区分。
     val auditTasks = controller.tasks.state.map { state ->
         state.tasks.values.filter {
-            it.snapshot.request.payload is TaskRequestPayload.PskSecurityAudit ||
+            it.snapshot.request.payload is TaskRequestPayload.SecurityAudit ||
+                it.snapshot.request.payload is TaskRequestPayload.PskSecurityAudit ||
                 it.snapshot.request.payload is TaskRequestPayload.WpsSecurityAudit
         }.sortedBy { it.snapshot.taskId }
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     val batch = controller.tasks.state.map { state ->
         state.currentTaskId?.let(state.tasks::get)?.takeIf {
-            it.snapshot.request.payload is TaskRequestPayload.WpsSecurityAudit
+            it.snapshot.request.payload is TaskRequestPayload.SecurityAudit
         }
     }.stateIn(scope, SharingStarted.Eagerly, null)
 
     val wpsBatch = batch.map { running ->
-        running?.takeIf { it.snapshot.request.payload is TaskRequestPayload.WpsSecurityAudit }
+        running?.takeIf { it.auditNetworks.any { record -> record is AuditRecord.Wps } }
     }.stateIn(scope, SharingStarted.Eagerly, null)
 
     val wpsForm = _wpsForm.asStateFlow()
@@ -116,7 +119,7 @@ class PskSecurityAuditUiState(
     private fun currentConfig() = config.value
     private fun currentWpsConfig() = wpsConfig.value
     fun configure(value: NormalWifiSubmode) {
-        if (value == NormalWifiSubmode.WPS_SECURITY_AUDIT) configureWps() else _sheet.value =
+        _sheet.value =
             PskSecurityAuditSheetState(show = true, config = currentConfig())
     }
     fun changeConfig(config: PskSecurityAuditConfig) {
@@ -135,7 +138,12 @@ class PskSecurityAuditUiState(
         openNetwork(ssid, controller.wifiList.savedWifiList.value?.networks.orEmpty().any { it.SSID?.removeSurrounding("\"") == ssid })
     }
 
-    fun openNetwork(ssid: String, saved: Boolean, append: Boolean = false) {
+    fun openNetwork(ssid: String, saved: Boolean, append: Boolean = false, selectType: Boolean = true) {
+        if (selectType) {
+            _sheet.value = PskSecurityAuditSheetState(show = true, page = PskSecurityAuditSheetPage.TYPE,
+                ssid = ssid, saved = saved, append = append, config = currentConfig())
+            return
+        }
         preparation?.cancel()
         preparedPasswords = emptyList()
         val savedPassword = controller.wifiList.savedWifiList.value?.networks.orEmpty()
@@ -155,6 +163,15 @@ class PskSecurityAuditUiState(
             .copy(page = page)
         _sheet.value = form
         if (page == PskSecurityAuditSheetPage.DICTIONARIES) chooseDictionaries()
+    }
+
+    fun selectTaskType(kind: AuditRecordKind) {
+        val form = _sheet.value
+        if (kind == AuditRecordKind.DICTIONARY) openNetwork(form.ssid, form.saved, form.append, selectType = false)
+        else {
+            _sheet.value = form.copy(show = false)
+            openWpsNetwork(form.ssid, form.saved, controller.wifiList.state.value.scanResults.filter { it.SSID == form.ssid })
+        }
     }
 
     fun chooseDictionaries() {
@@ -247,7 +264,7 @@ class PskSecurityAuditUiState(
 
     fun resumeHistory(recordId: String) {
         val record = history.value.filterIsInstance<AuditHistoryRecord.Dictionary>().firstOrNull { it.id == recordId } ?: return
-        if (hasRunningDictionaryTest(record.ssid)) { openNetwork(record.ssid, saved = false); return }
+        if (hasRunningDictionaryTest(record.ssid)) { openNetwork(record.ssid, saved = false, selectType = false); return }
         _sheet.update { it.copy(ssid = record.ssid, config = currentConfig(),
             saved = controller.wifiList.savedWifiList.value?.networks.orEmpty().any { network ->
                 network.SSID?.removeSurrounding("\"") == record.ssid },
@@ -323,8 +340,9 @@ class PskSecurityAuditUiState(
     fun clearLogPanel(taskId: Long) = controller.tasks.clearLogPanel(taskId)
 
     fun stopNetwork(ssid: String, mac: String? = null) {
-        val task = runningWpsBatch() ?: return
-        controller.tasks.updateTask(task.snapshot.taskId, TaskUpdateRequest(TaskUpdatePayload.PskSecurityAuditRemove(ssid, mac)))
+        runningTasks().flatMap { it.auditNetworks }.filterIsInstance<AuditRecord.Wps>()
+            .filter { it.active && it.ssid == ssid && (mac == null || it.mac.equals(mac, true)) }
+            .forEach { stopRecord(it.id) }
     }
     fun stopDictionaryNetwork(ssid: String) {
         val task = runningTasks().firstOrNull { tracked ->

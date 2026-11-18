@@ -22,22 +22,20 @@ import top.yukonga.miuix.kmp.icon.extended.Refresh
 
 internal enum class ListPageSubmode(val title: String, val normalSubmode: NormalWifiSubmode?) {
     SCAN("扫描模式", NormalWifiSubmode.SCAN),
-    PSK_AUDIT("弱密码检测", NormalWifiSubmode.PSK_SECURITY_AUDIT),
-    PIN_AUDIT("PIN漏洞检测", NormalWifiSubmode.WPS_SECURITY_AUDIT),
+    SECURITY_AUDIT("漏洞检测", NormalWifiSubmode.SECURITY_AUDIT),
     MONITOR("监听模式", null);
 
     val toolbarActions: List<ListToolbarAction>
         get() = when (this) {
             SCAN -> listOf(ListToolbarAction.QR, ListToolbarAction.PBC, ListToolbarAction.MORE, ListToolbarAction.REFRESH)
-            PSK_AUDIT -> listOf(ListToolbarAction.HISTORY, ListToolbarAction.MORE, ListToolbarAction.REFRESH)
-            PIN_AUDIT -> listOf(ListToolbarAction.HISTORY, ListToolbarAction.MORE, ListToolbarAction.REFRESH)
+            SECURITY_AUDIT -> listOf(ListToolbarAction.HISTORY, ListToolbarAction.MORE, ListToolbarAction.REFRESH)
             MONITOR -> listOf(ListToolbarAction.CAPTURE, ListToolbarAction.EXPORT, ListToolbarAction.CLEAR, ListToolbarAction.REFRESH)
         }
 
     val floatingActions: List<ListFloatingAction>
         get() = when (this) {
             SCAN -> emptyList()
-            PSK_AUDIT, PIN_AUDIT -> listOf(ListFloatingAction.CONFIGURE, ListFloatingAction.TASK)
+            SECURITY_AUDIT -> listOf(ListFloatingAction.CONFIGURE, ListFloatingAction.TASK)
             MONITOR -> listOf(ListFloatingAction.CAPTURE, ListFloatingAction.FREQUENCY)
         }
 
@@ -46,7 +44,7 @@ internal enum class ListPageSubmode(val title: String, val normalSubmode: Normal
             if (mode == WifiMode.MONITOR) MONITOR else entries.first { it.normalSubmode == submode }
 
         fun available(mode: WifiMode): List<ListPageSubmode> = when (mode) {
-            WifiMode.NORMAL -> listOf(SCAN, PSK_AUDIT, PIN_AUDIT)
+            WifiMode.NORMAL -> listOf(SCAN, SECURITY_AUDIT)
             WifiMode.MONITOR -> listOf(MONITOR)
         }
     }

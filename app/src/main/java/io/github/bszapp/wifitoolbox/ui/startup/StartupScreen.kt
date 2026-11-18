@@ -295,9 +295,9 @@ private fun StartupScreenContent(
                 SplicedGroupItem(
                     title = when (mode) {
                         StartupMode.SHIZUKU -> "Shizuku"
-                        StartupMode.SHIZUKU_TERMINAL -> "Shizuku Terminal"
+                        StartupMode.SHIZUKU_TERMINAL -> "Terminal[Shizuku]"
                         StartupMode.ROOT -> "Root"
-                        StartupMode.OTHER -> "Other"
+                        StartupMode.OTHER -> "Terminal[Custom]"
                     },
                     description = when (mode) {
                         StartupMode.SHIZUKU -> "绑定Shizuku用户服务，需要额外安装并启动Shizuku，有无root均支持"

@@ -62,7 +62,6 @@ import io.github.bszapp.wifitoolbox.ui.model.resolveWifiListDisplayMode
 import io.github.bszapp.wifitoolbox.ui.model.WpsPinFormState
 import io.github.bszapp.wifitoolbox.ui.navigation.Route
 import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.PskSecurityAuditTaskSheet
-import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.WpsSecurityAuditTaskSheet
 import io.github.bszapp.wifitoolbox.ui.theme.LocalEnableBlur
 import io.github.bszapp.wifitoolbox.ui.util.BlurredBar
 import io.github.bszapp.wifitoolbox.ui.util.rememberBlurBackdrop
@@ -194,17 +193,8 @@ fun ListPageContent(
     val submode = displayMode.submode
     val pageSubmode = ListPageSubmode.current(selectedSource, submode)
     val auditMode = selectedSource == WifiMode.NORMAL && submode != NormalWifiSubmode.SCAN
-    val wpsAuditMode = selectedSource == WifiMode.NORMAL && submode == NormalWifiSubmode.WPS_SECURITY_AUDIT
     // 任务 FAB 的目标：服务掌管的同类型（弱密码检测/PIN漏洞检测）最新一个任务，结束后仍可打开。
-    val auditKindTarget = state.auditTasks
-        .filter {
-            when (it.snapshot.request.payload) {
-                is TaskRequestPayload.PskSecurityAudit -> !wpsAuditMode
-                is TaskRequestPayload.WpsSecurityAudit -> wpsAuditMode
-                else -> false
-            }
-        }
-        .maxByOrNull { it.snapshot.taskId }
+    val auditKindTarget = state.auditTasks.maxByOrNull { it.snapshot.taskId }
     val isScanning = wifiState.isScanning || state.isSendingScanRequest
     val controlsBusy = isScanning || modeState?.modeSwitch?.isRunning == true
     val taskActionScope = rememberCoroutineScope()
@@ -243,7 +233,7 @@ fun ListPageContent(
     ))
     val moreGroups = when (pageSubmode) {
         ListPageSubmode.SCAN -> listOf(sourceOptions)
-        ListPageSubmode.PSK_AUDIT, ListPageSubmode.PIN_AUDIT -> listOf(sourceOptions, smartOptions)
+        ListPageSubmode.SECURITY_AUDIT -> listOf(sourceOptions, smartOptions)
         ListPageSubmode.MONITOR -> emptyList()
     }
     val toolbarButtons = pageSubmode.toolbarActions.map { action ->
@@ -507,7 +497,7 @@ fun ListPageContent(
     displayedTask?.let { task ->
         when (task.snapshot.request.payload) {
             // 弱密码检测类任务不走自动弹出，详情 sheet 由下方 FAB 标记直接渲染。
-            is TaskRequestPayload.PskSecurityAudit, is TaskRequestPayload.WpsSecurityAudit -> Unit
+            is TaskRequestPayload.SecurityAudit, is TaskRequestPayload.PskSecurityAudit, is TaskRequestPayload.WpsSecurityAudit -> Unit
             else -> if (task.snapshot.taskId != inlineConnectTaskId) {
                 DisplayedTaskSheetView(task = task, actions = actions)
             }
@@ -516,29 +506,18 @@ fun ListPageContent(
     // 任务详情：目标 = 服务掌管的同类型最新任务（结束后仍可打开；从未运行过则展示空日志）。
     if (showAuditTaskSheet && auditMode) {
         val target = auditKindTarget
-        if (wpsAuditMode) {
-            WpsSecurityAuditTaskSheet(
-                task = target,
-                logPanel = state.logPanel,
-                onLogPanelChanged = actions::auditChangeLogPanel,
-                detailedLogging = state.wpsAuditConfig.detailedLogging,
-                onDetailedLoggingChanged = { actions.auditSetDetailedLogging(AuditRecordKind.WPS, it) },
-                onStop = actions::stopDisplayedTask,
-                onDismiss = { showAuditTaskSheet = false },
-                onClearLogPanel = { target?.snapshot?.taskId?.let(actions::auditClearLogPanel) },
-            )
-        } else {
-            PskSecurityAuditTaskSheet(
-                task = target,
-                config = state.auditConfig,
-                logPanel = state.logPanel,
-                onLogPanelChanged = actions::auditChangeLogPanel,
-                onStop = actions::stopDisplayedTask,
-                onDismiss = { showAuditTaskSheet = false },
-                onDetailedLoggingChanged = { actions.auditSetDetailedLogging(AuditRecordKind.DICTIONARY, it) },
-                onClearLogPanel = { target?.snapshot?.taskId?.let(actions::auditClearLogPanel) },
-            )
-        }
+        PskSecurityAuditTaskSheet(
+            task = target,
+            config = state.auditConfig,
+            logPanel = state.logPanel,
+            onLogPanelChanged = actions::auditChangeLogPanel,
+            onStop = actions::stopDisplayedTask,
+            onDismiss = { showAuditTaskSheet = false },
+            onDetailedLoggingChanged = { actions.auditSetDetailedLogging(AuditRecordKind.DICTIONARY, it) },
+            pinDetailedLogging = state.wpsAuditConfig.detailedLogging,
+            onPinDetailedLoggingChanged = { actions.auditSetDetailedLogging(AuditRecordKind.WPS, it) },
+            onClearLogPanel = { target?.snapshot?.taskId?.let(actions::auditClearLogPanel) },
+        )
     }
 }
 
@@ -549,7 +528,7 @@ internal fun DisplayedTaskSheetView(
 ) {
     when (task.snapshot.request.payload) {
         // 弱密码检测类详情直达渲染（见 ListPageContent 上方），不经由本入口。
-        is TaskRequestPayload.PskSecurityAudit, is TaskRequestPayload.WpsSecurityAudit -> Unit
+        is TaskRequestPayload.SecurityAudit, is TaskRequestPayload.PskSecurityAudit, is TaskRequestPayload.WpsSecurityAudit -> Unit
         is TaskRequestPayload.ConnectWifi -> ConnectWifiTaskSheet(
             content = ConnectWifiSheetContent.Task,
             trackedTask = task,

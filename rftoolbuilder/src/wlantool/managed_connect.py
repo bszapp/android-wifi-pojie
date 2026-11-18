@@ -22,6 +22,8 @@ import time
 import traceback
 import threading
 import queue
+import subprocess
+import tempfile
 from types import SimpleNamespace
 
 sys.path.insert(0, '/wlantool')
@@ -1131,6 +1133,118 @@ def _read_fifo_commands(command_pipe, requests, session_state):
         _close_fifo_session(requests, session_state)
 
 
+class WpsPinSession:
+    """Adapt the existing WPS FIFO protocol without changing its implementation.
+
+    The managed session remains the interface owner. Its wlan0 pause guard stays
+    alive while WPS runs; the nested guard preserves that already-paused state.
+    Close this child before returning the interface to a direct PSK attempt.
+    """
+    def __init__(self, interface, forward):
+        self.forward = forward
+        self.directory = tempfile.TemporaryDirectory(prefix='managed-wps-')
+        self.command_fd = self.event_fd = None
+        self.process = None
+        self.buffer = b''
+        self.restored = False
+        try:
+            commands = os.path.join(self.directory.name, 'commands')
+            events = os.path.join(self.directory.name, 'events')
+            os.mkfifo(commands, 0o600)
+            os.mkfifo(events, 0o600)
+            self.command_fd = os.open(commands, os.O_RDWR | os.O_NONBLOCK)
+            self.event_fd = os.open(events, os.O_RDWR | os.O_NONBLOCK)
+            self.process = subprocess.Popen(
+                [sys.executable, os.path.join(os.path.dirname(__file__), 'wps.py'),
+                 '-i', interface, '--command-pipe', commands, '--event-pipe', events],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                ensure_running()
+                event = self.receive()
+                if event and event.get('type') == 'ready':
+                    if event.get('protocol') != 3:
+                        raise RuntimeError('Update container: WPS FIFO protocol 3 is required')
+                    return
+            raise TimeoutError('WPS child session initialization timed out')
+        except BaseException:
+            self.close()
+            raise
+
+    def send(self, request):
+        data = (json.dumps(request, ensure_ascii=False) + '\n').encode('utf-8')
+        if os.write(self.command_fd, data) != len(data):
+            raise OSError('Incomplete WPS FIFO command')
+
+    def receive(self):
+        if b'\n' not in self.buffer and select.select([self.event_fd], [], [], .1)[0]:
+            self.buffer += os.read(self.event_fd, 65536)
+        if len(self.buffer) > 1024 * 1024:
+            raise RuntimeError('WPS event exceeded size limit')
+        if b'\n' in self.buffer:
+            line, self.buffer = self.buffer.split(b'\n', 1)
+            event = json.loads(line)
+            if event.get('type') == 'stopped':
+                self.restored = event.get('supplicantRestored') is True
+            self.forward(event)
+            return event
+        if self.process.poll() is not None:
+            if self.restored:
+                return None
+            raise RuntimeError('WPS child exited with %s' % self.process.returncode)
+        return None
+
+    def run(self, request):
+        self.send(dict(request, mode='pin', type='run'))
+        cancelled_at = None
+        while True:
+            if supplicant_guard is not None:
+                supplicant_guard.ensure_active()
+            if stop_requested.is_set() and cancelled_at is None:
+                self.send(dict(type='cancel', requestId=request['requestId']))
+                cancelled_at = time.monotonic()
+            if cancelled_at is not None and time.monotonic() - cancelled_at > 10:
+                raise TimeoutError('WPS cancellation cleanup was not confirmed')
+            event = self.receive()
+            if not event:
+                continue
+            if event.get('type') == 'result' and event.get('requestId') == request['requestId']:
+                return event
+            if event.get('type') in ('error', 'stopped'):
+                raise RuntimeError('WPS session ended before attempt cleanup: %s' % event)
+
+    def close(self):
+        error = None
+        try:
+            if self.process is not None:
+                if self.process.poll() is None:
+                    self.send(dict(type='shutdown'))
+                    deadline = time.monotonic() + 15
+                    while self.process.poll() is None and time.monotonic() < deadline:
+                        self.receive()
+                if self.process.poll() is None:
+                    raise TimeoutError('WPS child did not stop')
+                # Drain restoration confirmation written immediately before exit.
+                while b'\n' in self.buffer or select.select([self.event_fd], [], [], 0)[0]:
+                    self.receive()
+                if not self.restored:
+                    raise RuntimeError('WPS child did not confirm cleanup')
+        except BaseException as caught:
+            error = caught
+        finally:
+            if self.process is not None and self.process.poll() is None:
+                self.process.kill()
+                self.process.wait()
+            for descriptor in (self.command_fd, self.event_fd):
+                if descriptor is not None:
+                    os.close(descriptor)
+            self.directory.cleanup()
+        if error is not None:
+            raise error
+
+
 def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
     global supplicant_guard, fifo_log_sink, overall_deadline, handshake_deadline
     requests = queue.Queue()
@@ -1144,6 +1258,17 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
     supplicant_restored = supplicant_guard is None
     request_id = None
     cleanup_completed = True
+    wps_session = None
+    wps_cleaned = True
+
+    def forward_wps(event):
+        kind = event.get('type')
+        if kind == 'log':
+            _write_fifo_event(event_writer, 'wpsLog', requestId=request_id,
+                              text=event.get('content', ''))
+        elif kind == 'progress':
+            fields = {key: value for key, value in event.items() if key != 'type'}
+            _write_fifo_event(event_writer, 'wpsProgress', **fields)
 
     def forward_log(event, fields, line):
         nonlocal cleanup_completed
@@ -1162,7 +1287,7 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
         event_writer = open(event_pipe, 'w', encoding='utf-8', buffering=1)
         fifo_log_sink = forward_log
         reader.start()
-        report('ready', protocol=2)
+        report('ready', protocol=3)
         # Only the wlan0 session owns the pause guard. Other interfaces never
         # pause Android's supplicant, including between password attempts.
         if interface == 'wlan0':
@@ -1171,7 +1296,7 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
         else:
             supplicant_guard = None
             report('supplicantUnchanged', interface=interface)
-        _write_fifo_event(event_writer, 'ready', protocol=2)
+        _write_fifo_event(event_writer, 'ready', protocol=3)
         while True:
             try:
                 kind, payload = requests.get(timeout=.25)
@@ -1206,11 +1331,26 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
                 cancelled = request_id in session_state['cancelled']
                 session_state['cancelled'].discard(request_id)
             cleanup_completed = True
+            pin_result = None
             try:
                 if cancelled:
                     raise InterruptedError('Request cancelled before execution')
-                args = _arguments_from_request(request, interface)
-                exit_code = run(args, session_guard=supplicant_guard)
+                if request.get('taskType') == 'pin':
+                    cleanup_completed = False
+                    if wps_session is None:
+                        wps_session = WpsPinSession(interface, forward_wps)
+                    _write_fifo_event(event_writer, 'wpsAttemptStarted', requestId=request_id)
+                    pin_result = wps_session.run(request)
+                    cleanup_completed = pin_result.get('cleanupCompleted') is True
+                    exit_code = 0 if pin_result.get('success') else 1
+                else:
+                    if wps_session is not None:
+                        cleanup_completed = False
+                        child, wps_session = wps_session, None
+                        child.close()
+                        cleanup_completed = True
+                    args = _arguments_from_request(request, interface)
+                    exit_code = run(args, session_guard=supplicant_guard)
             except BaseException as error:
                 report('failed', error=repr(error), trace=traceback.format_exc())
                 exit_code = 1
@@ -1219,8 +1359,10 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
                     session_state['active'].clear()
                     session_state['activeRequestId'] = None
                 overall_deadline = handshake_deadline = None
+            fields = {key: value for key, value in (pin_result or {}).items()
+                      if key not in ('type', 'requestId', 'exitCode', 'cleanupCompleted')}
             _write_fifo_event(event_writer, 'result', requestId=request_id, exitCode=exit_code,
-                              cleanupCompleted=cleanup_completed)
+                              cleanupCompleted=cleanup_completed, **fields)
             request_id = None
             if not cleanup_completed:
                 break
@@ -1237,17 +1379,24 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
         return 1
     finally:
         stop_requested.set()
+        if wps_session is not None:
+            try:
+                wps_session.close()
+            except BaseException as error:
+                wps_cleaned = False
+                report('cleanupError', operation='close WPS child', error=repr(error))
         if supplicant_guard is not None:
             try:
                 if not supplicant_guard.release():
                     raise RuntimeError('System supplicant recovery was not confirmed; check guard logs')
-                supplicant_restored = True
+                supplicant_restored = wps_cleaned
             except Exception as error:
                 supplicant_restored = False
                 report('cleanupError', operation='resume system wpa_supplicant', error=repr(error))
             finally:
                 supplicant_guard = None
         if event_writer is not None:
+            supplicant_restored = supplicant_restored and wps_cleaned
             try:
                 _write_fifo_event(event_writer, 'stopped', supplicantRestored=supplicant_restored)
             except (BrokenPipeError, OSError):

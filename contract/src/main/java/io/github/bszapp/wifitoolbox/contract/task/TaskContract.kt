@@ -13,7 +13,7 @@ import kotlinx.parcelize.Parcelize
  *
  * ## 并发与任务 ID
  *
- * 普通任务同时只允许一个运行；弱密码检测任务共享一个调度器，可各自排队、冷却或占用窗口。
+ * 普通任务同时只允许一个运行；漏洞检测内的弱密码与PIN记录共享一个调度器，可各自排队、冷却或占用窗口。
  * 任务请求被接受后才分配 ID；
  * ID 从 1 开始，在 Service 生命周期内严格递增且不复用。被任务占用或参数校验拒绝的请求
  * 不分配 ID。Service 重启后任务及其 ID 空间重新开始。
@@ -113,6 +113,14 @@ enum class TaskExecutionState {
 
 @Parcelize
 sealed class TaskProgress : Parcelable {
+    data class SecurityAudit(
+        val revision: Long,
+        val networkCount: Int,
+        val config: PskSecurityAuditConfig,
+        val pinConfig: WpsSecurityAuditConfig,
+        val windows: List<String> = emptyList(),
+    ) : TaskProgress()
+
     data class PskSecurityAudit(
         val revision: Long,
         val networkCount: Int,
@@ -263,6 +271,12 @@ data class WpsPinTaskInput(val ssid: String, val pin: String, val localMac: Stri
 
 @Parcelize
 sealed class TaskRequestPayload : Parcelable {
+    /** 两类输入共用的服务端顶层任务；具体网络及候选仍由各输入接口提交。 */
+    data class SecurityAudit(
+        val config: PskSecurityAuditConfig,
+        val pinConfig: WpsSecurityAuditConfig,
+    ) : TaskRequestPayload()
+
     data class PskSecurityAudit(val input: PskSecurityAuditTaskInput) : TaskRequestPayload()
 
     data class WpsSecurityAudit(val input: WpsSecurityAuditTaskInput) : TaskRequestPayload()

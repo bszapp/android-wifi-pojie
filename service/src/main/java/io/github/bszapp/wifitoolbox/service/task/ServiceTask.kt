@@ -21,11 +21,12 @@ internal class TaskContext(
     private val checkAttempt: (() -> Unit)? = null,
     private val logPrefix: String = "",
     val auditConfiguration: (() -> io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditConfig)? = null,
+    private val auditKind: io.github.bszapp.wifitoolbox.contract.task.AuditRecordKind? = null,
 ) {
     fun recordCapturedNetwork(network: io.github.bszapp.wifitoolbox.contract.task.WpsCapturedNetwork) =
         manager.recordCapturedNetwork(taskId, network)
 
-    fun log(text: String) = manager.appendLog(taskId, logPrefix + text)
+    fun log(text: String) = manager.appendLog(taskId, logPrefix + text, auditKind = auditKind)
 
     /** 每次尝试的精简结果或异常，不受详细日志开关过滤。 */
     fun logAuditResult(text: String) = manager.appendLog(taskId, text, compactAuditEntry = true)
@@ -41,14 +42,17 @@ internal class TaskContext(
     }
 
     fun forAttempt(ssid: String, onProgress: (TaskProgress) -> Unit, check: () -> Unit,
-        configuration: () -> io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditConfig) =
-        TaskContext(taskId, manager, onProgress, check, "[$ssid] ", configuration)
+        configuration: () -> io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditConfig,
+        kind: io.github.bszapp.wifitoolbox.contract.task.AuditRecordKind = io.github.bszapp.wifitoolbox.contract.task.AuditRecordKind.DICTIONARY) =
+        TaskContext(taskId, manager, onProgress, check, "[$ssid] ", configuration, kind)
 
     fun publishAuditNetworks(config: io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditConfig,
         networks: List<io.github.bszapp.wifitoolbox.contract.task.AuditRecord>,
-        windows: List<String> = emptyList()) =
+        windows: List<String> = emptyList(),
+        pinConfig: io.github.bszapp.wifitoolbox.contract.task.WpsSecurityAuditConfig =
+            io.github.bszapp.wifitoolbox.contract.task.WpsSecurityAuditConfig()) =
         manager.updateAuditNetworks(taskId, networks) { revision, active ->
-            TaskProgress.PskSecurityAudit(revision, active, config, windows)
+            TaskProgress.SecurityAudit(revision, active, config, pinConfig, windows)
         }
 
     fun publishAuditNetworks(config: io.github.bszapp.wifitoolbox.contract.task.WpsSecurityAuditConfig,

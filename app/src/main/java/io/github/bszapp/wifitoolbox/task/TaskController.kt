@@ -55,7 +55,7 @@ class TaskController(
     override fun configurePskSecurityAudit(config: PskSecurityAuditConfig) {
         auditSettings.password.set(config)
         val target = state.value.tasks.values.filter {
-            it.snapshot.request.payload is TaskRequestPayload.PskSecurityAudit
+            it.snapshot.request.payload is TaskRequestPayload.SecurityAudit
         }.maxByOrNull { it.snapshot.taskId }
         target?.let { updateTask(it.snapshot.taskId, TaskUpdateRequest(TaskUpdatePayload.PskSecurityAuditConfigure(config))) }
     }
@@ -63,7 +63,7 @@ class TaskController(
     override fun configureWpsSecurityAudit(config: WpsSecurityAuditConfig) {
         auditSettings.wps.set(config)
         val target = state.value.tasks.values.filter {
-            it.snapshot.request.payload is TaskRequestPayload.WpsSecurityAudit
+            it.snapshot.request.payload is TaskRequestPayload.SecurityAudit
         }.maxByOrNull { it.snapshot.taskId }
         if (target != null) {
             updateTask(
@@ -273,7 +273,7 @@ class TaskController(
             try {
                 check(isCurrent(binding)) { "服务未连接" }
                 require(input.targets.isNotEmpty()) { "至少选择一个网络" }
-                val request = TaskStartRequest.wpsPskSecurityAudit(input)
+                val request = TaskStartRequest.wpsPskSecurityAudit(input.copy(schedulerConfig = auditConfig.value))
                 require(PagedDataTransport.bytes(request).size <= 64 * 1024) { "PIN漏洞检测请求元数据过大，请减少网络选择" }
                 val id = binding.service.startTask(request)
                 val snapshot = binding.service.getTaskSnapshot(id)
@@ -426,16 +426,15 @@ class TaskController(
     /** 完整同步后只接受每种类型最新任务的配置；保存设置时不再次向服务发送更新。 */
     private fun acceptServiceConfigurations(binding: Binding) {
         val tasks = _state.value.tasks.values
-        val password = tasks.filter { it.snapshot.request.payload is TaskRequestPayload.PskSecurityAudit }
-            .maxByOrNull { it.snapshot.taskId }?.snapshot?.let { snapshot ->
-                snapshot.taskId to ((snapshot.progress as? TaskProgress.PskSecurityAudit)?.config
-                    ?: (snapshot.request.payload as TaskRequestPayload.PskSecurityAudit).input.config)
-            }
-        val wps = tasks.filter { it.snapshot.request.payload is TaskRequestPayload.WpsSecurityAudit }
-            .maxByOrNull { it.snapshot.taskId }?.snapshot?.let { snapshot ->
-                snapshot.taskId to ((snapshot.progress as? TaskProgress.WpsSecurityAudit)?.config
-                    ?: (snapshot.request.payload as TaskRequestPayload.WpsSecurityAudit).input.config)
-            }
+        val latest = tasks.filter { it.snapshot.request.payload is TaskRequestPayload.SecurityAudit }
+            .maxByOrNull { it.snapshot.taskId }
+        val snapshot = latest?.snapshot
+        val progress = snapshot?.progress as? TaskProgress.SecurityAudit
+        val initial = snapshot?.request?.payload as? TaskRequestPayload.SecurityAudit
+        val password = if (snapshot != null && initial != null)
+            snapshot.taskId to (progress?.config ?: initial.config) else null
+        val wps = if (snapshot != null && initial != null && latest?.auditNetworks.orEmpty().any { it is AuditRecord.Wps })
+            snapshot.taskId to (progress?.pinConfig ?: initial.pinConfig) else null
         scope.launch(Dispatchers.Main.immediate) {
             if (!isCurrent(binding)) return@launch
             if (password != null && password != binding.lastPasswordConfig) {
@@ -476,6 +475,7 @@ class TaskController(
         val progress = _state.value.tasks[taskId]?.snapshot?.progress
         val revisionOf: (TaskProgress) -> Long? = {
             when (it) {
+                is TaskProgress.SecurityAudit -> it.revision
                 is TaskProgress.PskSecurityAudit -> it.revision
                 is TaskProgress.WpsSecurityAudit -> it.revision
                 else -> null

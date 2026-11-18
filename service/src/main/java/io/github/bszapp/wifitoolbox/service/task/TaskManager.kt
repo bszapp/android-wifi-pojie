@@ -65,29 +65,8 @@ internal class TaskManager(
 
     fun start(request: TaskStartRequest): Long {
         require(request.payload !is TaskRequestPayload.PskSecurityAudit) { "弱密码检测必须通过字典流接口启动" }
-        val wps = request.payload as? TaskRequestPayload.WpsSecurityAudit
-        if (wps != null) {
-            validate(request)
-            return synchronized(lock) {
-                val running = currentTaskId?.let(records::get)
-                if (running == null) createTask(request)
-                else {
-                    val current = running.snapshot.request.payload as? TaskRequestPayload.WpsSecurityAudit
-                        ?: error("已有其他任务正在运行")
-                    if (running.activeTask == null) {
-                        val pending = current.input.targets + running.pendingUpdates.flatMap {
-                            (it.payload as? TaskUpdatePayload.WpsSecurityAuditAdd)?.targets.orEmpty()
-                        }
-                        val keys = pending.map { wpsAuditTargetKey(it.ssid, it.mac) }.toSet()
-                        check(wps.input.targets.none { wpsAuditTargetKey(it.ssid, it.mac) in keys }) { "目标网络已在运行队列中" }
-                    }
-                    val update = TaskUpdateRequest(TaskUpdatePayload.WpsSecurityAuditAdd(wps.input.targets))
-                    val accepted = running.activeTask?.update(update) ?: run { running.pendingUpdates.addLast(update); true }
-                    check(accepted) { "目标网络已在队列中，或本批任务已结束" }
-                    running.snapshot.taskId
-                }
-            }
-        }
+        require(request.payload !is TaskRequestPayload.SecurityAudit) { "请通过具体检测类型提交漏洞检测任务" }
+        (request.payload as? TaskRequestPayload.WpsSecurityAudit)?.let { return runPinAudit(it.input) }
         return createTask(request)
     }
 
@@ -116,6 +95,46 @@ internal class TaskManager(
         return record.snapshot.taskId
     }
 
+    private fun newAuditDispatcher(config: PskSecurityAuditConfig, pin: WpsSecurityAuditConfig): SecurityAuditDispatcher {
+        val api = androidApiProvider() ?: error("AndroidApi尚未初始化")
+        return SecurityAuditDispatcher(config, PskSecurityAuditConnectWorker(api, wifiLogAnalyzer, terminalManager),
+            ::managedInterfaces, pin) { target, selected, context, changed ->
+            WpsSecurityAuditAttempt(target, selected, terminalManager, api, scanResultsProvider,
+                onSavedWifiNetworksChanged, onError, context, changed)
+        }
+    }
+
+    private fun runPinAudit(input: WpsSecurityAuditTaskInput): Long {
+        validateWpsAudit(input)
+        validateAuditConfig(input.schedulerConfig)
+        require(PagedDataTransport.bytes(input).size <= 64 * 1024) { "PIN检测请求元数据过大" }
+        val (parent, created) = synchronized(lock) {
+            check(!closed) { "任务管理器已关闭" }
+            val current = currentTaskId?.let(records::get)
+            check(current == null || current.snapshot.request.payload is TaskRequestPayload.SecurityAudit &&
+                current.snapshot.state == TaskExecutionState.RUNNING && !current.stopRequested) { "已有其他任务正在运行或漏洞检测正在结束" }
+            val dispatcher = current?.auditDispatcher ?: newAuditDispatcher(input.schedulerConfig, input.config)
+            check(dispatcher.isAccepting()) { "漏洞检测正在结束" }
+            val isNew = current == null
+            val record = current ?: run {
+                check(nextTaskId < Long.MAX_VALUE) { "任务ID已耗尽" }
+                val id = nextTaskId++
+                TaskRecord(TaskSnapshot(id, TaskStartRequest(TaskRequestPayload.SecurityAudit(input.schedulerConfig, input.config)),
+                    TaskExecutionState.RUNNING, null), auditDispatcher = dispatcher).also {
+                    records[id] = it
+                    currentTaskId = id
+                }
+            }
+            check(dispatcher.configure(input.schedulerConfig) && dispatcher.configurePins(input.config) &&
+                dispatcher.submitPins(input.targets, TaskContext(record.snapshot.taskId, this))) { "漏洞检测正在结束" }
+            if (isNew) taskExecutor.execute { executeAudit(dispatcher, record.snapshot.taskId) }
+            record to isNew
+        }
+        if (created) broadcastManagerChanged(parent.snapshot)
+        appendLog(parent.snapshot.taskId, "漏洞检测已加入${input.targets.size}条PIN测试记录", compactAuditEntry = true)
+        return parent.snapshot.taskId
+    }
+
     /** 单条内部记录沿用原有事务。 */
     fun runPskSecurityAudit(request: TaskStartRequest, fd: ParcelFileDescriptor): Long =
         runPskSecurityAuditRecords(request, fd, 1)
@@ -133,23 +152,21 @@ internal class TaskManager(
         val (record, created) = synchronized(lock) {
             check(!closed) { "任务管理器已关闭" }
             val current = currentTaskId?.let(records::get)
-            check(current == null || current.snapshot.request.payload is TaskRequestPayload.PskSecurityAudit &&
+            check(current == null || current.snapshot.request.payload is TaskRequestPayload.SecurityAudit &&
                 current.snapshot.state == TaskExecutionState.RUNNING && !current.stopRequested) {
                 "已有其他任务正在运行或弱密码检测正在结束"
             }
             val isNew = current == null
             val dispatcher = current?.auditDispatcher ?: run {
                 check(isNew) { "弱密码检测调度器不可用" }
-                PskSecurityAuditDispatcher(input.config,
-                    PskSecurityAuditConnectWorker(androidApiProvider() ?: error("AndroidApi 尚未初始化"), wifiLogAnalyzer, terminalManager),
-                    ::managedInterfaces)
+                newAuditDispatcher(input.config, WpsSecurityAuditConfig())
             }
             check(dispatcher.isAccepting()) { "弱密码检测正在结束" }
             val parent = current ?: run {
                 check(nextTaskId < Long.MAX_VALUE) { "任务 ID 已耗尽" }
                 val id = nextTaskId++
-                TaskRecord(TaskSnapshot(id, request, TaskExecutionState.RUNNING, null),
-                    auditDispatcher = dispatcher).also {
+                TaskRecord(TaskSnapshot(id, TaskStartRequest(TaskRequestPayload.SecurityAudit(input.config, dispatcher.currentPinConfig())),
+                    TaskExecutionState.RUNNING, null), auditDispatcher = dispatcher).also {
                     records[id] = it
                     currentTaskId = id
                 }
@@ -187,7 +204,7 @@ internal class TaskManager(
         val taskId = synchronized(lock) {
             check(!closed) { "任务管理器已关闭" }
             val parent = currentTaskId?.let(records::get)?.takeIf {
-                it.snapshot.request.payload is TaskRequestPayload.PskSecurityAudit &&
+                it.snapshot.request.payload is TaskRequestPayload.SecurityAudit &&
                     it.snapshot.state == TaskExecutionState.RUNNING && !it.stopRequested
             } ?: error("没有运行中的弱密码检测")
             val dispatcher = parent.auditDispatcher?.takeIf { it.isAccepting() }
@@ -205,7 +222,7 @@ internal class TaskManager(
         return taskId
     }
 
-    private fun executeAudit(dispatcher: PskSecurityAuditDispatcher, taskId: Long) {
+    private fun executeAudit(dispatcher: SecurityAuditDispatcher, taskId: Long) {
         try {
             appendLog(taskId, "任务开始", compactAuditEntry = true)
             dispatcher.run()
@@ -222,7 +239,8 @@ internal class TaskManager(
     fun auditTaskIds(offset: Int): LongArray = synchronized(lock) {
         require(offset >= 0)
         records.values.asSequence().filter {
-            it.snapshot.request.payload is TaskRequestPayload.PskSecurityAudit ||
+            it.snapshot.request.payload is TaskRequestPayload.SecurityAudit ||
+                it.snapshot.request.payload is TaskRequestPayload.PskSecurityAudit ||
                 it.snapshot.request.payload is TaskRequestPayload.WpsSecurityAudit
         }
             .drop(offset).take(100).map { it.snapshot.taskId }.toList().toLongArray()
@@ -275,21 +293,18 @@ internal class TaskManager(
     fun update(taskId: Long, update: TaskUpdateRequest): Boolean {
         val task = synchronized(lock) {
             val record = records[taskId] ?: return false
-            // 已结束任务仍可接受配置更新，只更新快照，不重新运行任务。
-            if (record.snapshot.state == TaskExecutionState.FINISHED) {
+            if (record.snapshot.state == TaskExecutionState.FINISHED &&
+                record.snapshot.request.payload is TaskRequestPayload.SecurityAudit) {
+                val initial = record.snapshot.request.payload as TaskRequestPayload.SecurityAudit
+                val previous = record.snapshot.progress as? TaskProgress.SecurityAudit
+                    ?: TaskProgress.SecurityAudit(record.auditRevision, 0, initial.config, initial.pinConfig)
                 when (val payload = update.payload) {
                     is TaskUpdatePayload.PskSecurityAuditConfigure -> {
-                        require(record.snapshot.request.payload is TaskRequestPayload.PskSecurityAudit)
-                        val previous = record.snapshot.progress as? TaskProgress.PskSecurityAudit
-                        updateProgress(taskId, previous?.copy(config = payload.config)
-                            ?: TaskProgress.PskSecurityAudit(record.auditRevision, 0, payload.config), allowFinished = true)
+                        updateProgress(taskId, previous.copy(config = payload.config), allowFinished = true)
                         return true
                     }
                     is TaskUpdatePayload.WpsSecurityAuditConfigure -> {
-                        require(record.snapshot.request.payload is TaskRequestPayload.WpsSecurityAudit)
-                        val previous = record.snapshot.progress as? TaskProgress.WpsSecurityAudit
-                        updateProgress(taskId, previous?.copy(config = payload.config)
-                            ?: TaskProgress.WpsSecurityAudit(record.auditRevision, 0, payload.config), allowFinished = true)
+                        updateProgress(taskId, previous.copy(pinConfig = payload.config), allowFinished = true)
                         return true
                     }
                     else -> Unit
@@ -298,6 +313,8 @@ internal class TaskManager(
             record.auditDispatcher?.let { dispatcher ->
                 validateUpdate(record.snapshot, update)
                 return when (val payload = update.payload) {
+                    is TaskUpdatePayload.WpsSecurityAuditConfigure ->
+                        record.snapshot.state == TaskExecutionState.RUNNING && dispatcher.configurePins(payload.config)
                     is TaskUpdatePayload.PskSecurityAuditConfigure ->
                         record.snapshot.state == TaskExecutionState.RUNNING && dispatcher.configure(payload.config)
                     is TaskUpdatePayload.PskSecurityAuditStopRecord -> {
@@ -433,16 +450,21 @@ internal class TaskManager(
         callbacks.unregister(callback)
     }
 
-    internal fun appendLog(taskId: Long, text: String, compactAuditEntry: Boolean = false) {
+    internal fun appendLog(taskId: Long, text: String, compactAuditEntry: Boolean = false, auditKind: AuditRecordKind? = null) {
         val ranges = synchronized(lock) {
             val record = records[taskId] ?: return
             // 在分配日志ID、缓存和广播之前过滤，关闭详细日志时不积累原始输出。
             val detailedLogging = when (val payload = record.snapshot.request.payload) {
+                is TaskRequestPayload.SecurityAudit -> {
+                    val progress = record.snapshot.progress as? TaskProgress.SecurityAudit
+                    val password = record.auditDispatcher?.currentConfig()?.detailedLogging ?: progress?.config?.detailedLogging ?: payload.config.detailedLogging
+                    val pin = record.auditDispatcher?.currentPinConfig()?.detailedLogging ?: progress?.pinConfig?.detailedLogging ?: payload.pinConfig.detailedLogging
+                    when (auditKind) { AuditRecordKind.DICTIONARY -> password; AuditRecordKind.WPS -> pin; null -> password || pin }
+                }
                 is TaskRequestPayload.PskSecurityAudit -> record.auditDispatcher?.currentConfig()?.detailedLogging
                     ?: (record.snapshot.progress as? TaskProgress.PskSecurityAudit)?.config?.detailedLogging
                     ?: payload.input.config.detailedLogging
-                is TaskRequestPayload.WpsSecurityAudit -> (record.activeTask as? WpsSecurityAuditTask)?.currentConfig()?.detailedLogging
-                    ?: (record.snapshot.progress as? TaskProgress.WpsSecurityAudit)?.config?.detailedLogging
+                is TaskRequestPayload.WpsSecurityAudit -> (record.snapshot.progress as? TaskProgress.WpsSecurityAudit)?.config?.detailedLogging
                     ?: payload.input.config.detailedLogging
                 else -> true
             }
@@ -485,57 +507,23 @@ internal class TaskManager(
     }
 
     internal fun auditNotificationText(): String? = synchronized(lock) {
-        val auditTask = currentTaskId?.let(records::get)?.takeIf { it.auditDispatcher != null &&
-            it.snapshot.state == TaskExecutionState.RUNNING }
-        if (auditTask != null) {
-            val active = auditTask.auditNetworks.filterIsInstance<AuditRecord.Dictionary>()
-                .filter { it.active }
-            val windows = (auditTask.snapshot.progress as? TaskProgress.PskSecurityAudit)?.windows.orEmpty()
-            if (windows.isNotEmpty()) {
-                val busy = active.mapNotNull { entry -> entry.window?.let { it to entry } }.toMap()
-                return@synchronized "正在进行密码测试\n" + windows.joinToString("\n") { window ->
-                    val entry = busy[window]
-                    if (entry == null) "$window> IDLE" else "$window> ${entry.ssid},${entry.attemptPassword ?: "?"}"
-                }
-            }
-            val connecting = active.firstOrNull { it.state == PskSecurityAuditNetworkState.CONNECTING }
-            return@synchronized if (connecting != null) "弱密码检测：${connecting.ssid} · ${connecting.message}"
-                else "弱密码检测：${active.size} 个任务等待窗口或冷却"
-        }
-        val record = currentTaskId?.let(records::get) ?: return@synchronized null
-        val isDictionary = record.snapshot.request.payload is TaskRequestPayload.PskSecurityAudit
-        if (!isDictionary && record.snapshot.request.payload !is TaskRequestPayload.WpsSecurityAudit) {
-            return@synchronized null
-        }
-        val active = record.auditNetworks.filter { it.active }
-        // 多线程：按窗口逐行列出每张网卡此刻在做什么，空闲窗口也占一行。
-        val windows = (record.snapshot.progress as? TaskProgress.PskSecurityAudit)?.windows.orEmpty()
+        val task = currentTaskId?.let(records::get)?.takeIf {
+            it.auditDispatcher != null && it.snapshot.state == TaskExecutionState.RUNNING
+        } ?: return@synchronized null
+        val active = task.auditNetworks.filter { it.active }
+        val windows = (task.snapshot.progress as? TaskProgress.SecurityAudit)?.windows.orEmpty()
         if (windows.isNotEmpty()) {
-            val busy = active.filterIsInstance<AuditRecord.Dictionary>()
-                .mapNotNull { entry -> entry.window?.let { it to entry } }.toMap()
-            val body = windows.joinToString("\n") { window ->
-                val job = busy[window]
-                if (job == null) "$window> IDLE"
-                else "$window> ${job.ssid},${job.attemptPassword ?: "?"}"
-            }
-            return "正在进行密码测试\n$body"
+            val busy = active.mapNotNull { record ->
+                when (record) {
+                    is AuditRecord.Dictionary -> record.window?.let { it to "弱密码,${record.ssid},${record.attemptPassword ?: "?"}" }
+                    is AuditRecord.Wps -> record.window?.let { it to "PIN,${record.ssid},${record.attemptPin ?: "?"}" }
+                }
+            }.toMap()
+            return@synchronized "漏洞检测\n" + windows.joinToString("\n") { "$it> ${busy[it] ?: "IDLE"}" }
         }
         val current = active.firstOrNull { it.state == PskSecurityAuditNetworkState.CONNECTING }
-        if (!isDictionary) {
-            val label = if (current != null) "${current.ssid} · ${current.message}" else "等待冷却"
-            return "PIN漏洞检测：$label"
-        }
-        val estimates = active.filterIsInstance<AuditRecord.Dictionary>()
-            .groupBy { it.ssid to (it.groupId ?: it.id) }.values.map { members ->
-                val latest = members.maxBy { it.updatedAt }
-                latest.groupAverageAttemptMillis?.times((latest.total -
-                    members.maxOf { it.poolCompleted ?: it.completed }).coerceAtLeast(0))
-            }
-        val remaining = if (estimates.any { it == null } || estimates.isEmpty()) "计算剩余时间"
-            else "预计剩余 ${formatDurationMinutes(estimates.filterNotNull().sum())}"
-        if (current != null) "弱密码检测：${current.ssid} · ${current.message}；$remaining"
-        else if (active.isNotEmpty()) "弱密码检测：等待冷却；$remaining"
-        else "弱密码检测：准备中"
+        if (current != null) "漏洞检测：${current.ssid}，${current.message}"
+        else "漏洞检测：${active.size}条记录等待窗口或冷却"
     }
 
     /** 旧版剩余时间格式：不足1分钟为「<1m」，其余按「Xd Xh Xm」拼接。 */
@@ -575,7 +563,7 @@ internal class TaskManager(
             val androidApi = androidApiProvider()
                 ?: throw IllegalStateException("AndroidApi 尚未初始化")
             val task = when (val payload = request.payload) {
-                is TaskRequestPayload.PskSecurityAudit -> error("弱密码检测任务由共享窗口调度器执行")
+                is TaskRequestPayload.SecurityAudit, is TaskRequestPayload.PskSecurityAudit -> error("漏洞检测任务由共享窗口调度器执行")
                 TaskRequestPayload.UsbMonitor -> UsbMonitorTask(terminalManager, acquireUsbMonitor)
                 is TaskRequestPayload.ConnectWifi -> {
                     createConnectionTask(payload.request, androidApi)
@@ -587,14 +575,7 @@ internal class TaskManager(
                     onSavedWifiNetworksChanged = onSavedWifiNetworksChanged,
                     onError = onError,
                 )
-                is TaskRequestPayload.WpsSecurityAudit -> WpsSecurityAuditTask(
-                    input = payload.input,
-                    terminals = terminalManager,
-                    androidApi = androidApi,
-                    scanResults = scanResultsProvider,
-                    onSavedWifiNetworksChanged = onSavedWifiNetworksChanged,
-                    onError = onError,
-                )
+                is TaskRequestPayload.WpsSecurityAudit -> error("PIN检测由共享窗口调度器执行")
                 is TaskRequestPayload.WpsPin -> {
                     val target = scanResultsProvider().filter {
                         it.SSID == payload.input.ssid && it.supportsWps()
@@ -649,6 +630,7 @@ internal class TaskManager(
 
     private fun validate(request: TaskStartRequest) {
         when (val payload = request.payload) {
+            is TaskRequestPayload.SecurityAudit -> error("请通过具体检测类型提交漏洞检测任务")
             is TaskRequestPayload.PskSecurityAudit -> validateAudit(payload.input)
             is TaskRequestPayload.WpsSecurityAudit -> validateWpsAudit(payload.input)
             TaskRequestPayload.UsbMonitor -> {
@@ -724,6 +706,25 @@ internal class TaskManager(
     private fun validateUpdate(snapshot: TaskSnapshot, update: TaskUpdateRequest) {
         val request = snapshot.request
         val requestPayload = request.payload
+        if (requestPayload is TaskRequestPayload.SecurityAudit) {
+            when (val payload = update.payload) {
+                is TaskUpdatePayload.PskSecurityAuditConfigure -> {
+                    val previous = (snapshot.progress as? TaskProgress.SecurityAudit)?.config ?: requestPayload.config
+                    if (payload.config.copy(detailedLogging = previous.detailedLogging) != previous)
+                        validateAuditConfig(payload.config)
+                }
+                is TaskUpdatePayload.WpsSecurityAuditConfigure -> {
+                    val previous = (snapshot.progress as? TaskProgress.SecurityAudit)?.pinConfig ?: requestPayload.pinConfig
+                    if (payload.config.copy(detailedLogging = previous.detailedLogging) != previous)
+                        validateWpsAuditConfig(payload.config)
+                }
+                is TaskUpdatePayload.PskSecurityAuditStopRecord -> java.util.UUID.fromString(payload.recordId)
+                is TaskUpdatePayload.PskSecurityAuditStopGroup -> java.util.UUID.fromString(payload.groupId)
+                is TaskUpdatePayload.PskSecurityAuditRemove -> require(payload.ssid.toByteArray(Charsets.UTF_8).size in 1..32)
+                else -> error("漏洞检测不支持此更新")
+            }
+            return
+        }
         if (requestPayload is TaskRequestPayload.PskSecurityAudit) {
             when (val payload = update.payload) {
                 is TaskUpdatePayload.PskSecurityAuditConfigure -> {
@@ -800,14 +801,18 @@ internal class TaskManager(
     }
 
     private fun validateWpsAuditConfig(config: WpsSecurityAuditConfig) {
-        require(config.interfaceName.matches(Regex("[A-Za-z0-9_.-]{1,15}"))) { "非法网卡名" }
-        require(android.os.Process.myUid() == 0) { "PIN漏洞检测需要 Root 工作模式" }
+        validateNetworkCardEnvironment()
+        require(config.attemptTimeoutMillis in 1000L..10000L) { "PIN单次尝试时间超出范围" }
+        require(android.os.Process.myUid() == 0) { "PIN检测需要Root工作模式" }
         check(normalModeTaskReadyProvider()) { "PIN漏洞检测只能在普通模式且容器环境已配置时运行" }
         require(config.retryCount in 0..6 && config.cooldownBaseMillis in 0..8000) { "重试/冷却配置非法" }
         require(config.macChangeThreshold in 1..5) { "异常时更换的连续重试次数应为 1～5" }
         require(config.maxAttemptsPerNetwork >= 0) { "单网络尝试上限不能为负" }
         require(terminalManager.isContainerSystemInstalled()) { "容器系统尚未安装" }
         require(terminalManager.hasRootfsFile("wlantool/wps.py")) { "容器缺少 wps.py，请更新容器系统" }
+        require(terminalManager.rootfsFileContains("wlantool/managed_connect.py", "class WpsPinSession")) {
+            "容器系统版本过旧，请更新以支持统一漏洞检测"
+        }
         require(terminalManager.hasRootfsFile("bin/pixiewps")) { "容器缺少 pixiewps，请更新容器系统" }
     }
 
@@ -998,7 +1003,7 @@ internal class TaskManager(
         var snapshot: TaskSnapshot,
         val logs: ArrayList<TaskLogEntry> = ArrayList(),
         val capturedNetworks: ArrayList<WpsCapturedNetwork> = ArrayList(),
-        val auditDispatcher: PskSecurityAuditDispatcher? = null,
+        val auditDispatcher: SecurityAuditDispatcher? = null,
         var auditNetworks: List<AuditRecord> = emptyList(),
         var auditRevision: Long = 0,
         var nextLogId: Long = 0L,

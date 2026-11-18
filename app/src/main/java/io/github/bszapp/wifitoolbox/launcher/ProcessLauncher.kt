@@ -402,7 +402,7 @@ class ProcessLauncher(
     suspend fun restart(force: Boolean = false) = withContext(Dispatchers.Main) {
         val info = requireNotNull(_state.value.serviceInfo) { "缺少原服务启动信息" }
         val mode = requireNotNull(info.startupMode.toStartupMode()) { "未知服务启动方式" }
-        check(mode != StartupMode.OTHER) { "Other方式启动的服务请在原Shell中手动重新启动" }
+        check(mode != StartupMode.OTHER) { "Terminal[Custom]方式启动的服务请在原Shell中手动重新启动" }
         if (force) disconnect() else stop()
         launch(mode, info.serviceUid, info.servicePid)
     }
@@ -469,9 +469,9 @@ class ProcessLauncher(
 
 internal fun StartupMode?.displayName(): String = when (this) {
     StartupMode.SHIZUKU -> "Shizuku"
-    StartupMode.SHIZUKU_TERMINAL -> "Shizuku Terminal"
+    StartupMode.SHIZUKU_TERMINAL -> "Terminal[Shizuku]"
     StartupMode.ROOT -> "Root"
-    StartupMode.OTHER -> "Other"
+    StartupMode.OTHER -> "Terminal[Custom]"
     null -> "未知"
 }
 

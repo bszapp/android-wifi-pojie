@@ -58,6 +58,10 @@ internal class PskSecurityAuditConnectWorker(
             PskSecurityAuditNetworkCardWorker(terminalManager, androidApi::getDeviceName, it)
         }
 
+    fun performPin(interfaceName: String, request: org.json.JSONObject, timeoutMillis: Long,
+        context: TaskContext, onProgress: (WpsHandshakeProgress) -> Unit): WpsFifoSession.Result =
+        networkCardWorker(interfaceName).performPin(request, timeoutMillis, context, onProgress)
+
     /** 任务结束或切回系统连接方式时调用；必须等所有窗口的会话都收干净。 */
     fun closeNetworkCardSession(context: TaskContext) {
         closeUnusedNetworkCardSessions(emptySet(), context)
