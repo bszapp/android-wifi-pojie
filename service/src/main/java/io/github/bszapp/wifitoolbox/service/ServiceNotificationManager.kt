@@ -14,12 +14,6 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.Process
 import android.util.Log
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTarget
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTaskType
-import io.github.bszapp.wifitoolbox.contract.task.TaskExecutionState
-import io.github.bszapp.wifitoolbox.contract.task.TaskRequestPayload
-import io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot
-import io.github.bszapp.wifitoolbox.contract.wifilist.WifiMode
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -27,9 +21,7 @@ import java.util.concurrent.TimeUnit
 /** 服务状态的通知投影；网卡和任务状态始终从各自的管理器读取。 */
 @SuppressLint("PrivateApi", "SoonBlockedPrivateApi", "DiscouragedPrivateApi")
 internal class ServiceNotificationManager(
-    private val modeProvider: () -> WifiMode,
-    private val taskProvider: () -> TaskSnapshot?,
-    private val auditTextProvider: () -> String? = { null },
+    private val worldActivity: () -> String?,
     private val hashcatTaskCountProvider: () -> Int = { 0 },
     private val appUserIdProvider: () -> Int,
     private val onError: (String, Throwable) -> Unit,
@@ -62,20 +54,13 @@ internal class ServiceNotificationManager(
                 if (closed) return@execute
             }
             runCatching {
-                val modeText = if (modeProvider() == WifiMode.MONITOR) {
-                    "当前网卡处于monitor模式"
-                } else null
-                val regularTaskText = taskProvider()
-                    ?.takeIf { it.state == TaskExecutionState.RUNNING }
-                    ?.let { auditTextProvider() ?: "正在运行${taskName(it)}任务" }
+                val regularTaskText = worldActivity()
                 val hashcatCount = hashcatTaskCountProvider()
                 val taskText = listOfNotNull(regularTaskText,
                     if (hashcatCount > 0) "正在运行${hashcatCount}个 WPA Hashcat 任务" else null,
                 ).takeIf { it.isNotEmpty() }?.joinToString("；")
-                val api = backend ?: NotificationBackend(appUserIdProvider(), {
-                    taskProvider()?.request?.payload is TaskRequestPayload.SecurityAudit
-                }).also { backend = it }
-                update(api, MODE_NOTIFICATION_ID, modeText)
+                val api = backend ?: NotificationBackend(appUserIdProvider()).also { backend = it }
+                update(api, MODE_NOTIFICATION_ID, null)
                 update(api, TASK_NOTIFICATION_ID, taskText)
                 lastError = null
             }.onFailure { reportError("更新服务常驻通知", it) }
@@ -117,24 +102,7 @@ internal class ServiceNotificationManager(
         onError(operation, error)
     }
 
-    private fun taskName(task: TaskSnapshot): String = when (val payload = task.request.payload) {
-        is TaskRequestPayload.SecurityAudit -> "漏洞检测"
-        TaskRequestPayload.UsbMonitor -> "电脑控制"
-        is TaskRequestPayload.WpsPbc -> "WPS-PBC"
-        is TaskRequestPayload.WpsPin -> "WPS PIN"
-        is TaskRequestPayload.PskSecurityAudit -> "弱密码检测"
-        is TaskRequestPayload.WpsSecurityAudit -> "PIN漏洞检测"
-        is TaskRequestPayload.ConnectWifi -> {
-            val input = payload.request.input
-            when {
-                input.target is ConnectWifiTarget.NetworkCard -> "测试连通性（网卡）"
-                input.type == ConnectWifiTaskType.USE_SAVED_NETWORK -> "使用已保存的网络连接"
-                else -> "连接到网络"
-            }
-        }
-    }
-
-    private class NotificationBackend(private val appUserId: Int, private val isAudit: () -> Boolean) {
+    private class NotificationBackend(private val appUserId: Int) {
         private val uid = Process.myUid()
         private val userId = uid / PER_USER_RANGE
         private val shellUid = userId * PER_USER_RANGE + 2000
@@ -221,7 +189,7 @@ internal class ServiceNotificationManager(
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setComponent(ComponentName(APP_PACKAGE, "$APP_PACKAGE.MainActivity"))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-                .putExtra("open_security_audit", isAudit())
+
             val api = if (Build.VERSION.SDK_INT >= 26) {
                 SystemApi("activity", "android.app.IActivityManager")
             } else {

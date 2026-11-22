@@ -744,6 +744,9 @@ internal fun WifiGroupCard(
     onConnect: () -> Unit,
     onWpsPin: () -> Unit = {},
     onDisconnect: () -> Unit = {},
+    onManageConfig: ((Int) -> Unit)? = null,
+    onConnectSaved: ((Int) -> Unit)? = null,
+    routedPin: Boolean = false,
     onUpdateConfig: (networkId: Int, patch: WifiConfigPatch) -> Unit = { _, _ -> },
 ) {
     val isConnected = group.isConnected
@@ -885,6 +888,9 @@ internal fun WifiGroupCard(
                 monitorMode = monitorMode,
                 allowWpsPin = allowWpsPin,
                 onWpsPin = onWpsPin,
+                onManageConfig = onManageConfig,
+                onConnectSaved = onConnectSaved,
+                routedPin = routedPin,
                 onUpdateConfig = onUpdateConfig,
             )
         }

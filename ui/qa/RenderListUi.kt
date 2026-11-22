@@ -37,7 +37,7 @@ import io.github.bszapp.wifitoolbox.ui.navigation.Route
 import io.github.bszapp.wifitoolbox.ui.navigation.rememberNavigator
 import io.github.bszapp.wifitoolbox.ui.theme.ColorMode
 import io.github.bszapp.wifitoolbox.ui.theme.LocalColorMode
-import io.github.bszapp.wifitoolbox.ui.screen.ListPageContent
+import io.github.bszapp.wifitoolbox.ui.screen.old.ListPageContent
 import io.github.bszapp.wifitoolbox.ui.screen.UsbMonitorTaskContentPreview
 import io.github.bszapp.wifitoolbox.ui.screen.UsbMonitorTaskContentWaitingPreview
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.ConnectWifiTaskSheetConfigPreview

@@ -12,7 +12,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 /** App 所有的只读详情快照。正文全部落盘，每块与单次 IPC 限制为 64 KiB。 */
-internal class MonitorCommunicationDetailCache(private val context: Context) {
+internal class MonitorCommunicationDetailCache(private val context: Context, private val folder: String = "capture-details") {
     private data class Channel(val size: Long, val complete: Boolean)
     private data class Snapshot(val directory: File, val session: Long, @Volatile var record: MonitorCommunicationRecord,
         @Volatile var channels: Map<MonitorCommunicationChannel, Channel>, val valid: () -> Boolean,
@@ -20,7 +20,7 @@ internal class MonitorCommunicationDetailCache(private val context: Context) {
         var refreshVersion: Long = 0L)
     private val snapshots = mutableMapOf<String, Snapshot>()
     private val root by lazy {
-        File(context.cacheDir, "capture-details").apply {
+        File(context.cacheDir, folder).apply {
             // 上次应用进程留下的临时快照没有可恢复的服务连接所有权。
             if (exists()) check(deleteRecursively())
             check(mkdirs())
@@ -102,8 +102,8 @@ internal class MonitorCommunicationDetailCache(private val context: Context) {
     }
 
     /** 服务通知后只追加各通道新增的字节；全部落盘后原子发布新长度和元数据。 */
-    suspend fun refresh(changedIds: Set<String>, read: (String, String, String, Long, MonitorCommunicationChannel) -> MonitorCommunicationDetailPage) {
-        val targets = synchronized(snapshots) { snapshots.values.toList() }
+    suspend fun refresh(changedIds: Set<String>, onlyToken: String? = null, read: (String, String, String, Long, MonitorCommunicationChannel) -> MonitorCommunicationDetailPage) {
+        val targets = synchronized(snapshots) { if (onlyToken == null) snapshots.values.toList() else listOfNotNull(snapshots[onlyToken]) }
         for (snapshot in targets) {
             if (!snapshot.valid() || snapshot.released || (!snapshot.needsRefresh &&
                 snapshot.record.id !in changedIds && snapshot.record.tcpStreamId !in changedIds)) continue

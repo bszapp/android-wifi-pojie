@@ -25,7 +25,22 @@ internal object WirelessInterfaceNetlink {
             else if (readInterfaceType(device.index) == 2) name else null
         }.sorted()
 
-    private fun readInterfaceType(index: Int): Int {
+    data class RadioInterface(val phy: String?, val mode: Int)
+
+    fun worldInterfaces(): Map<String, RadioInterface> =
+        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().mapNotNull { device ->
+            val link = File("/sys/class/net/${device.name}/phy80211")
+            val radio = runCatching { readRadio(device.index) }.getOrNull()
+            if (radio != null) return@mapNotNull device.name to radio
+            if (!link.exists()) return@mapNotNull null
+            val phy = runCatching { link.canonicalFile.name }.getOrNull()?.takeUnless { it == link.name }
+            // 保留实际观察到的接口。无法读取模式时，依赖该模式的配方不会匹配。
+            device.name to RadioInterface(phy, 0)
+        }.toMap()
+
+    private fun readInterfaceType(index: Int): Int = readRadio(index).mode
+
+    private fun readRadio(index: Int): RadioInterface {
         val fd = Os.socket(16, OsConstants.SOCK_RAW, 16)
         try {
             val addressClass = Class.forName("android.system.NetlinkSocketAddress")
@@ -73,9 +88,10 @@ internal object WirelessInterfaceNetlink {
             val family = request(16, 3, 1, attribute(2, "nl80211\u0000".toByteArray()))
                 .first { it.first == 1 }.second
             val familyId = ByteBuffer.wrap(family).order(ByteOrder.nativeOrder()).short.toInt() and 65535
-            val mode = request(familyId, 5, 2, attribute(3, ByteBuffer.allocate(4).order(ByteOrder.nativeOrder()).putInt(index).array()))
-                .first { it.first == 5 }.second
-            return ByteBuffer.wrap(mode).order(ByteOrder.nativeOrder()).int
+            val attrs = request(familyId, 5, 2, attribute(3, ByteBuffer.allocate(4).order(ByteOrder.nativeOrder()).putInt(index).array()))
+            fun intField(id: Int): Int? = attrs.firstOrNull { it.first == id && it.second.size >= 4 }
+                ?.let { ByteBuffer.wrap(it.second).order(ByteOrder.nativeOrder()).int }
+            return RadioInterface(intField(1)?.let { "phy$it" }, requireNotNull(intField(5)))
         } finally {
             Os.close(fd)
         }

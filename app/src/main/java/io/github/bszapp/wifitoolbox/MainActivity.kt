@@ -29,8 +29,6 @@ import androidx.lifecycle.HasDefaultViewModelProviderFactory
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import io.github.bszapp.wifitoolbox.contract.AppControllerProvider
 import io.github.bszapp.wifitoolbox.error.ErrorReport
@@ -54,7 +52,7 @@ class MainActivity : ComponentActivity() {
     private val controller by lazy { AppControllerProvider.get() }
     private var errorReportFile: File? = null
     private var errorReportLogFile: File? = null
-    private var openPskSecurityAudit by mutableStateOf(false)
+
     private val exportErrorReport = registerForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
@@ -93,7 +91,6 @@ class MainActivity : ComponentActivity() {
             return
         }
         app.startNormalRuntime()
-        openPskSecurityAudit = intent.getBooleanExtra("open_security_audit", false)
         enableEdgeToEdge()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
@@ -128,11 +125,7 @@ class MainActivity : ComponentActivity() {
                         ),
                     ) {
                         key(state.connectionId) {
-                            DefaultUI(dictionaryViewModel = dictionaryViewModel,
-                                openPskSecurityAudit = openPskSecurityAudit, onPskSecurityAuditOpened = {
-                                    openPskSecurityAudit = false
-                                    intent.removeExtra("open_security_audit")
-                                })
+                            DefaultUI(dictionaryViewModel = dictionaryViewModel)
                         }
                     }
                 } else if (!isRunning) {
@@ -151,7 +144,6 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (errorReportFile == null) openPskSecurityAudit = intent.getBooleanExtra("open_security_audit", false)
     }
 
     /** This branch creates framework Views only; no Compose or UI ViewModel is loaded. */

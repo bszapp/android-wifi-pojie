@@ -2,6 +2,8 @@
 
 package io.github.bszapp.wifitoolbox.ui.widget.wifilist
 
+import io.github.bszapp.wifitoolbox.contract.world.WorldLinkInfo
+import io.github.bszapp.wifitoolbox.contract.world.toWorldLinkInfo
 import android.net.wifi.ScanResult
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiInfo
@@ -112,7 +114,7 @@ private enum class WifiDetailStage {
 private data class MergedAccessPoint(
     val key: String,
     val scanned: ScanResult? = null,
-    val virtual: WifiInfo? = null,
+    val virtual: WorldLinkInfo? = null,
     val captured: MonitorAccessPoint? = null,
 )
 
@@ -141,7 +143,7 @@ private fun mergeAccessPoints(
         entries += MergedAccessPoint(key = "scan-$index", scanned = network, captured = captured)
     }
 
-    group.virtualAccessPoint?.let { virtual ->
+    (group.unscannedLink ?: group.virtualAccessPoint?.toWorldLinkInfo())?.let { virtual ->
         val bssid = virtual.bssid?.lowercase() ?: ""
         val captured = capturedByBssid[bssid]?.takeIf { bssid.isNotEmpty() }
         if (captured != null) used.add(bssid)
@@ -167,6 +169,7 @@ fun WifiDetailSheet(
     onDismissFinished: () -> Unit,
     capturedAccessPoints: List<MonitorAccessPoint> = emptyList(),
     deviceAssessments: Map<String, WifiDeviceAssessment> = emptyMap(),
+    onOpenCommunication: ((String, String) -> Unit)? = null,
     deviceDetailContent: @Composable (MonitorAccessPoint, MonitorDevice) -> Unit = { _, _ -> },
 ) {
     val safeBottom = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()
@@ -290,7 +293,8 @@ fun WifiDetailSheet(
                         onCommunicationClick = { device ->
                             selectedAccessPoint?.captured?.bssid?.let { bssid ->
                                 onDismiss()
-                                navigator.push(Route.Capture(bssid, device.mac))
+                                if (onOpenCommunication != null) onOpenCommunication(bssid, device.mac)
+                                else navigator.push(Route.Capture(bssid, device.mac))
                             }
                         },
                     )
@@ -346,7 +350,7 @@ private fun WifiNetworkDetailContent(
             }
         }
 
-        val connection = group.connection
+        val connection = group.routedLink ?: group.connection?.toWorldLinkInfo()
         if (connection != null) {
             val scope = rememberCoroutineScope()
             TabRow(
@@ -676,33 +680,30 @@ private fun DeviceDetailContent(
 // ── 连接信息页 ────────────────────────────────────────────────────────────────
 
 @Composable
-private fun WifiConnectionInfoPage(info: WifiInfo) {
+private fun WifiConnectionInfoPage(info: WorldLinkInfo) {
     val rows = buildList {
         add("状态" to "已连接")
-        add("SSID" to info.ssid.removeSurrounding("\""))
-        info.bssid?.takeIf { it.isNotBlank() }?.let { add("BSSID" to it) }
-        add("配置 ID" to info.networkId.toString())
-        info.macAddress?.takeIf { it.isNotBlank() }?.let { add("当前连接 MAC" to it) }
-        add("信号强度" to "${info.rssi} dBm")
-        add("频率" to "${info.frequency} MHz")
-        add("信道" to (frequencyToChannel(info.frequency)?.toString() ?: "未知"))
-        add("频段" to frequencyBand(info.frequency))
+        add("SSID" to info.ssid)
+        info.bssid?.let { add("BSSID" to it) }
+        info.savedId?.let { add("配置ID" to it.toString()) }
+        info.supplicantId?.let { add("会话网络ID" to it.toString()) }
+        info.localMac?.let { add("当前连接MAC" to it) }
+        info.signal?.let { add("信号强度" to "$it dBm") }
+        info.frequency?.let {
+            add("频率" to "$it MHz")
+            frequencyToChannel(it)?.let { channel -> add("信道" to channel.toString()) }
+            add("频段" to frequencyBand(it))
+        }
         wifiSecurityType(info)?.let { add("安全类型" to it) }
-        add("Supplicant 状态" to info.supplicantState.name)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            add("Wi-Fi 标准" to wifiStandardName(info.wifiStandard))
-        }
-        if (info.linkSpeed >= 0) add("当前链路速率" to "${info.linkSpeed} Mbps")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            if (info.txLinkSpeedMbps >= 0) add("发送链路速率" to "${info.txLinkSpeedMbps} Mbps")
-            if (info.rxLinkSpeedMbps >= 0) add("接收链路速率" to "${info.rxLinkSpeedMbps} Mbps")
-        }
-        if (info.ipAddress != 0) add("IPv4 地址" to formatIpv4(info.ipAddress))
-        add("隐藏网络" to if (info.hiddenSSID) "是" else "否")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            info.apMldMacAddress?.let { add("AP MLD 地址" to it.toString()) }
-            if (info.apMloLinkId >= 0) add("MLO Link ID" to info.apMloLinkId.toString())
-        }
+        info.state?.let { add("Supplicant状态" to it) }
+        info.standard?.let { add("Wi-Fi标准" to wifiStandardName(it)) }
+        info.speed?.let { add("当前链路速率" to "$it Mbps") }
+        info.txSpeed?.let { add("发送链路速率" to "$it Mbps") }
+        info.rxSpeed?.let { add("接收链路速率" to "$it Mbps") }
+        info.ipv4?.let { add("IPv4地址" to it) }
+        info.hidden?.let { add("隐藏网络" to if (it) "是" else "否") }
+        info.mldAddress?.let { add("AP MLD地址" to it) }
+        info.mloId?.let { add("MLO Link ID" to it.toString()) }
     }
 
     Column(
@@ -1015,7 +1016,7 @@ private fun ApCard(
 
 @Composable
 private fun VirtualApCard(
-    info: WifiInfo,
+    info: WorldLinkInfo,
     captured: MonitorAccessPoint?,
     onClick: () -> Unit,
 ) {
@@ -1088,7 +1089,7 @@ private fun VirtualApCard(
                 ApChip(text = "成功握手${handshakeDeviceCount}台")
             }
             io.github.bszapp.wifitoolbox.ui.component.ImmediateContent(
-                targetState = info.frequency.takeIf { it > 0 },
+                targetState = info.frequency?.takeIf { it > 0 },
                 contentKey = { it == null },
                 label = "wifi-frequency-detail",
             ) { frequency ->
@@ -1534,9 +1535,9 @@ private fun signalInfo(level: Int): Pair<String, Color> = when (level) {
     else -> "很弱" to MiuixTheme.colorScheme.error
 }
 
-private fun wifiSecurityType(info: WifiInfo): String? {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
-    return when (info.currentSecurityType) {
+private fun wifiSecurityType(info: WorldLinkInfo): String? {
+    info.security?.let { return it }
+    return when (info.androidSecurity) {
         WifiInfo.SECURITY_TYPE_OPEN -> "开放网络"
         WifiInfo.SECURITY_TYPE_WEP -> "WEP"
         WifiInfo.SECURITY_TYPE_PSK -> "WPA/WPA2-PSK"
@@ -1565,9 +1566,4 @@ private fun wifiStandardName(standard: Int): String = when (standard) {
     else -> "未知"
 }
 
-private fun formatIpv4(address: Int): String = listOf(
-    address and 0xff,
-    address shr 8 and 0xff,
-    address shr 16 and 0xff,
-    address shr 24 and 0xff,
-).joinToString(".")
+

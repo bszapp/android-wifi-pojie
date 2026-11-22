@@ -15,13 +15,14 @@ fun ScanResult.supportsWpsPin(): Boolean {
 }
 
 /** 来自扫描 WPS 广播的原始设备字段；未知字段保留为空，不能用 MAC 厂商猜测型号。 */
+@kotlinx.parcelize.Parcelize
 data class WpsDeviceInfo(
     val model: String,
     val modelNumber: String,
     val deviceName: String,
     val manufacturer: String,
     val configMethods: Int?,
-)
+) : android.os.Parcelable
 
 fun ScanResult.wpsDeviceInfo(): WpsDeviceInfo? {
     return runCatching {

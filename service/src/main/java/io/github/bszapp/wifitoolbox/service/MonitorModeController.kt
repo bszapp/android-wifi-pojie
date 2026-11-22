@@ -64,6 +64,9 @@ internal class MonitorModeController(
     private val onCommunicationChanged: (MonitorCommunicationRange, LongArray) -> Unit,
     private val onExportCompleted: (requestId: String, path: String, fileName: String) -> Unit,
     private val onError: (operation: String, error: Throwable) -> Unit,
+    private val externalCaptureFile: String? = null,
+    private val communicationDirectory: String = PIPE_DIRECTORY_NAME,
+    private val onExportFailed: (String?, Throwable) -> Unit = { _, _ -> },
 ) {
     private val lock = Any()
     private val executor = Executors.newCachedThreadPool { runnable ->
@@ -134,12 +137,12 @@ internal class MonitorModeController(
         if (!resumeCapture) stop()
 
         val rootfs = File(terminalManager.rootfsPathForFifo())
-        val capture = File(rootfs, CAPTURE_FILE_RELATIVE_PATH)
+        val capture = File(rootfs, externalCaptureFile ?: CAPTURE_FILE_RELATIVE_PATH)
         val parent = requireNotNull(capture.parentFile)
         require(parent.isDirectory || parent.mkdirs()) {
             "无法创建监听模式临时目录: ${parent.absolutePath}"
         }
-        if (!resumeCapture && capture.exists() && !capture.delete()) {
+        if (externalCaptureFile == null && !resumeCapture && capture.exists() && !capture.delete()) {
             throw IOException("无法删除旧的 /tmp/wlanlogs.pcap")
         }
 
@@ -198,8 +201,9 @@ internal class MonitorModeController(
             Log.d(TAG, "[MonitorDiagnostic] statisticsTerminal session=$sessionGeneration terminalId=$statisticsId")
             terminalManager.writeInput(
                 statisticsId,
-                "$STATISTICS_COMMAND --command-pipe /tmp/$PIPE_DIRECTORY_NAME/${pipes.commandFifoId} " +
-                    "--event-pipe /tmp/$PIPE_DIRECTORY_NAME/${pipes.eventFifoId}" +
+                "exec /usr/bin/python3 -u /wlantool/monitor_stats.py --pcap /${externalCaptureFile ?: CAPTURE_FILE_RELATIVE_PATH} " +
+                    "--command-pipe /tmp/$communicationDirectory/${pipes.commandFifoId} " +
+                    "--event-pipe /tmp/$communicationDirectory/${pipes.eventFifoId}" +
                     if (resumeCapture) (previousParts.filter { it != capture } + capture).joinToString("") {
                         val path = "/" + it.relativeTo(rootfs).invariantSeparatorsPath
                         " --resume-part '${path.replace("'", "'\\''")}'"
@@ -223,7 +227,7 @@ internal class MonitorModeController(
         return start(resumeCapture = synchronized(lock) { captureFile != null })
     }
 
-    fun stop() {
+    fun stop(preserveFiles: Boolean = false) {
         val diagnostic = diagnosticSession
         val started = SystemClock.elapsedRealtime()
         Log.d(TAG, "[MonitorDiagnostic] stopBegin session=${diagnostic?.generation}")
@@ -271,7 +275,7 @@ internal class MonitorModeController(
         resources.captureTerminalId?.let { terminalId ->
             terminalManager.stopTerminal(terminalId, reason = "退出监听模式，停止录制")
         }
-        resources.pipeFiles?.directory?.let { directory ->
+        resources.pipeFiles?.directory?.takeUnless { preserveFiles }?.let { directory ->
             runCatching { directory.deleteRecursively() }
         }
         synchronized(lock) { stopping = false }
@@ -279,8 +283,8 @@ internal class MonitorModeController(
         Log.d(TAG, "[MonitorDiagnostic] stopEnd session=${diagnostic?.generation} elapsedMs=${SystemClock.elapsedRealtime() - started}")
     }
 
-    fun close() {
-        stop()
+    fun close(preserveFiles: Boolean = false) {
+        stop(preserveFiles)
         executor.shutdownNow()
     }
 
@@ -572,7 +576,7 @@ internal class MonitorModeController(
                 .put("type", "export")
                 .put("requestId", requestId)
                 .put("mode", mode)
-                .put("outputDirectory", CONTAINER_EXPORT_DIRECTORY)
+                .put("outputDirectory", "/tmp/$communicationDirectory/$EXPORT_DIRECTORY_NAME")
                 .put("bssid", bssid)
                 .put("deviceMac", deviceMac)
                 .put("subtypeIds", org.json.JSONArray(subtypeIds))
@@ -647,6 +651,7 @@ internal class MonitorModeController(
             } catch (error: Throwable) {
                 runCatching { partial?.delete() }
                 if (isCurrentSession(export.sessionGeneration)) {
+                    onExportFailed(requestId, error)
                     reportError(operation, error)
                 }
             }
@@ -669,7 +674,7 @@ internal class MonitorModeController(
         require(tmp.isDirectory || tmp.mkdirs()) {
             "无法创建 rootfs/tmp: ${tmp.absolutePath}"
         }
-        val directory = File(tmp, PIPE_DIRECTORY_NAME)
+        val directory = File(tmp, communicationDirectory)
         if (!preserveCapture && directory.exists() && !directory.deleteRecursively()) {
             throw IOException("无法清理监听模式通信目录: ${directory.absolutePath}")
         }
@@ -924,10 +929,9 @@ internal class MonitorModeController(
             "disconnectionData" -> handleDisconnectionData(event, sessionGeneration, mirror)
             "exportFailed" -> {
                 if (isCurrentSession(sessionGeneration)) {
-                    reportError(
-                        "导出监听模式 PCAP",
-                        IOException(event.optString("message", "Python 导出失败")),
-                    )
+                    val error = IOException(event.optString("message", "Python导出失败"))
+                    onExportFailed(event.getString("requestId"), error)
+                    reportError("导出监听模式PCAP", error)
                 }
             }
             "commandFailed" -> {
@@ -1321,6 +1325,12 @@ internal class MonitorModeController(
         )
     }
 
+    fun worldCaptureFiles(): List<File> = synchronized(lock) { captureParts.toList() }
+
+    fun worldAccessPoints(): List<MonitorAccessPoint> = synchronized(lock) {
+        activeMirror.accessPoints.values.map { it.toMetadata().copy(devices = it.devices.values.toList()) }
+    }
+
     fun changesPage(sessionGeneration: Long, afterRevision: Long): MonitorChangesPage = synchronized(lock) {
         require(afterRevision >= 0L) { "监听同步版本不能为负数" }
         val started = SystemClock.elapsedRealtime()
@@ -1397,7 +1407,7 @@ internal class MonitorModeController(
         val main = requireNotNull(captureFile).canonicalFile
         val rootfs = requireNotNull(main.parentFile?.parentFile)
         val part = File(rootfs, path.removePrefix("/")).canonicalFile
-        val directory = File(main.parentFile, "$PIPE_DIRECTORY_NAME/capture").canonicalFile
+        val directory = File(File(terminalManager.rootfsPathForFifo(), "tmp"), "$communicationDirectory/capture").canonicalFile
         require(part == main || (part.parentFile == directory && part.extension == "pcap")) {
             "录制分段路径超出本会话范围"
         }
@@ -1539,6 +1549,7 @@ internal class MonitorModeController(
         runCatching { resources.commandWriter?.close() }
         runCatching { resources.eventInput?.close() }
         publishEmptyStatistics()
+        onExportFailed(null, error)
         if (reportFailure) reportError(operation, error)
         return true
     }

@@ -2,6 +2,7 @@
 
 package io.github.bszapp.wifitoolbox.ui.model
 
+import io.github.bszapp.wifitoolbox.contract.world.WorldLinkInfo
 import android.net.wifi.ScanResult
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiInfo
@@ -16,14 +17,19 @@ data class MergedWifiGroup(
     val savedWifiList: List<WifiConfiguration>,
     val connection: WifiInfo?,
     val virtualAccessPoint: WifiInfo?,
+    val connectedByModule: Boolean = false,
+    val routedLink: WorldLinkInfo? = null,
 ) {
     val strongest: ScanResult? get() = networks.firstOrNull()
 
     val displaySsid: String
         get() = ssid.takeIf { it.isNotEmpty() } ?: "<隐藏的网络>"
 
+    val unscannedLink: WorldLinkInfo?
+        get() = routedLink?.takeIf { link -> link.bssid != null && networks.none { it.BSSID.equals(link.bssid, true) } }
+
     val accessPointCount: Int
-        get() = networks.size + if (virtualAccessPoint != null) 1 else 0
+        get() = networks.size + if (virtualAccessPoint != null || unscannedLink != null) 1 else 0
 
     val signalDbm: Int?
         get() = strongest?.level?.takeUnless { it == 0 }
@@ -35,13 +41,13 @@ data class MergedWifiGroup(
         get() = signalDbm == null
 
     val isConnected: Boolean
-        get() = connection != null
+        get() = connection != null || connectedByModule
 
     fun isCurrentAccessPoint(ap: ScanResult): Boolean =
-        connection?.bssid.equals(ap.BSSID, ignoreCase = true)
+        (connection?.bssid ?: routedLink?.bssid)?.equals(ap.BSSID, ignoreCase = true) == true
 
     fun isCurrentConfiguration(config: WifiConfiguration): Boolean =
-        connection?.networkId == config.networkId
+        (connection?.networkId ?: routedLink?.savedId) == config.networkId
 
     companion object {
         fun buildFrom(

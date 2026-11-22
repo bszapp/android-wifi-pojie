@@ -8,9 +8,9 @@ import io.github.bszapp.wifitoolbox.contract.wifilist.*
 import java.io.File
 
 /** 跟随 App 与当前服务连接的通信元数据镜像；页面是否存在不影响同步。 */
-internal class MonitorCommunicationIndex(context: Context) {
-    private val db by lazy {
-        SQLiteDatabase.openOrCreateDatabase(File(context.cacheDir, "monitor-communication-index.db"), null).apply {
+internal class MonitorCommunicationIndex(context: Context, private val file: File = File(context.cacheDir, "monitor-communication-index.db")) {
+    private val database = lazy {
+        SQLiteDatabase.openOrCreateDatabase(file, null).apply {
             execSQL("DROP TABLE IF EXISTS records")
             execSQL("CREATE TABLE records(id INTEGER PRIMARY KEY, revision INTEGER, timestamp INTEGER, bssid TEXT, mac TEXT, ssid TEXT, name TEXT, type TEXT, content TEXT, status INTEGER, container INTEGER, matches INTEGER, data BLOB)")
             execSQL("CREATE INDEX communication_time ON records(timestamp DESC,id DESC)")
@@ -23,6 +23,11 @@ internal class MonitorCommunicationIndex(context: Context) {
             execSQL("DROP TABLE IF EXISTS search_matches")
             execSQL("CREATE TABLE search_matches(id INTEGER PRIMARY KEY,version INTEGER)")
         }
+    }
+    private val db by database
+    @Synchronized fun dispose() {
+        if (database.isInitialized()) db.close()
+        SQLiteDatabase.deleteDatabase(file)
     }
     private var scope: Pair<Long, Long>? = null
     private var oldest = 1L

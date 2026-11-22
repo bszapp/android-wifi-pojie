@@ -1028,7 +1028,8 @@ private sealed interface LogPage {
 
 private fun TaskLogEntry.displayLogLine(): String {
     val timestamp = TASK_LOG_TIME_FORMAT.get().format(Date(timestampMillis))
-    return "$timestamp [任务 #$taskId] $text"
+    val owner = if (moduleId == 0L) "[任务#$taskId]" else "[模块#$moduleId][任务#$taskId]"
+    return "$timestamp $owner $text"
 }
 
 private val TASK_LOG_TIME_FORMAT = object : ThreadLocal<SimpleDateFormat>() {

@@ -6,6 +6,8 @@ data class TaskLogEntry(
     val globalLineId: Long,
     val timestampMillis: Long,
     val text: String,
+    /** 0 表示旧的服务级任务；非 0 表示任务所属的世界模块 ID。 */
+    val moduleId: Long = 0L,
 )
 
 data class TaskLogBatch(

@@ -184,12 +184,12 @@ internal class NormalWifiScanner(
         if (!closed) updateSelectionLocked()
     }
 
-    fun startScan() {
+    fun startScan(ignoreActive: Boolean = false) {
         val confirmation = CompletableFuture<Unit>()
         synchronized(lock) {
             val session = active.value
             check(session != null && session.isCurrent() && session.ready) { "所选扫描器尚未就绪" }
-            check(session.events.trySend(Event.Scan(confirmation)).isSuccess) { "扫描器已经结束" }
+            check(session.events.trySend(Event.Scan(confirmation, ignoreActive)).isSuccess) { "扫描器已经结束" }
         }
         try {
             confirmation.get(10, TimeUnit.SECONDS)
@@ -281,7 +281,9 @@ internal class NormalWifiScanner(
                         is Event.Scan -> {
                             if (event.confirmation.isDone) continue
                             if (request != null || session.pending != null) {
-                                event.confirmation.completeExceptionally(IOException("已有扫描请求正在运行")); continue
+                                if (event.ignoreActive) event.confirmation.complete(Unit)
+                                else event.confirmation.completeExceptionally(IOException("已有扫描请求正在运行"))
+                                continue
                             }
                             if (snapshot !is SystemScanData.Enabled) {
                                 event.confirmation.completeExceptionally(IOException("系统 Wi-Fi 未开启")); continue
@@ -514,7 +516,7 @@ internal class NormalWifiScanner(
     }
 
     private sealed interface Event {
-        data class Scan(val confirmation: CompletableFuture<Unit>) : Event
+        data class Scan(val confirmation: CompletableFuture<Unit>, val ignoreActive: Boolean) : Event
         data class Accepted(val id: Long) : Event
         data class Results(val id: Long) : Event
         data class Rejected(val id: Long, val error: Throwable) : Event

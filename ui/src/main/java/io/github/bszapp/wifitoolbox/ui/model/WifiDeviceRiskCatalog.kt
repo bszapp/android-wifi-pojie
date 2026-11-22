@@ -36,12 +36,13 @@ internal class WifiDeviceRiskCatalog(assets: AssetManager) {
         }
     }
 
-    fun assess(result: ScanResult): WifiDeviceAssessment {
-        val wps = result.wpsDeviceInfo()
+    fun assess(result: ScanResult): WifiDeviceAssessment = assess(result.BSSID, result.wpsDeviceInfo())
+
+    fun assess(bssid: String?, wps: WpsDeviceInfo?): WifiDeviceAssessment {
         // Exactly reproduce OneShot: '{} {}'.format(Model, Model number) in vuln_list.
         // No trimming, case folding, substring match or vendor-based inference.
         val vulnerable = wps != null && "${wps.model} ${wps.modelNumber}" in vulnerableModels
-        return WifiDeviceAssessment(manufacturer(result.BSSID), wps, vulnerable)
+        return WifiDeviceAssessment(manufacturer(bssid), wps, vulnerable)
     }
 
     /** 仅抓包发现或当前连接补出的接入点，也按其 MAC 查询 IEEE 厂商。 */

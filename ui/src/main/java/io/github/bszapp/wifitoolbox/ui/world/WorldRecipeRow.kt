@@ -1,0 +1,95 @@
+package io.github.bszapp.wifitoolbox.ui.world
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeviceHub
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.SettingsInputAntenna
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import io.github.bszapp.wifitoolbox.contract.world.FlowType
+import io.github.bszapp.wifitoolbox.contract.world.WorldRecipe
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+
+@Composable
+internal fun WorldRecipeRow(recipe: WorldRecipe, active: Boolean) {
+    val colors = MiuixTheme.colorScheme
+    val frame = RoundedCornerShape(12.dp)
+    Box(Modifier.fillMaxWidth().semantics(mergeDescendants = true) { selected = active }
+        .background(if (active) colors.tertiaryContainer else colors.surface, frame)
+        .border(if (active) 2.dp else 1.dp, if (active) colors.primary else colors.dividerLine, frame)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            val mode = when (recipe.interfaceMode) {
+                2 -> "managed"
+                6 -> "monitor"
+                else -> null
+            }
+            RecipeSlot(recipe.primary, Modifier.weight(1f), emptyLabel = "无输入",
+                quantity = if (recipe.maximum == Int.MAX_VALUE) "1+" else "1", mode = mode)
+            recipe.extra?.let { extra ->
+                Icon(Icons.Rounded.Add, "加", Modifier.padding(top = 15.dp).size(16.dp),
+                    tint = colors.onSurfaceVariantSummary)
+                RecipeSlot(extra, Modifier.weight(1f), emptyLabel = "无输入", quantity = "1")
+            }
+            Icon(Icons.Rounded.ArrowForward, "输出", Modifier.padding(top = 13.dp).size(20.dp),
+                tint = if (active) colors.primary else colors.onSurfaceVariantSummary)
+            RecipeSlot(recipe.output, Modifier.weight(1f), emptyLabel = "无输出")
+        }
+        if (active) Icon(Icons.Rounded.CheckCircle, "当前配方",
+            Modifier.align(Alignment.TopEnd).padding(4.dp).size(16.dp), tint = colors.primary)
+    }
+}
+
+@Composable
+private fun RecipeSlot(type: FlowType?, modifier: Modifier, emptyLabel: String, quantity: String? = null, mode: String? = null) {
+    val colors = MiuixTheme.colorScheme
+    val shape = RoundedCornerShape(8.dp)
+    val icon = when (type) {
+        FlowType.INTERFACE -> Icons.Rounded.Memory
+        FlowType.ANDROID -> Icons.Rounded.Android
+        FlowType.MANAGER -> Icons.Rounded.DeviceHub
+        FlowType.MANAGED -> Icons.Rounded.Wifi
+        FlowType.MONITOR -> Icons.Rounded.SettingsInputAntenna
+        FlowType.SCAN -> Icons.Rounded.Radar
+        FlowType.NETWORK_DATA -> Icons.Rounded.Storage
+        null -> Icons.Rounded.Remove
+    }
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Box(Modifier.size(46.dp).background(colors.secondaryVariant, shape)
+            .border(1.dp, colors.dividerLine, shape), contentAlignment = Alignment.Center) {
+            Icon(icon, null, Modifier.size(24.dp), tint = if (type == null) colors.onSurfaceVariantSummary else colors.onSurface)
+            if (type != null && quantity != null) {
+                Text(text = quantity, modifier = Modifier.align(Alignment.BottomEnd)
+                    .background(colors.surface, RoundedCornerShape(4.dp)).padding(horizontal = 3.dp),
+                    style = MiuixTheme.textStyles.footnote2, color = colors.onSurface)
+            }
+        }
+        Text(text = type?.label ?: emptyLabel, style = MiuixTheme.textStyles.footnote1, textAlign = TextAlign.Center)
+        if (mode != null) Text(text = mode, style = MiuixTheme.textStyles.footnote2, color = colors.onSurfaceVariantSummary)
+    }
+}

@@ -77,16 +77,17 @@ import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 
 @Composable
-fun CaptureScreen(initialBssid: String = "", initialDeviceMac: String = "", model: CaptureViewModel = viewModel()) {
-    CaptureListContent(initialBssid, initialDeviceMac, model)
+fun CaptureScreen(initialBssid: String = "", initialDeviceMac: String = "", world: String? = null, module: Long = 0, model: CaptureViewModel = viewModel()) {
+    CaptureListContent(initialBssid, initialDeviceMac, world, module, model)
 }
 
 @Composable
-private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, model: CaptureViewModel) {
+private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, world: String?, module: Long, model: CaptureViewModel) {
     val navigator = LocalNavigator.current
     val display by model.state.collectAsStateWithLifecycle()
     val filters by model.filters.collectAsStateWithLifecycle()
     val mode by model.modeState.collectAsStateWithLifecycle()
+    val worldCapture by model.worldCapture.collectAsStateWithLifecycle()
     val opening by model.opening.collectAsStateWithLifecycle()
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -100,9 +101,9 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
     var showFilter by rememberSaveable { mutableStateOf(false) }
     var selector by rememberSaveable { mutableStateOf("") }
-    LaunchedEffect(model, initialBssid, initialDeviceMac) { model.open(initialBssid, initialDeviceMac) }
+    LaunchedEffect(model, initialBssid, initialDeviceMac, world, module) { model.open(initialBssid, initialDeviceMac, world, module) }
     LaunchedEffect(opening?.snapshotId) {
-        model.takePreparedDetail()?.let { navigator.push(Route.CaptureDetail(it)) }
+        model.takePreparedDetail()?.let { navigator.push(Route.CaptureDetail(it, world, module)) }
     }
     LaunchedEffect(keyword) { delay(300); model.updateFilters(model.filters.value.copy(keyword = keyword)) }
     LaunchedEffect(list, model) {
@@ -175,7 +176,7 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
             }
         }
     }
-    CaptureFilterSheet(showFilter, selector, filters, mode?.monitorStatistics?.accessPoints.orEmpty(), display.available,
+    CaptureFilterSheet(showFilter, selector, filters, if (world == null) mode?.monitorStatistics?.accessPoints.orEmpty() else worldCapture?.accessPoints.orEmpty(), display.available,
         onSelector = { selector = it }, onChange = model::updateFilters, onDismiss = { showFilter = false })
     BlockingLoadingDialog(visible = opening != null && opening?.snapshotId == null,
         operationId = opening?.operationId ?: 0L, text = "正在获取完整详情",
@@ -186,11 +187,11 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), progress = (value.bytes.toDouble() / value.total).toFloat())
         }
     }
-    MonitorCaptureClearSheet(mode?.captureClearProgress, model::interruptClear)
+    MonitorCaptureClearSheet(if (world == null) mode?.captureClearProgress else worldCapture?.clearProgress, model::interruptClear)
 }
 
 @Composable
-private fun CaptureRecordRow(record: MonitorCommunicationRecord, viewed: Boolean, onClick: () -> Unit) {
+internal fun CaptureRecordRow(record: MonitorCommunicationRecord, viewed: Boolean, onClick: () -> Unit) {
     val colors = MiuixTheme.colorScheme
     val time = remember(record.timestampUnixMillis) { SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(record.timestampUnixMillis)) }
     Column(Modifier.fillMaxWidth().alpha(if (viewed) .5f else 1f).clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 12.dp)) {
@@ -348,7 +349,10 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
         saver.launch((record?.type?.name?.lowercase() ?: "capture") + "_" + (record?.timestampUnixMillis ?: 0L) +
             "_" + (record?.id ?: route.snapshotId) + "_" + value.name.lowercase() + ".bin")
     }
-    LaunchedEffect(model, route) { model.open(route.snapshotId) }
+    LaunchedEffect(model, route) { model.open(route.snapshotId, route.worldId, route.moduleId) }
+    val pcapSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.tcpdump.pcap")) { uri ->
+        record?.let { model.exportWorldPcap(it, uri) }
+    }
     val http = record?.type == MonitorCommunicationType.HTTP
     val handshake = record?.handshake
     val tcp = record?.transport == MonitorCommunicationTransport.TCP
@@ -386,6 +390,8 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
                                 it.summary + "\n" + it.url + "\n" + it.source + " → " + it.destination + "\n" + it.bssid + " / " + it.deviceMac)
                         }, "分享记录信息")) }
                     }
+                    if (route.worldId != null && record?.deviceMac?.isNotBlank() == true)
+                        CaptureAction(Icons.Rounded.FileDownload, "导出PCAP") { pcapSaver.launch("通信-${record?.id}.pcap") }
                     if (handshake == null) CaptureAction(Icons.Rounded.FileDownload, "导出原始数据") { showExports = true }
                 })
         }
@@ -409,7 +415,10 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
                 LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth().scrollEndHaptic().overScrollVertical()
                     .nestedScroll(scrollBehavior.nestedScrollConnection), overscrollEffect = null) {
                     item {
-                        if (record != null && handshake != null) CaptureHandshakeContent(record, model)
+                        if (record != null && handshake != null && route.worldId != null) {
+                            val device = MonitorDevice(record.deviceMac, record.deviceName, handshakes = listOf(handshake))
+                            HandshakeDetailsCard(MonitorAccessPoint(record.bssid, record.ssid, devices = listOf(device)), device, handshake)
+                        } else if (record != null && handshake != null) CaptureHandshakeContent(record, model)
                         else CaptureOverview(record, response)
                     }
                     item { CaptureBottomInset() }
@@ -524,7 +533,7 @@ private fun CaptureHandshakeContent(record: MonitorCommunicationRecord, model: C
 }
 
 @Composable
-private fun CaptureOverview(record: MonitorCommunicationRecord?, response: Boolean) {
+internal fun CaptureOverview(record: MonitorCommunicationRecord?, response: Boolean) {
     if (record == null) { Text("加载中", modifier = Modifier.padding(16.dp)); return }
     val colors = MiuixTheme.colorScheme
     val context = LocalContext.current

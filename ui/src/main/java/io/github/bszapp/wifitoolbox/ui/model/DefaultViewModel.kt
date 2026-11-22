@@ -32,12 +32,13 @@ class DefaultViewModel(app: Application) : AndroidViewModel(app) {
     private val controller: IAppController = AppControllerProvider.get()
 
     /** App 内唯一错误广播源，UI 不再监听任何 Wi-Fi 专用错误流。 */
+    val world = controller.world
     val errors = controller.errors
     val serviceLogs = controller.serviceLogs
     val appLogs = controller.appLogs
     val terminals = controller.terminals
     val tasks = controller.tasks
-    val pskSecurityAudit = PskSecurityAuditUiState(app, controller, viewModelScope)
+    val pskSecurityAudit by lazy { PskSecurityAuditUiState(app, controller, viewModelScope) }
     val containerState = controller.containers.state
     val wifiQrCamera = controller.wifiQrCamera
     private val _scannedWifiNetwork = MutableStateFlow<WifiQrNetwork?>(null)
@@ -55,11 +56,11 @@ class DefaultViewModel(app: Application) : AndroidViewModel(app) {
             onConfirmed = { controller.startup.disconnect(exit) },
         )
     }
-    val wifiList = WifiListUiState(
+    val wifiList by lazy { WifiListUiState(
         controller = controller,
         scope = viewModelScope,
         assets = app.assets,
-    )
+    ) }
     private val taskTracker = TaskTracker(controller.tasks, viewModelScope)
     val currentTask: StateFlow<TaskSnapshot?> = taskTracker.currentTask
     val displayedTask: StateFlow<TrackedTaskState?> = taskTracker.trackedTask

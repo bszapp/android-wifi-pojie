@@ -37,7 +37,8 @@ import io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator
 import io.github.bszapp.wifitoolbox.ui.navigation.Route
 import io.github.bszapp.wifitoolbox.ui.navigation.rememberNavigator
 import io.github.bszapp.wifitoolbox.ui.screen.HomeScreen
-import io.github.bszapp.wifitoolbox.ui.screen.ListScreen
+import io.github.bszapp.wifitoolbox.ui.world.WorldFunctionsScreen
+import io.github.bszapp.wifitoolbox.ui.world.WorldRoutesScreen
 import io.github.bszapp.wifitoolbox.ui.screen.LogScreen
 import io.github.bszapp.wifitoolbox.ui.screen.SettingsScreen
 import io.github.bszapp.wifitoolbox.ui.screen.ToolsScreen
@@ -68,8 +69,6 @@ private const val TAG = "DefaultUI"
 fun DefaultUI(
     dictionaryViewModel: DictionaryViewModel,
     viewModel: DefaultViewModel = viewModel(),
-    openPskSecurityAudit: Boolean = false,
-    onPskSecurityAuditOpened: () -> Unit = {},
 ) {
     val navigator = rememberNavigator(Route.Main)
     val dictionaryState = dictionaryViewModel.state
@@ -79,13 +78,6 @@ fun DefaultUI(
     val confirmationDialogs by
         viewModel.confirmationDialogs.collectAsStateWithLifecycle()
     val containerState by viewModel.containerState.collectAsStateWithLifecycle()
-    LaunchedEffect(openPskSecurityAudit) {
-        if (openPskSecurityAudit) {
-            navigator.backStack.clear()
-            navigator.backStack.add(Route.Main)
-            viewModel.wifiList.selectSubmode(io.github.bszapp.wifitoolbox.ui.model.NormalWifiSubmode.SECURITY_AUDIT)
-        }
-    }
 
     LaunchedEffect(viewModel, snackbarHostState, context) {
         coroutineScope {
@@ -138,8 +130,6 @@ fun DefaultUI(
                                 MainPager(
                                     viewModel = viewModel,
                                     snackbarHostState = snackbarHostState,
-                                    openPskSecurityAudit = openPskSecurityAudit,
-                                    onPskSecurityAuditOpened = onPskSecurityAuditOpened,
                                 )
                             }
                             entry<Route.ColorPalette> { ColorPaletteScreen() }
@@ -163,10 +153,9 @@ fun DefaultUI(
                                     snackbarHostState = snackbarHostState,
                                 )
                             }
-                            entry<Route.Capture> { route -> io.github.bszapp.wifitoolbox.ui.screen.CaptureScreen(route.bssid, route.deviceMac) }
+                            entry<Route.Capture> { route -> io.github.bszapp.wifitoolbox.ui.screen.CaptureScreen(route.bssid, route.deviceMac, route.world, route.module) }
                             entry<Route.CaptureDetail> { route -> io.github.bszapp.wifitoolbox.ui.screen.CaptureDetailScreen(route) }
                             entry<Route.WpaHashcat> { io.github.bszapp.wifitoolbox.ui.hashcat.HashcatScreen(snackbarHostState = snackbarHostState) }
-                            entry<Route.PskSecurityAuditHistory> { io.github.bszapp.wifitoolbox.ui.psksecurityaudit.PskSecurityAuditHistoryScreen(viewModel) }
                             entry<Route.HashcatRun> { route -> io.github.bszapp.wifitoolbox.ui.hashcat.HashcatScreen(
                                 snackbarHostState = snackbarHostState, initialHandshake = route.handshake) }
                         },
@@ -177,9 +166,7 @@ fun DefaultUI(
                         onInterrupt = viewModel::interruptContainer,
                     )
 
-                    io.github.bszapp.wifitoolbox.ui.psksecurityaudit.PskSecurityAuditSheets(viewModel.pskSecurityAudit)
 
-                    io.github.bszapp.wifitoolbox.ui.psksecurityaudit.WpsAuditSheets(viewModel.pskSecurityAudit)
 
                     confirmationDialogs.forEach { dialog ->
                         key(dialog.id) {
@@ -214,19 +201,10 @@ fun DefaultUI(
 private fun MainPager(
     viewModel: DefaultViewModel,
     snackbarHostState: SnackbarHostState,
-    openPskSecurityAudit: Boolean = false,
-    onPskSecurityAuditOpened: () -> Unit = {},
 ) {
     val navigator = LocalNavigator.current
-    val pagerState = rememberPagerState(pageCount = { 4 })
+    val pagerState = rememberPagerState(pageCount = { 5 })
     val mainState = rememberMainScreenState(pagerState)
-    LaunchedEffect(openPskSecurityAudit) {
-        if (openPskSecurityAudit) {
-            pagerState.scrollToPage(1)
-            mainState.syncPage()
-            onPskSecurityAuditOpened()
-        }
-    }
     val enableBlur = LocalEnableBlur.current
     val enableFloatingBottomBar = LocalEnableFloatingBottomBar.current
     val enableFloatingBottomBarBlur = LocalEnableFloatingBottomBarBlur.current
@@ -254,9 +232,17 @@ private fun MainPager(
             ) { page ->
                 when (page) {
                     0 -> HomeScreen(viewModel = viewModel, bottomInnerPadding = bottomInnerPadding)
-                    1 -> ListScreen(viewModel = viewModel, bottomInnerPadding = bottomInnerPadding)
-                    2 -> ToolsScreen(bottomInnerPadding = bottomInnerPadding)
-                    3 -> SettingsScreen(viewModel = viewModel, bottomInnerPadding = bottomInnerPadding)
+                    1 -> WorldRoutesScreen(viewModel.world, bottomInnerPadding)
+                    2 -> {
+                        val qr by viewModel.scannedWifiNetwork.collectAsStateWithLifecycle()
+                        WorldFunctionsScreen(
+                            viewModel.world, bottomInnerPadding, currentPage == 2, qr,
+                            viewModel::consumeWifiQrNetwork,
+                            onScanQr = { navigator.push(Route.WifiQrScanner) },
+                        )
+                    }
+                    3 -> ToolsScreen(bottomInnerPadding = bottomInnerPadding)
+                    4 -> SettingsScreen(viewModel = viewModel, bottomInnerPadding = bottomInnerPadding)
                 }
             }
         }

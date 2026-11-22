@@ -40,6 +40,7 @@ import io.github.bszapp.wifitoolbox.contract.task.TaskExecutionState
 import io.github.bszapp.wifitoolbox.contract.task.TaskLogEntry
 import io.github.bszapp.wifitoolbox.contract.task.TaskLogState
 import io.github.bszapp.wifitoolbox.contract.task.TaskProgress
+import io.github.bszapp.wifitoolbox.contract.task.TaskRequestPayload
 import io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot
 import io.github.bszapp.wifitoolbox.contract.task.TaskStartRequest
 import io.github.bszapp.wifitoolbox.contract.task.TrackedTaskState
@@ -47,7 +48,6 @@ import io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeProgress
 import io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeStage
 import io.github.bszapp.wifitoolbox.contract.task.WpsPacketDirection
 import io.github.bszapp.wifitoolbox.contract.task.WpsPbcTaskInput
-import io.github.bszapp.wifitoolbox.contract.task.TaskRequestPayload
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -68,7 +68,8 @@ import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 
 @Composable
-internal fun WpsPbcInputSheet(show: Boolean, isStarting: Boolean, availableInterfaces: List<String>,
+internal fun WpsPbcInputSheet(show: Boolean, isStarting: Boolean, availableInterfaces: List<String> = emptyList(),
+    fixedSourceName: String? = null, allowLocalMac: Boolean = true,
     onStart: (WpsPbcTaskInput) -> Unit, onDismiss: () -> Unit) {
     var input by rememberSaveable { mutableStateOf(WpsPbcTaskInput()) }
     var message by rememberSaveable { mutableStateOf<String?>(null) }
@@ -77,8 +78,14 @@ internal fun WpsPbcInputSheet(show: Boolean, isStarting: Boolean, availableInter
             .padding(bottom = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                item { WifiInterfaceSelector(input.interfaceName, availableInterfaces,
-                    { input = input.copy(interfaceName = it) }, enabled = !isStarting) }
+                item {
+                    if (fixedSourceName != null) {
+                        Text("使用网卡：$fixedSourceName", style = MiuixTheme.textStyles.body2)
+                    } else {
+                        WifiInterfaceSelector(input.interfaceName, availableInterfaces,
+                            { input = input.copy(interfaceName = it) }, enabled = !isStarting)
+                    }
+                }
                 item {
                     Text("运行行为", style = MiuixTheme.textStyles.subtitle)
                     Card(Modifier.fillMaxWidth()) {
@@ -88,7 +95,7 @@ internal fun WpsPbcInputSheet(show: Boolean, isStarting: Boolean, availableInter
                         WpsOptionRow("忽略重复握手的设备", input.ignoreRepeatedDevices, { input = input.copy(ignoreRepeatedDevices = it) }, !isStarting)
                     }
                 }
-                item {
+                if (allowLocalMac) item {
                     TextField(value = input.localMac.orEmpty(),
                         onValueChange = { input = input.copy(localMac = it); message = null },
                         label = "本机MAC（留空使用设备MAC）", singleLine = true, enabled = !isStarting,
@@ -100,11 +107,13 @@ internal fun WpsPbcInputSheet(show: Boolean, isStarting: Boolean, availableInter
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 TextButton("取消", onDismiss, Modifier.weight(1f), enabled = !isStarting)
                 TextButton(if (isStarting) "正在提交" else "开始", {
-                    val mac = input.localMac?.trim()?.takeIf { it.isNotEmpty() }
-                    if (mac != null && (!Regex("(?i)[0-9a-f]{2}(?::[0-9a-f]{2}){5}").matches(mac) ||
-                            (mac.substringBefore(':').toInt(16) and 1) != 0 || mac == "00:00:00:00:00:00")) {
-                        message = "本机MAC必须为有效单播地址"
-                    } else onStart(input.copy(localMac = mac))
+                    val mac = input.localMac?.trim()?.takeIf { allowLocalMac && it.isNotEmpty() }
+                    when {
+                        mac != null && (!Regex("(?i)[0-9a-f]{2}(?::[0-9a-f]{2}){5}").matches(mac) ||
+                            (mac.substringBefore(':').toInt(16) and 1) != 0 || mac == "00:00:00:00:00:00") ->
+                            message = "本机MAC必须为有效单播地址"
+                        else -> onStart(input.copy(localMac = mac, targetMac = null))
+                    }
                 }, Modifier.weight(1f), enabled = !isStarting, colors = ButtonDefaults.textButtonColorsPrimary())
             }
         }

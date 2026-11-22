@@ -2,6 +2,29 @@ plugins {
     alias(libs.plugins.android.library)
 }
 
+abstract class StageCardManagerScript : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val script: RegularFileProperty
+    @get:OutputDirectory
+    abstract val destination: DirectoryProperty
+
+    @TaskAction
+    fun stage() {
+        val source = script.get().asFile
+        val directory = destination.get().asFile
+        directory.mkdirs()
+        source.copyTo(directory.resolve(source.name), overwrite = true)
+    }
+}
+
+androidComponents.onVariants { variant ->
+    val stage = tasks.register<StageCardManagerScript>("stage${variant.name.replaceFirstChar { it.uppercase() }}CardManagerScript") {
+        script.set(rootProject.layout.projectDirectory.file("rftoolbuilder/src/wlantool/world_card_manager.py"))
+    }
+    requireNotNull(variant.sources.resources).addGeneratedSourceDirectory(stage, StageCardManagerScript::destination)
+}
+
 android {
     namespace = "io.github.bszapp.wifitoolbox.service"
     compileSdk {

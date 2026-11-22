@@ -48,8 +48,8 @@ import io.github.bszapp.wifitoolbox.contract.wifilist.WifiModeState
 import io.github.bszapp.wifitoolbox.contract.wifilist.WifiState
 import io.github.bszapp.wifitoolbox.ui.model.NormalWifiSubmode
 import io.github.bszapp.wifitoolbox.ui.navigation.Route
-import io.github.bszapp.wifitoolbox.ui.screen.ListPageActions
-import io.github.bszapp.wifitoolbox.ui.screen.ListPageState
+import io.github.bszapp.wifitoolbox.ui.screen.old.ListPageActions
+import io.github.bszapp.wifitoolbox.ui.screen.old.ListPageState
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiListPageActions
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiListPageState
 

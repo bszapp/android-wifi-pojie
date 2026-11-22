@@ -84,6 +84,9 @@ internal sealed interface ConnectWifiSheetContent {
         val hasSavedConfiguration: Boolean,
         val allowNetworkCardTest: Boolean = false,
         val initialPassword: String = "",
+        val routed: Boolean = false,
+        val savesOnConnect: Boolean = true,
+        val savedIds: List<Int> = emptyList(),
     ) : ConnectWifiSheetContent
 
     data object Task : ConnectWifiSheetContent
@@ -216,6 +219,8 @@ internal fun ConnectWifiTaskSheet(
     onSubmit: (ConnectWifiSheetSubmission) -> Unit,
     onStop: () -> Unit,
     onDismiss: () -> Unit,
+    routedAddress: (@Composable () -> Unit)? = null,
+    onSelectSaved: ((Int) -> Unit)? = null,
 ) {
     /*
      * 内部保存显示状态。
@@ -244,6 +249,7 @@ internal fun ConnectWifiTaskSheet(
     val formState = remember(inputContent) {
         ConnectWifiConfigurationFormState().apply {
             val initial = (inputContent as? ConnectWifiSheetContent.Network)?.initialPassword.orEmpty()
+            if ((inputContent as? ConnectWifiSheetContent.Network)?.routed == true) operation = ConnectWifiOperation.SAVE_AND_CONNECT
             password = initial
             networkCardPasswords = initial
         }
@@ -393,6 +399,8 @@ internal fun ConnectWifiTaskSheet(
                             ConnectWifiConfigurationContent(
                                 content = it,
                                 formState = formState,
+                                routedAddress = routedAddress,
+                                onSelectSaved = onSelectSaved,
                             )
                         }
                     }
@@ -553,6 +561,8 @@ private class ConnectWifiConfigurationFormState {
 
 @Composable
 private fun ConnectWifiConfigurationContent(
+    routedAddress: (@Composable () -> Unit)?,
+    onSelectSaved: ((Int) -> Unit)?,
     content: ConnectWifiSheetContent,
     formState: ConnectWifiConfigurationFormState,
 ) {
@@ -623,6 +633,14 @@ private fun ConnectWifiConfigurationContent(
                 )
             }
 
+            if (onSelectSaved != null && content.savedIds.isNotEmpty()) item(key = "saved-configurations") {
+                Card(Modifier.fillMaxWidth()) {
+                    content.savedIds.forEach { id ->
+                        BasicComponent(title = "使用已保存配置连接", summary = "配置#" + id,
+                            onClick = { onSelectSaved(id) })
+                    }
+                }
+            }
             item(key = "operation-types") {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     OperationTypeRow(
@@ -655,8 +673,8 @@ private fun ConnectWifiConfigurationContent(
                         },
                     )
                     OperationTypeRow(
-                        title = "保存并连接",
-                        summary = "保存网络配置后运行连接任务",
+                        title = if (content.savesOnConnect) "保存并连接" else "连接",
+                        summary = if (!content.routed) "保存网络配置后运行连接任务" else if (content.savesOnConnect) "保存配置并连接此网络" else "通过当前managed控制流连接",
                         selected = formState.operation == ConnectWifiOperation.SAVE_AND_CONNECT,
                         onClick = {
                             formState.operation = ConnectWifiOperation.SAVE_AND_CONNECT
@@ -718,6 +736,7 @@ private fun ConnectWifiConfigurationContent(
             content !is ConnectWifiSheetContent.Network ||
             formState.operation != ConnectWifiOperation.SAVE_ONLY
         ) {
+            if (routedAddress != null) item(key = "routed-address") { routedAddress() }
             item(
                 key = "total-timeout",
             ) {

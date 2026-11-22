@@ -256,13 +256,14 @@ internal fun MonitorDeviceDetailSheet(
     onClearHandshakeTestResult: () -> Unit,
     onDismiss: () -> Unit,
     onExport: (Set<String>) -> Unit,
-    onTestHandshake: (handshakeId: String, password: String) -> Unit,
-    onExportHandshake: (handshakeId: String) -> String,
+    onTestHandshake: ((handshakeId: String, password: String) -> Unit)?,
+    onExportHandshake: (handshakeId: String) -> Unit,
     onSaveHc22000: (content: String, fileName: String) -> Unit,
     showDeviceDetails: Boolean = true,
     renderSheet: Boolean = true,
     initialHandshakeId: String? = null,
     initialHandshakeAction: MonitorHandshakeAction? = null,
+    onOpenCommunication: ((String, String) -> Unit)? = null,
     onInitialActionFinished: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -392,7 +393,8 @@ internal fun MonitorDeviceDetailSheet(
                                 BasicComponent(title = "通信数据", summary = "按此接入点和设备筛选 · 按需读取详情",
                                     onClick = {
                                         onDismiss()
-                                        navigator.push(Route.Capture(accessPoint.bssid, device.mac))
+                                        if (onOpenCommunication != null) onOpenCommunication(accessPoint.bssid, device.mac)
+                                        else navigator.push(Route.Capture(accessPoint.bssid, device.mac))
                                     })
                             }
                         }
@@ -410,6 +412,7 @@ internal fun MonitorDeviceDetailSheet(
                         HandshakeRecordsCard(
                             records = device.handshakes,
                             testing = handshakeTest.requestId != null,
+                            allowTest = onTestHandshake != null,
                             onTest = { record ->
                                 handshakeTestPassword = savedConfiguration
                                     ?.preSharedKey
@@ -605,7 +608,7 @@ internal fun MonitorDeviceDetailSheet(
                         TextButton(
                             text = "执行校验",
                             onClick = {
-                                onTestHandshake(
+                                onTestHandshake?.invoke(
                                     target.id,
                                     handshakeTestPassword,
                                 )
@@ -845,6 +848,7 @@ private enum class HandshakeRecordAction { VALIDATE, EXPORT }
 private fun HandshakeRecordsCard(
     records: List<MonitorHandshakeRecord>,
     testing: Boolean,
+    allowTest: Boolean,
     onTest: (MonitorHandshakeRecord) -> Unit,
     onExport: (MonitorHandshakeRecord) -> Unit,
 ) {
@@ -860,7 +864,7 @@ private fun HandshakeRecordsCard(
                 } else {
                     visibleRecords.forEachIndexed { index, record ->
                         val actions = buildList {
-                            if (record.canValidate) add(HandshakeRecordAction.VALIDATE)
+                            if (allowTest && record.canValidate) add(HandshakeRecordAction.VALIDATE)
                             add(HandshakeRecordAction.EXPORT)
                         }
                         BasicComponent(
@@ -986,7 +990,7 @@ internal fun handshakeStepText(step: MonitorHandshakeStep): String = when (step)
 }
 
 @Composable
-private fun FrameGroupList(
+internal fun FrameGroupList(
     groups: List<MonitorFrameGroupStatistics>,
     expandedGroups: MutableMap<String, Boolean>,
     selectedSubtypeIds: Set<String>?,

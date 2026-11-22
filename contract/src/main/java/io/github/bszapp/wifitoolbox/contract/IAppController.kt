@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
 interface IAppController {
+    val world: io.github.bszapp.wifitoolbox.contract.world.IWorldController
     val startup: IStartupController
     val runtimeUpdates: io.github.bszapp.wifitoolbox.contract.startup.IRuntimeUpdateController
     val wifiList: IWifiListController

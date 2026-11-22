@@ -12,6 +12,7 @@ internal class MonitorWifiScanner(
     private val terminals: TerminalManager,
     private val onHoppingFailed: (Throwable) -> Unit,
     private val onChannelChanged: () -> Unit,
+    private val interfaceName: String = "wlan0",
 ) {
     private var terminalId: Long? = null
     private var ready: CompletableFuture<Unit>? = null
@@ -31,6 +32,7 @@ internal class MonitorWifiScanner(
     @Synchronized
     fun initialize(): CompletableFuture<Unit> {
         if (terminalId != null) return requireNotNull(ready)
+        require(interfaceName.matches(Regex("[a-zA-Z0-9_.-]{1,15}"))) { "无效的网卡名称" }
         val boot = CompletableFuture<Unit>()
         ready = boot
         val id = terminals.createChrootTerminal(
@@ -121,7 +123,7 @@ internal class MonitorWifiScanner(
         )
         terminalId = id
         try {
-            terminals.writeInput(id, "exec python3 /wlantool/monitor_scan.py -i wlan0 --duration 3 --listen")
+            terminals.writeInput(id, "exec python3 /wlantool/monitor_scan.py -i '$interfaceName' --duration 3 --listen")
         } catch (error: Throwable) {
             terminalId = null
             ready = null

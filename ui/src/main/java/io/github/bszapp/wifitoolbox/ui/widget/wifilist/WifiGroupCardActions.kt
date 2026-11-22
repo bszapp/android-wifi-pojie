@@ -46,6 +46,9 @@ fun WifiGroupCardActions(
     onOpenDetail: () -> Unit = {},
     allowWpsPin: Boolean = false,
     onWpsPin: () -> Unit = {},
+    onManageConfig: ((Int) -> Unit)? = null,
+    onConnectSaved: ((Int) -> Unit)? = null,
+    routedPin: Boolean = false,
     onUpdateConfig: (networkId: Int, patch: WifiConfigPatch) -> Unit = { _, _ -> },
 ) {
     var menuExpanded by rememberSaveable { mutableStateOf(false) }
@@ -68,9 +71,9 @@ fun WifiGroupCardActions(
                             },
                         )
                     )
-                    if (allowWpsPin && group.ssid.isNotBlank() && group.networks.any { it.supportsWps() }) add(
+                    if (allowWpsPin && group.ssid.isNotBlank() && (routedPin || group.networks.any { it.supportsWps() })) add(
                         MenuItemConfig(
-                            title = "使用PIN获取密码",
+                            title = if (routedPin) "使用WPS PIN配对" else "使用PIN获取密码",
                             icon = Icons.Outlined.Password,
                             onCheckedChange = {
                                 menuExpanded = false
@@ -116,13 +119,21 @@ fun WifiGroupCardActions(
                 MenuGroupConfig(
                     title = "已保存的配置#${config.networkId}",
                     items = buildList {
+                        if (onConnectSaved != null) add(MenuItemConfig(
+                            title = "使用此配置连接",
+                            icon = Icons.Outlined.PlayArrow,
+                            onCheckedChange = {
+                                menuExpanded = false
+                                onConnectSaved(config.networkId)
+                            },
+                        ))
                         add(
                             MenuItemConfig(
                                 title = "管理此配置",
                                 icon = Icons.Outlined.EditNote,
                                 onCheckedChange = {
                                     menuExpanded = false
-                                    /* TODO */
+                                    onManageConfig?.invoke(config.networkId)
                                 },
                             )
                         )

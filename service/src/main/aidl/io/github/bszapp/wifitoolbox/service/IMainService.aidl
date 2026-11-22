@@ -18,6 +18,8 @@ import io.github.bszapp.wifitoolbox.service.ITaskManagerCallback;
 import io.github.bszapp.wifitoolbox.service.IContainerSystemCallback;
 import io.github.bszapp.wifitoolbox.service.IHashcatCallback;
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatLaunch;
+import io.github.bszapp.wifitoolbox.contract.world.WorldConnectionStart;
+import io.github.bszapp.wifitoolbox.contract.world.WorldWpsStart;
 
 interface IMainService {
     void initializeStartupInfo(in StartupInfo startupInfo);
@@ -137,4 +139,34 @@ interface IMainService {
     long runPskSecurityAuditRecords(in TaskStartRequest request, in ParcelFileDescriptor dictionary, int taskCount);
     long joinPskSecurityAuditRecords(in TaskStartRequest request, int taskCount);
     void setMonitorFrequency(int frequencyMhz, boolean hopping);
+    @nullable ParcelFileDescriptor getWorldSnapshot(String knownWorld, long revision);
+    void editWorld(String world, int operation, long first, int firstPort, long second, int secondPort);
+    void worldAction(String world, long module, int action, String argument, String value);
+    ParcelFileDescriptor getWorldScan(String world, long module);
+    ParcelFileDescriptor getWorldCapture(String world, long module);
+    ParcelFileDescriptor exportWorldCapture(String world, long module);
+    ParcelFileDescriptor exportWorldCaptureRecord(String world, long module, String bssid, String device, String handshake, String disconnection, in String[] subtypes);
+    ParcelFileDescriptor getWorldCaptureRecords(String world, long module, long session, in long[] ranges, String filter);
+    ParcelFileDescriptor getWorldRecordUpdates(String world, long module, long after);
+    ParcelFileDescriptor searchWorldRecords(String world, long module, long session, String keyword, long after, long through);
+    ParcelFileDescriptor getWorldCaptureDetail(String world, long module, long session, String bssid, String mac, String record, long cursor, String channel);
+    ParcelFileDescriptor getWorldCaptureChanges(String world, long module, long session, long revision);
+    void startWorldConnection(String world, long module, in WorldConnectionStart request);
+    ParcelFileDescriptor getWorldTasks(String world, long module);
+    void stopWorldTask(String world, long module, long task);
+    void startWorldWps(String world, long module, in WorldWpsStart request);
+    long runWorldAuditPasswords(String world, long module, in TaskStartRequest request,
+        in ParcelFileDescriptor dictionary, int taskCount);
+    long joinWorldAuditPasswords(String world, long module, in TaskStartRequest request, int taskCount);
+    long runWorldAuditPins(String world, long module, in TaskStartRequest request);
+    long getWorldAuditCurrentTaskId(String world, long module);
+    long[] getWorldAuditTaskIds(String world, long module, int offset);
+    TaskSnapshot getWorldAuditTaskSnapshot(String world, long module, long task);
+    ParcelFileDescriptor getWorldAuditRecords(String world, long module, long task, int fromIndex);
+    long[] getWorldAuditLogRange(String world, long module, long task);
+    ParcelFileDescriptor getWorldAuditLogs(String world, long module, long task,
+        long fromIdInclusive, long toIdInclusive);
+    boolean stopWorldAuditTask(String world, long module, long task);
+    boolean updateWorldAuditTask(String world, long module, long task, in TaskUpdateRequest update);
+    ParcelFileDescriptor getWorldTask(String world, long module, long task);
 }

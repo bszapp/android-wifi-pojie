@@ -47,6 +47,24 @@ class AndroidApiClient(
             ?: throw IllegalStateException("服务未返回 Wi-Fi 配置列表数据")
     }
 
+    fun saveNetwork(ssid: String, password: String, expectedId: Int) = invoke("保存网络配置") {
+        val args = Bundle().apply {
+            putString(AndroidApiKeys.SSID, ssid)
+            putString(AndroidApiKeys.PASSWORD, password)
+            putInt(AndroidApiKeys.NETWORK_ID, expectedId)
+        }
+        check(execute(AndroidApiAction.WIFI_SAVE_CONFIG, args).requireSuccess().getBoolean(AndroidApiKeys.RESULT)) {
+            "系统未保存网络配置"
+        }
+    }
+
+    fun forgetNetwork(networkId: Int) = invoke("移除网络配置") {
+        val args = Bundle().apply { putInt(AndroidApiKeys.NETWORK_ID, networkId) }
+        check(execute(AndroidApiAction.WIFI_REMOVE_CONFIG, args).requireSuccess().getBoolean(AndroidApiKeys.RESULT)) {
+            "系统未删除网络配置"
+        }
+    }
+
     fun updateWifiConfig(networkId: Int, patch: WifiConfigPatch) =
         invoke("更新 Wi-Fi 配置 networkId=$networkId") {
             val patchBytes = encodePatch(patch)

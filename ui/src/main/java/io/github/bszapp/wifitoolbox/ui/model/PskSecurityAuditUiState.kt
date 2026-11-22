@@ -70,21 +70,33 @@ data class PskSecurityAuditSheetState(
 /** 表单由 ViewModel 拥有；顶层任务 ID 与内部测试记录均从 App 的服务镜像读取。 */
 class PskSecurityAuditUiState(
     private val app: Application,
-    private val controller: IAppController,
+    private val tasks: ITaskController,
+    private val scanResults: kotlinx.coroutines.flow.StateFlow<List<ScanResult>>,
+    private val savedWifiList: kotlinx.coroutines.flow.StateFlow<io.github.bszapp.wifitoolbox.contract.wifilist.SavedWifiList?>,
+    val availableInterfaces: kotlinx.coroutines.flow.StateFlow<List<String>>,
     private val scope: CoroutineScope,
 ) {
-    val config = controller.tasks.auditConfig
-    val wpsConfig = controller.tasks.wpsAuditConfig
-    val logPanelConfig = controller.tasks.logPanelConfig
-    val availableInterfaces = controller.wifiList.modeState.map {
-        it?.smartInterfaces?.managedInterfaces.orEmpty()
-    }.stateIn(scope, SharingStarted.Eagerly, emptyList())
+    constructor(app: Application, controller: IAppController, scope: CoroutineScope) : this(
+        app = app,
+        tasks = controller.tasks,
+        scanResults = controller.wifiList.state.map { it.scanResults }
+            .stateIn(scope, SharingStarted.Eagerly, emptyList()),
+        savedWifiList = controller.wifiList.savedWifiList,
+        availableInterfaces = controller.wifiList.modeState.map {
+            it?.smartInterfaces?.managedInterfaces.orEmpty()
+        }.stateIn(scope, SharingStarted.Eagerly, emptyList()),
+        scope = scope,
+    )
+
+    val config = tasks.auditConfig
+    val wpsConfig = tasks.wpsAuditConfig
+    val logPanelConfig = tasks.logPanelConfig
     private val _sheet = MutableStateFlow(PskSecurityAuditSheetState(config = config.value))
     val sheet = _sheet.asStateFlow()
     private val _wpsForm = MutableStateFlow(WpsAuditSheetState(config = wpsConfig.value))
     private val _dictionaries = MutableStateFlow<List<DictionaryResource>>(emptyList())
     val dictionaries = _dictionaries.asStateFlow()
-    val history = controller.tasks.auditHistory
+    val history = tasks.auditHistory
     private val submission = Mutex()
     private var preparation: Job? = null
     private var preparedPasswords: List<String> = emptyList()
@@ -96,7 +108,7 @@ class PskSecurityAuditUiState(
 
     // 任务 FAB 与任务详情 sheet 需要两类审计任务（字典/WPS）；
     // 字典专属逻辑在消费侧用 filterIsInstance 区分。
-    val auditTasks = controller.tasks.state.map { state ->
+    val auditTasks = tasks.state.map { state ->
         state.tasks.values.filter {
             it.snapshot.request.payload is TaskRequestPayload.SecurityAudit ||
                 it.snapshot.request.payload is TaskRequestPayload.PskSecurityAudit ||
@@ -104,7 +116,7 @@ class PskSecurityAuditUiState(
         }.sortedBy { it.snapshot.taskId }
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
-    val batch = controller.tasks.state.map { state ->
+    val batch = tasks.state.map { state ->
         state.currentTaskId?.let(state.tasks::get)?.takeIf {
             it.snapshot.request.payload is TaskRequestPayload.SecurityAudit
         }
@@ -123,7 +135,7 @@ class PskSecurityAuditUiState(
             PskSecurityAuditSheetState(show = true, config = currentConfig())
     }
     fun changeConfig(config: PskSecurityAuditConfig) {
-        controller.tasks.configurePskSecurityAudit(config)
+        tasks.configurePskSecurityAudit(config)
         _sheet.update { it.copy(config = config) }
     }
 
@@ -135,7 +147,7 @@ class PskSecurityAuditUiState(
         if (ssid.toByteArray(Charsets.UTF_8).size !in 1..32) {
             _sheet.update { it.copy(message = "SSID 长度应为 1～32 字节") }; return
         }
-        openNetwork(ssid, controller.wifiList.savedWifiList.value?.networks.orEmpty().any { it.SSID?.removeSurrounding("\"") == ssid })
+        openNetwork(ssid, savedWifiList.value?.networks.orEmpty().any { it.SSID?.removeSurrounding("\"") == ssid })
     }
 
     fun openNetwork(ssid: String, saved: Boolean, append: Boolean = false, selectType: Boolean = true) {
@@ -146,7 +158,7 @@ class PskSecurityAuditUiState(
         }
         preparation?.cancel()
         preparedPasswords = emptyList()
-        val savedPassword = controller.wifiList.savedWifiList.value?.networks.orEmpty()
+        val savedPassword = savedWifiList.value?.networks.orEmpty()
             .firstOrNull { it.SSID?.removeSurrounding("\"") == ssid }
             ?.preSharedKey?.removeSurrounding("\"")
         val running = hasRunningDictionaryTest(ssid)
@@ -170,7 +182,7 @@ class PskSecurityAuditUiState(
         if (kind == AuditRecordKind.DICTIONARY) openNetwork(form.ssid, form.saved, form.append, selectType = false)
         else {
             _sheet.value = form.copy(show = false)
-            openWpsNetwork(form.ssid, form.saved, controller.wifiList.state.value.scanResults.filter { it.SSID == form.ssid })
+            openWpsNetwork(form.ssid, form.saved, scanResults.value.filter { it.SSID == form.ssid })
         }
     }
 
@@ -252,7 +264,7 @@ class PskSecurityAuditUiState(
 
     fun useSavedPassword() {
         if (hasRunningDictionaryTest(_sheet.value.ssid)) { chooseDictionaries(); return }
-        val config = controller.wifiList.savedWifiList.value?.networks.orEmpty().firstOrNull {
+        val config = savedWifiList.value?.networks.orEmpty().firstOrNull {
             it.SSID?.removeSurrounding("\"") == _sheet.value.ssid
         } ?: run { _sheet.update { it.copy(message = "暂无已保存配置") }; return }
         val password = config.preSharedKey?.removeSurrounding("\"").orEmpty()
@@ -266,7 +278,7 @@ class PskSecurityAuditUiState(
         val record = history.value.filterIsInstance<AuditHistoryRecord.Dictionary>().firstOrNull { it.id == recordId } ?: return
         if (hasRunningDictionaryTest(record.ssid)) { openNetwork(record.ssid, saved = false, selectType = false); return }
         _sheet.update { it.copy(ssid = record.ssid, config = currentConfig(),
-            saved = controller.wifiList.savedWifiList.value?.networks.orEmpty().any { network ->
+            saved = savedWifiList.value?.networks.orEmpty().any { network ->
                 network.SSID?.removeSurrounding("\"") == record.ssid },
             resumeRecordId = recordId, sharedSourceRecordId = null,
             useSavedPassword = false, candidateCount = record.total) }
@@ -294,11 +306,11 @@ class PskSecurityAuditUiState(
                         val source = availableSharedSources().firstOrNull {
                             it.id == form.sharedSourceRecordId && it.active }
                             ?: error("共享来源记录已结束")
-                        val id = controller.tasks.joinPskSecurityAuditPool(PskSecurityAuditTaskInput(currentConfig(),
+                        val id = tasks.joinPskSecurityAuditPool(PskSecurityAuditTaskInput(currentConfig(),
                             PskSecurityAuditNetworkInput(form.ssid, source.input.dictionaryId,
                                 source.input.dictionaryNames, source.input.resourceIds,
                                 sharedWithRecordId = source.id)), form.taskCount)
-                        controller.tasks.trackTask(id)
+                        tasks.trackTask(id)
                         _sheet.update { it.copy(show = false, busy = false, message = null) }
                         return@withLock
                     }
@@ -309,11 +321,11 @@ class PskSecurityAuditUiState(
                         val file = File(app.cacheDir, "psk-security-audit-${UUID.randomUUID()}.txt")
                         combined = file
                         file.bufferedWriter().use { out -> (previous?.passwords ?: passwords).forEach { out.write(it); out.newLine() } }
-                        val id = controller.tasks.runPskSecurityAudit(PskSecurityAuditTaskInput(currentConfig(),
+                        val id = tasks.runPskSecurityAudit(PskSecurityAuditTaskInput(currentConfig(),
                             PskSecurityAuditNetworkInput(form.ssid, UUID.randomUUID().toString(),
                                 if (previous != null) listOf("历史候选字典") else if (form.useSavedPassword) listOf("已保存网络密码") else selected.map { it.name ?: it.id },
                                 if (previous != null) emptyList() else selected.map { it.id }, previous?.completed ?: 0)), file, form.taskCount)
-                        controller.tasks.trackTask(id)
+                        tasks.trackTask(id)
                     }
                     _sheet.update { it.copy(show = false, busy = false, message = null) }
                 } catch (error: Throwable) {
@@ -335,9 +347,9 @@ class PskSecurityAuditUiState(
         else changeConfig(currentConfig().copy(detailedLogging = enabled))
     }
 
-    fun changeLogPanel(value: AuditLogPanelConfig) = controller.tasks.configureLogPanel(value)
+    fun changeLogPanel(value: AuditLogPanelConfig) = tasks.configureLogPanel(value)
 
-    fun clearLogPanel(taskId: Long) = controller.tasks.clearLogPanel(taskId)
+    fun clearLogPanel(taskId: Long) = tasks.clearLogPanel(taskId)
 
     fun stopNetwork(ssid: String, mac: String? = null) {
         runningTasks().flatMap { it.auditNetworks }.filterIsInstance<AuditRecord.Wps>()
@@ -348,12 +360,12 @@ class PskSecurityAuditUiState(
         val task = runningTasks().firstOrNull { tracked ->
             tracked.auditNetworks.any { it is AuditRecord.Dictionary && it.ssid == ssid && it.active }
         } ?: return
-        controller.tasks.updateTask(task.snapshot.taskId,
+        tasks.updateTask(task.snapshot.taskId,
             TaskUpdateRequest(TaskUpdatePayload.PskSecurityAuditRemove(ssid)))
     }
     fun stopRecord(recordId: String) {
         val task = runningTasks().firstOrNull { tracked -> tracked.auditNetworks.any { it.id == recordId } } ?: return
-        controller.tasks.updateTask(task.snapshot.taskId,
+        tasks.updateTask(task.snapshot.taskId,
             TaskUpdateRequest(TaskUpdatePayload.PskSecurityAuditStopRecord(recordId)))
     }
 
@@ -364,7 +376,7 @@ class PskSecurityAuditUiState(
                     (it.groupId ?: it.id) == groupId && it.active
             }
         } ?: return
-        controller.tasks.updateTask(task.snapshot.taskId,
+        tasks.updateTask(task.snapshot.taskId,
             TaskUpdateRequest(TaskUpdatePayload.PskSecurityAuditStopGroup(ssid, groupId)))
     }
 
@@ -377,11 +389,11 @@ class PskSecurityAuditUiState(
             ?: return
         scope.launch {
             runCatching {
-                val id = controller.tasks.joinPskSecurityAuditPool(PskSecurityAuditTaskInput(currentConfig(),
+                val id = tasks.joinPskSecurityAuditPool(PskSecurityAuditTaskInput(currentConfig(),
                     PskSecurityAuditNetworkInput(ssid, source.input.dictionaryId,
                         source.input.dictionaryNames, source.input.resourceIds,
                         sharedWithRecordId = source.id)), 1)
-                controller.tasks.trackTask(id)
+                tasks.trackTask(id)
             }
         }
     }
@@ -393,7 +405,7 @@ class PskSecurityAuditUiState(
     fun configureWps() { _wpsForm.value = WpsAuditSheetState(show = true,
         page = WpsAuditSheetPage.CONFIGURATION, config = currentWpsConfig()) }
     fun changeWpsConfig(config: WpsSecurityAuditConfig) {
-        controller.tasks.configureWpsSecurityAudit(config)
+        tasks.configureWpsSecurityAudit(config)
         _wpsForm.update { it.copy(config = config) }
     }
 
@@ -507,11 +519,11 @@ class PskSecurityAuditUiState(
         _wpsForm.value = form.copy(busy = true, message = null)
         scope.launch {
             try {
-                val id = controller.tasks.runWpsSecurityAudit(WpsSecurityAuditTaskInput(
+                val id = tasks.runWpsSecurityAudit(WpsSecurityAuditTaskInput(
                     currentWpsConfig(),
                     listOf(target),
                 ))
-                controller.tasks.trackTask(id)
+                tasks.trackTask(id)
                 _wpsForm.value = WpsAuditSheetState()
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
@@ -526,5 +538,5 @@ class PskSecurityAuditUiState(
     fun dismissWps() { _wpsForm.update { it.copy(show = false) } }
 
     fun dismiss() { _sheet.update { it.copy(show = false) }; dismissWps() }
-    fun deleteHistory(id: String) = controller.tasks.deleteAuditHistory(id)
+    fun deleteHistory(id: String) = tasks.deleteAuditHistory(id)
 }

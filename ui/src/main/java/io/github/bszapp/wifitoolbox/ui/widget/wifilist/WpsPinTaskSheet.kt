@@ -76,7 +76,8 @@ internal fun WpsPinTaskSheetPreview() {
 
 @Composable
 internal fun WpsPinInputSheet(form: WpsPinFormState, onStart: (pin: String, localMac: String, interfaceName: String) -> Unit,
-    onDismiss: () -> Unit, onDismissFinished: () -> Unit, availableInterfaces: List<String> = emptyList()) {
+    onDismiss: () -> Unit, onDismissFinished: () -> Unit, availableInterfaces: List<String> = emptyList(),
+    fixedSourceName: String? = null, allowLocalMac: Boolean = true) {
     var pin by rememberSaveable(form.ssid) { mutableStateOf("") }
     var localMac by rememberSaveable(form.ssid) { mutableStateOf("") }
     var interfaceName by rememberSaveable(form.ssid) { mutableStateOf("wlan0") }
@@ -92,13 +93,19 @@ internal fun WpsPinInputSheet(form: WpsPinFormState, onStart: (pin: String, loca
                         style = MiuixTheme.textStyles.body2, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                 }
             }
-            item { WifiInterfaceSelector(interfaceName, availableInterfaces, { interfaceName = it }, enabled = !form.submitting) }
+            item {
+                if (fixedSourceName != null) {
+                    Text("使用网卡：$fixedSourceName", style = MiuixTheme.textStyles.body2)
+                } else {
+                    WifiInterfaceSelector(interfaceName, availableInterfaces, { interfaceName = it }, enabled = !form.submitting)
+                }
+            }
             item {
                 TextField(value = pin, onValueChange = { pin = it }, label = "路由器的WPS PIN", singleLine = true,
                     enabled = !form.submitting,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
             }
-            item {
+            if (allowLocalMac) item {
                 TextField(value = localMac, onValueChange = { localMac = it },
                     label = "本机MAC（留空使用设备MAC）", singleLine = true, enabled = !form.submitting,
                     trailingIcon = { RandomMacButton({ localMac = it }, enabled = !form.submitting) },
@@ -107,7 +114,9 @@ internal fun WpsPinInputSheet(form: WpsPinFormState, onStart: (pin: String, loca
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     TextButton("取消", onDismiss, Modifier.weight(1f))
-                    TextButton(if (form.submitting) "正在提交" else "开始", { onStart(pin, localMac, interfaceName) }, Modifier.weight(1f),
+                    TextButton(if (form.submitting) "正在提交" else "开始", {
+                        onStart(pin, localMac.takeIf { allowLocalMac }.orEmpty(), fixedSourceName ?: interfaceName)
+                    }, Modifier.weight(1f),
                         enabled = !form.submitting && Regex("(?:[0-9]{4}|[0-9]{8})").matches(pin),
                         colors = ButtonDefaults.textButtonColorsPrimary())
                 }

@@ -86,6 +86,17 @@ class AndroidApi(
                 AndroidApiAction.WIFI_GET_SAVED_LIST -> AndroidApiResponse.success(Bundle().apply {
                     putByteArray(AndroidApiKeys.SAVED_WIFI_LIST_BYTES, getSavedWifiListBytes())
                 })
+                AndroidApiAction.WIFI_SAVE_CONFIG -> {
+                    val ssid = requireNotNull(request.arguments.getString(AndroidApiKeys.SSID))
+                    val password = requireNotNull(request.arguments.getString(AndroidApiKeys.PASSWORD))
+                    val expected = request.arguments.getInt(AndroidApiKeys.NETWORK_ID, -1)
+                    val current = getSavedWifiList().firstOrNull { it.SSID == quoteWifiValue(ssid) }
+                    require((current?.networkId ?: -1) == expected) { "系统配置已更改，请刷新后重试" }
+                    booleanResponse((if (password.isEmpty()) saveOpenWifiNetwork(ssid) else saveWifiNetwork(ssid, password)) >= 0)
+                }
+                AndroidApiAction.WIFI_REMOVE_CONFIG -> booleanResponse(
+                    removeWifiNetwork(request.arguments.getInt(AndroidApiKeys.NETWORK_ID)),
+                )
                 AndroidApiAction.WIFI_UPDATE_CONFIG -> {
                     val networkId = request.arguments.getInt(AndroidApiKeys.NETWORK_ID)
                     val patchBytes = request.arguments.getByteArray(AndroidApiKeys.PATCH_BYTES)
@@ -501,10 +512,9 @@ class AndroidApi(
         require(ssid.isNotBlank()) { "SSID 不能为空" }
         val quotedSsid = quoteWifiValue(ssid)
         val existing = getSavedWifiListInternal().firstOrNull { it.SSID == quotedSsid }
-        val config = existing ?: WifiConfiguration().apply {
-            SSID = quotedSsid
-            allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK)
-        }
+        val config = existing ?: WifiConfiguration().apply { SSID = quotedSsid }
+        config.allowedKeyManagement.clear()
+        config.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK)
         config.preSharedKey = if (password.length == 64 && password.all { it.isHexDigit() }) {
             password
         } else {
@@ -515,9 +525,23 @@ class AndroidApi(
         }
     }
 
+    fun saveOpenWifiNetwork(ssid: String): Int = androidBusinessCall(
+        operation = "保存开放网络配置并关闭自动加入",
+        details = "ssid=$ssid",
+        successMessage = { id -> "保存开放网络配置成功：ssid=$ssid networkId=$id" },
+    ) {
+        val quoted = quoteWifiValue(ssid)
+        val config = getSavedWifiListInternal().firstOrNull { it.SSID == quoted } ?: WifiConfiguration().apply { SSID = quoted }
+        config.allowedKeyManagement.clear()
+        config.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
+        config.preSharedKey = null
+        addOrUpdateWifiNetworkInternal(config).also { id -> setWifiNetworkAutoJoinInternal(id, false) }
+    }
+
     internal fun requestTemporaryWifiNetwork(
         ssid: String,
         password: String,
+        allowRemoveExisting: Boolean = true,
     ): TemporaryWifiNetworkRequest = androidBusinessCall(
         operation = "准备测试连通性 Wi-Fi 配置",
         details = "ssid=$ssid",
@@ -536,6 +560,7 @@ class AndroidApi(
             val quotedSsid = quoteWifiValue(ssid)
             val existingConfiguration = getSavedWifiListInternal()
                 .firstOrNull { it.SSID == quotedSsid }
+            require(existingConfiguration == null || allowRemoveExisting) { "系统中已有同名配置，请先确认移除" }
             existingConfiguration?.let { existing ->
                 check(removeWifiNetworkInternal(existing.networkId)) {
                     "删除原 Wi-Fi 配置失败：networkId=${existing.networkId}"

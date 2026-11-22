@@ -1,5 +1,7 @@
 package io.github.bszapp.wifitoolbox.service
 
+import io.github.bszapp.wifitoolbox.service.old.WifiListController
+
 import android.os.Process
 import android.os.SystemClock
 import android.util.Base64
@@ -37,7 +39,7 @@ object MonitorLinkDeviceTest {
         mounts.refresh(ContainerEnvironment(File(args[0]).parentFile!!.absolutePath))
         val hybrid = HybridWifiScanner(terminals)
         val controller = WifiListController(
-            { null }, hybrid, terminals, {}, {}, {}, { _, _ -> }, { _, _, _ -> },
+            { null }, hybrid, terminals, {}, {}, {}, { _, _ -> }, { _, _ -> }, { _, _, _ -> },
             { operation, error -> println("SERVICE_ERROR $operation: $error") },
         )
         val script = WifiListController::class.java.declaredMethods.single { it.name == "runChrootTerminalScript" }
@@ -204,7 +206,7 @@ object PersistentMonitorLinkDeviceTest {
         val hybrid = HybridWifiScanner(terminals)
         val api = AndroidApi()
         val controller = WifiListController(
-            { api }, hybrid, terminals, {}, {}, {}, { _, _ -> }, { _, _, _ -> },
+            { api }, hybrid, terminals, {}, {}, {}, { _, _ -> }, { _, _ -> }, { _, _, _ -> },
             { operation, error -> report("SERVICE_ERROR $operation: $error") },
         )
         val setLink = WifiListController::class.java.getDeclaredMethod("setInterfaceUp", Boolean::class.javaPrimitiveType)

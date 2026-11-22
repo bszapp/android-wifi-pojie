@@ -25,10 +25,10 @@ import io.github.bszapp.wifitoolbox.launcher.RuntimeUpdateController
 import io.github.bszapp.wifitoolbox.logs.ServiceLogController
 import io.github.bszapp.wifitoolbox.logs.AppLogController
 import io.github.bszapp.wifitoolbox.terminal.TerminalController
-import io.github.bszapp.wifitoolbox.task.TaskController
+import io.github.bszapp.wifitoolbox.task.old.TaskController
 import io.github.bszapp.wifitoolbox.navigation.PredictiveBackController
 import io.github.bszapp.wifitoolbox.settings.SettingsManager
-import io.github.bszapp.wifitoolbox.wifilist.WifiListController
+import io.github.bszapp.wifitoolbox.wifilist.old.WifiListController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -58,6 +58,9 @@ class ToolboxApp : Application(), IAppController {
 
     private lateinit var processLauncher: ProcessLauncher
     private var shellStartupScript: ShellStartupScript? = null
+    private lateinit var worldController: io.github.bszapp.wifitoolbox.world.WorldController
+    override val world: io.github.bszapp.wifitoolbox.contract.world.IWorldController
+        get() = worldController
     private lateinit var wifiListController: WifiListController
     private lateinit var serviceLogController: ServiceLogController
     private lateinit var appLogController: AppLogController
@@ -202,6 +205,9 @@ class ToolboxApp : Application(), IAppController {
         predictiveBackController = PredictiveBackController(
             application = this,
         ).also { it.start() }
+        worldController = io.github.bszapp.wifitoolbox.world.WorldController(appScope, this, settings) { error ->
+            publishError("App.World", "读取路由世界", error, null)
+        }
         wifiListController = WifiListController(
             context = this,
             scope = appScope,
@@ -237,9 +243,9 @@ class ToolboxApp : Application(), IAppController {
                     remoteDetails = null,
                 )
             },
-            onServiceConnected = { service, androidApi ->
+            onServiceConnected = { service, _ ->
+                worldController.connect(service)
                 wifiQrCameraController.connect(service)
-                wifiListController.connect(service, androidApi)
                 serviceLogController.connect(service)
                 terminalController.connect(service)
                 taskController.connect(service)
@@ -247,6 +253,7 @@ class ToolboxApp : Application(), IAppController {
                 hashcatController.connect(service)
             },
             onServiceDisconnected = {
+                worldController.disconnect()
                 wifiQrCameraController.disconnect()
                 wifiListController.disconnect()
                 serviceLogController.disconnect()

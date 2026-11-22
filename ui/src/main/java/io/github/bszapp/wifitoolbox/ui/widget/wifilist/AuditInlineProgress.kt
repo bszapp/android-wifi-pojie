@@ -27,11 +27,11 @@ import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiStage
 import io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditConnectionMethod
 import io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditNetworkState
 import io.github.bszapp.wifitoolbox.contract.task.WpsSecurityAuditPhase
-import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.formatAuditDuration
-import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.label
-import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.wpsPhaseLabel
-import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.attemptStageLabel
-import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.auditCooldownRemainingLabel
+import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.old.formatAuditDuration
+import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.old.label
+import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.old.wpsPhaseLabel
+import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.old.attemptStageLabel
+import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.old.auditCooldownRemainingLabel
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.LinearProgressIndicator
 import top.yukonga.miuix.kmp.basic.Text

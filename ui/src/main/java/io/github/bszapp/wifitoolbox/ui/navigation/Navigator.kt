@@ -28,10 +28,10 @@ sealed interface Route : NavKey, Parcelable {
     data object WifiQrScanner : Route
 
     @Parcelize
-    data class Capture(val bssid: String = "", val deviceMac: String = "") : Route
+    data class Capture(val bssid: String = "", val deviceMac: String = "", val world: String? = null, val module: Long = 0) : Route
 
     @Parcelize
-    data class CaptureDetail(val snapshotId: String) : Route
+    data class CaptureDetail(val snapshotId: String, val worldId: String? = null, val moduleId: Long = 0L) : Route
 
     @Parcelize
     data object WpaHashcat : Route

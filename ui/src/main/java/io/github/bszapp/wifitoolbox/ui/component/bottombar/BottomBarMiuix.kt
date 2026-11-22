@@ -30,6 +30,7 @@ import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.HomeRepairService
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Cottage
 import androidx.compose.material.icons.rounded.Podcasts
 import androidx.compose.material.icons.rounded.Settings
@@ -87,7 +88,7 @@ fun BottomBarMiuix(
             items.forEachIndexed { index, item ->
                 FloatingBottomBarItem(
                     onClick = { mainState.animateToPage(index) },
-                    modifier = Modifier.defaultMinSize(minWidth = 76.dp),
+                    modifier = Modifier.defaultMinSize(minWidth = 56.dp),
                 ) {
                     Icon(
                         imageVector = item.icon,
@@ -115,7 +116,8 @@ private enum class BottomBarDestination(
     val icon: ImageVector,
 ) {
     Home("主页", Icons.Rounded.Cottage),
-    List("网络", Icons.Rounded.Podcasts),//TODO:好像名字还没改？
+    Routes("路由", Icons.Rounded.Podcasts),
+    Functions("功能", Icons.Rounded.Apps),
     Tools("工具", Icons.Rounded.HomeRepairService),
     Setting("设置", Icons.Rounded.Settings),
 }

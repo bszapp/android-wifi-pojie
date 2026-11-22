@@ -27,6 +27,7 @@ object TaskLogTransport {
                 output.writeInt(batch.lineCount)
                 output.writeInt(batch.entries.size)
                 batch.entries.forEach { entry ->
+                    output.writeLong(entry.moduleId)
                     output.writeLong(entry.taskId)
                     output.writeLong(entry.taskLineId)
                     output.writeLong(entry.globalLineId)
@@ -55,6 +56,7 @@ object TaskLogTransport {
             val entries = ArrayList<TaskLogEntry>(count)
             repeat(count) {
                 entries += TaskLogEntry(
+                    moduleId = input.readLong(),
                     taskId = input.readLong(),
                     taskLineId = input.readLong(),
                     globalLineId = input.readLong(),
