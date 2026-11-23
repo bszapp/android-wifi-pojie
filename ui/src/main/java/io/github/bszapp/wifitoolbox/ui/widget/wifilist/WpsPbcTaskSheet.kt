@@ -70,6 +70,7 @@ import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 @Composable
 internal fun WpsPbcInputSheet(show: Boolean, isStarting: Boolean, availableInterfaces: List<String> = emptyList(),
     fixedSourceName: String? = null, allowLocalMac: Boolean = true,
+    routedSource: (@Composable () -> Unit)? = null,
     onStart: (WpsPbcTaskInput) -> Unit, onDismiss: () -> Unit) {
     var input by rememberSaveable { mutableStateOf(WpsPbcTaskInput()) }
     var message by rememberSaveable { mutableStateOf<String?>(null) }
@@ -79,7 +80,9 @@ internal fun WpsPbcInputSheet(show: Boolean, isStarting: Boolean, availableInter
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item {
-                    if (fixedSourceName != null) {
+                    if (routedSource != null) {
+                        routedSource()
+                    } else if (fixedSourceName != null) {
                         Text("使用网卡：$fixedSourceName", style = MiuixTheme.textStyles.body2)
                     } else {
                         WifiInterfaceSelector(input.interfaceName, availableInterfaces,

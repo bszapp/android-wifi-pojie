@@ -183,7 +183,7 @@ internal class WifiLogAnalyzer(
             }
         } ?: return
         val event = if (starting != null) WifiLogEvent.AssociationStarted(session.ssid, entry.rawLine)
-            else recognize(session.ssid, entry.rawLine, message) ?: return
+            else WifiLogParser.recognize(session.ssid, entry.rawLine, message) ?: return
         val observation = WifiLogObservation(event, entry.id, record.timestampMillis,
             record.receivedAtElapsed, session.startId, session.startedAtMillis)
         val targets = synchronized(lock) { attemptListeners.toList() to listeners.toList() }
@@ -191,7 +191,17 @@ internal class WifiLogAnalyzer(
         targets.second.forEach { listener -> runCatching { listener(event) } }
     }
 
-    private fun recognize(
+    private companion object {
+        const val WPA_TAG = "wpa_supplicant"
+        val ASSOCIATION_STARTED_PATTERN = Regex("Trying to associate with SSID '(.*?)'")
+    }
+
+    private data class Session(val ssid: String, val startId: Long, val startedAtMillis: Long)
+}
+
+/** 系统日志与网卡控制器共用的纯WPA事件识别器。 */
+internal object WifiLogParser {
+    fun recognize(
         ssid: String,
         rawLine: String,
         message: String,
@@ -252,20 +262,13 @@ internal class WifiLogAnalyzer(
         return null
     }
 
-    private companion object {
-        const val WPA_TAG = "wpa_supplicant"
-        val ASSOCIATION_STARTED_PATTERN = Regex("Trying to associate with SSID '(.*?)'")
-        val ROUTER_ASSOCIATED_PATTERN = Regex("Associated with ([0-9a-fA-F:]{17})")
-        val KEY_NEGOTIATION_PATTERN = Regex(
-            "Key negotiation completed with ([0-9a-fA-F:]{17})",
-        )
-        val BSSID_PATTERN = Regex("bssid=([0-9a-fA-F:]{17})")
-        val REASON_PATTERN = Regex("reason=([^\\s]+)")
-        val STATUS_CODE_PATTERN = Regex("status_code=([^\\s]+)")
-
-    }
-
-    private data class Session(val ssid: String, val startId: Long, val startedAtMillis: Long)
+    private val ROUTER_ASSOCIATED_PATTERN = Regex("Associated with ([0-9a-fA-F:]{17})")
+    private val KEY_NEGOTIATION_PATTERN = Regex(
+        "Key negotiation completed with ([0-9a-fA-F:]{17})",
+    )
+    private val BSSID_PATTERN = Regex("bssid=([0-9a-fA-F:]{17})")
+    private val REASON_PATTERN = Regex("reason=([^\\s]+)")
+    private val STATUS_CODE_PATTERN = Regex("status_code=([^\\s]+)")
 }
 
 /** 轮次过滤所需的内部边界；PID 只保留在分析器的会话表中。 */

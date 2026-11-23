@@ -107,7 +107,6 @@ data class ListPageState(
     val submode: NormalWifiSubmode = NormalWifiSubmode.SCAN,
     val auditTasks: List<TrackedTaskState> = emptyList(),
     val auditConfig: PskSecurityAuditConfig = PskSecurityAuditConfig(),
-    val wpsAuditConfig: WpsSecurityAuditConfig = WpsSecurityAuditConfig(),
     val logPanel: AuditLogPanelConfig = AuditLogPanelConfig(),
     val runningWpsPbcTask: TaskSnapshot? = null,
 )
@@ -141,7 +140,7 @@ interface ListPageActions {
     fun connectCapturedWpsNetwork(network: io.github.bszapp.wifitoolbox.contract.task.WpsCapturedNetwork)
     fun auditStopRecord(recordId: String)
     fun auditStopDictionaryNetwork(ssid: String)
-    fun auditSetDetailedLogging(kind: AuditRecordKind, enabled: Boolean)
+    fun auditSetDetailedLogging(enabled: Boolean)
     fun auditChangeLogPanel(config: AuditLogPanelConfig)
     fun auditClearLogPanel(taskId: Long)
     fun auditInspect(recordId: String)
@@ -514,9 +513,7 @@ fun ListPageContent(
             onLogPanelChanged = actions::auditChangeLogPanel,
             onStop = actions::stopDisplayedTask,
             onDismiss = { showAuditTaskSheet = false },
-            onDetailedLoggingChanged = { actions.auditSetDetailedLogging(AuditRecordKind.DICTIONARY, it) },
-            pinDetailedLogging = state.wpsAuditConfig.detailedLogging,
-            onPinDetailedLoggingChanged = { actions.auditSetDetailedLogging(AuditRecordKind.WPS, it) },
+            onDetailedLoggingChanged = actions::auditSetDetailedLogging,
             onClearLogPanel = { target?.snapshot?.taskId?.let(actions::auditClearLogPanel) },
         )
     }

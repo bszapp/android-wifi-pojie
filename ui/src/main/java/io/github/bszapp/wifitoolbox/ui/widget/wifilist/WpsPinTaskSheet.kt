@@ -77,7 +77,8 @@ internal fun WpsPinTaskSheetPreview() {
 @Composable
 internal fun WpsPinInputSheet(form: WpsPinFormState, onStart: (pin: String, localMac: String, interfaceName: String) -> Unit,
     onDismiss: () -> Unit, onDismissFinished: () -> Unit, availableInterfaces: List<String> = emptyList(),
-    fixedSourceName: String? = null, allowLocalMac: Boolean = true) {
+    fixedSourceName: String? = null, allowLocalMac: Boolean = true,
+    routedSource: (@Composable () -> Unit)? = null) {
     var pin by rememberSaveable(form.ssid) { mutableStateOf("") }
     var localMac by rememberSaveable(form.ssid) { mutableStateOf("") }
     var interfaceName by rememberSaveable(form.ssid) { mutableStateOf("wlan0") }
@@ -94,7 +95,9 @@ internal fun WpsPinInputSheet(form: WpsPinFormState, onStart: (pin: String, loca
                 }
             }
             item {
-                if (fixedSourceName != null) {
+                if (routedSource != null) {
+                    routedSource()
+                } else if (fixedSourceName != null) {
                     Text("使用网卡：$fixedSourceName", style = MiuixTheme.textStyles.body2)
                 } else {
                     WifiInterfaceSelector(interfaceName, availableInterfaces, { interfaceName = it }, enabled = !form.submitting)

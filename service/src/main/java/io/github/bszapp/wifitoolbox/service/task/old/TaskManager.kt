@@ -13,6 +13,7 @@ import io.github.bszapp.wifitoolbox.contract.task.TaskProgress
 import io.github.bszapp.wifitoolbox.contract.task.TaskUpdateRequest
 import io.github.bszapp.wifitoolbox.contract.task.TaskUpdatePayload
 import io.github.bszapp.wifitoolbox.service.AndroidApi
+import io.github.bszapp.wifitoolbox.service.ManagedAuditController
 import io.github.bszapp.wifitoolbox.service.ITaskManagerCallback
 import io.github.bszapp.wifitoolbox.service.TerminalManager
 import io.github.bszapp.wifitoolbox.service.WirelessInterfaceNetlink
@@ -35,15 +36,12 @@ internal class TaskManager(
     private val wifiLogAnalyzer: WifiLogAnalyzer,
     private val terminalManager: TerminalManager,
     private val normalModeTaskReadyProvider: () -> Boolean,
+    private val managedAuditController: ManagedAuditController,
     private val scanResultsProvider: () -> List<ScanResult>,
     private val usbMonitorTaskReadyProvider: () -> Boolean,
     private val acquireUsbMonitor: () -> AutoCloseable,
     private val onSavedWifiNetworksChanged: () -> Unit,
     private val onError: (operation: String, error: Throwable) -> Unit,
-    private val managedInterfacesProvider: () -> List<String> = {
-        runCatching { WirelessInterfaceNetlink.managedInterfaceNames() }.getOrElse { emptyList() }
-    },
-    private val managedLeaseProvider: (String) -> AutoCloseable = { AutoCloseable {} },
     private val executionAvailable: () -> Boolean = { true },
     private val onLogEntry: (TaskLogEntry) -> Unit = {},
 ) : AutoCloseable {
@@ -103,43 +101,42 @@ internal class TaskManager(
 
     private fun newAuditDispatcher(config: PskSecurityAuditConfig, pin: WpsSecurityAuditConfig): SecurityAuditDispatcher {
         val api = androidApiProvider() ?: error("AndroidApi尚未初始化")
-        return SecurityAuditDispatcher(config, PskSecurityAuditConnectWorker(
-            api, wifiLogAnalyzer, terminalManager, managedLeaseProvider,
-        ),
-            ::managedInterfaces, pin) { target, selected, context, changed ->
+        return SecurityAuditDispatcher(config, managedAuditController, pin) { target, selected, context, changed ->
             WpsSecurityAuditAttempt(target, selected, terminalManager, api, scanResultsProvider,
                 onSavedWifiNetworksChanged, onError, context, changed)
         }
     }
 
     private fun runPinAudit(input: WpsSecurityAuditTaskInput): Long {
-        validateWpsAudit(input)
-        validateAuditConfig(input.schedulerConfig)
-        require(PagedDataTransport.bytes(input).size <= 64 * 1024) { "PIN检测请求元数据过大" }
+        val normalized = input.copy(config = input.config.withSharedAuditBehavior(input.schedulerConfig))
+        validateWpsAudit(normalized)
+        validateAuditConfig(normalized.schedulerConfig)
+        require(PagedDataTransport.bytes(normalized).size <= 64 * 1024) { "PIN检测请求元数据过大" }
         val (parent, created) = synchronized(lock) {
             check(!closed) { "任务管理器已关闭" }
             val current = currentTaskId?.let(records::get)
             check(current == null || current.snapshot.request.payload is TaskRequestPayload.SecurityAudit &&
                 current.snapshot.state == TaskExecutionState.RUNNING && !current.stopRequested) { "已有其他任务正在运行或漏洞检测正在结束" }
-            val dispatcher = current?.auditDispatcher ?: newAuditDispatcher(input.schedulerConfig, input.config)
+            val dispatcher = current?.auditDispatcher ?: newAuditDispatcher(normalized.schedulerConfig, normalized.config)
             check(dispatcher.isAccepting()) { "漏洞检测正在结束" }
             val isNew = current == null
             val record = current ?: run {
                 check(nextTaskId < Long.MAX_VALUE) { "任务ID已耗尽" }
                 val id = nextTaskId++
-                TaskRecord(TaskSnapshot(id, TaskStartRequest(TaskRequestPayload.SecurityAudit(input.schedulerConfig, input.config)),
+                TaskRecord(TaskSnapshot(id, TaskStartRequest(TaskRequestPayload.SecurityAudit(
+                    normalized.schedulerConfig, normalized.config)),
                     TaskExecutionState.RUNNING, null), auditDispatcher = dispatcher).also {
                     records[id] = it
                     currentTaskId = id
                 }
             }
-            check(dispatcher.configure(input.schedulerConfig) && dispatcher.configurePins(input.config) &&
-                dispatcher.submitPins(input.targets, TaskContext(record.snapshot.taskId, this))) { "漏洞检测正在结束" }
+            check(dispatcher.configure(normalized.schedulerConfig) && dispatcher.configurePins(normalized.config) &&
+                dispatcher.submitPins(normalized.targets, TaskContext(record.snapshot.taskId, this))) { "漏洞检测正在结束" }
             if (isNew) taskExecutor.execute { executeAudit(dispatcher, record.snapshot.taskId) }
             record to isNew
         }
         if (created) broadcastManagerChanged(parent.snapshot)
-        appendLog(parent.snapshot.taskId, "漏洞检测已加入${input.targets.size}条PIN测试记录", compactAuditEntry = true)
+        appendLog(parent.snapshot.taskId, "漏洞检测已加入${normalized.targets.size}条PIN测试记录", compactAuditEntry = true)
         return parent.snapshot.taskId
     }
 
@@ -579,25 +576,10 @@ internal class TaskManager(
             val task = when (val payload = request.payload) {
                 is TaskRequestPayload.SecurityAudit, is TaskRequestPayload.PskSecurityAudit -> error("漏洞检测任务由共享窗口调度器执行")
                 TaskRequestPayload.UsbMonitor -> UsbMonitorTask(terminalManager, acquireUsbMonitor)
-                is TaskRequestPayload.ConnectWifi -> {
-                    createConnectionTask(payload.request, androidApi)
-                }
-                is TaskRequestPayload.WpsPbc -> WpsPbcTask(
-                    input = payload.input,
-                    terminalManager = terminalManager,
-                    androidApi = androidApi,
-                    onSavedWifiNetworksChanged = onSavedWifiNetworksChanged,
-                    onError = onError,
-                )
+                is TaskRequestPayload.ConnectWifi -> error("旧版独立连接任务已归档")
+                is TaskRequestPayload.WpsPbc -> error("旧版独立WPS-PBC任务已归档")
                 is TaskRequestPayload.WpsSecurityAudit -> error("PIN检测由共享窗口调度器执行")
-                is TaskRequestPayload.WpsPin -> {
-                    val target = scanResultsProvider().filter {
-                        it.SSID == payload.input.ssid && it.supportsWps()
-                    }.maxByOrNull { if (it.level == 0) Int.MIN_VALUE else it.level }
-                        ?: error("当前扫描结果没有同名且带 WPS 广播的接入点")
-                    WpsPinTask(payload.input, target.BSSID, terminalManager, androidApi,
-                        onSavedWifiNetworksChanged, onError)
-                }
+                is TaskRequestPayload.WpsPin -> error("旧版独立WPS-PIN任务已归档")
             }
             val pendingUpdates = synchronized(lock) {
                 val record = records[taskId] ?: return
@@ -655,65 +637,9 @@ internal class TaskManager(
                     "容器缺少 usb_monitor.py，请更新容器系统"
                 }
             }
-            is TaskRequestPayload.ConnectWifi -> {
-                val connect = payload.request
-                when (val target = connect.input.target) {
-                    is ConnectWifiTarget.SavedNetwork -> {
-                        require(target.networkId >= 0) { "networkId 必须大于等于 0" }
-                    }
-                    is ConnectWifiTarget.TemporaryNetwork -> {
-                        require(target.ssid.isNotBlank()) { "临时连接的 SSID 不能为空" }
-                    }
-                    is ConnectWifiTarget.NetworkCard -> {
-                        validateNetworkCardEnvironment()
-                        require(target.ssid.toByteArray(Charsets.UTF_8).size in 1..32) { "SSID 长度应为 1～32 字节" }
-                        require(target.passwords.isNotEmpty() && target.passwords.all {
-                            it.toByteArray(Charsets.UTF_8).size in 8..63
-                        }) { "每行 WPA2 密码需为 8～63 字节" }
-                        target.mac?.let { mac ->
-                            require(MAC_ADDRESS.matches(mac)) { "MAC 格式非法" }
-                            require((mac.substringBefore(':').toInt(16) and 1) == 0 &&
-                                mac != "00:00:00:00:00:00") { "MAC 必须为有效单播地址" }
-                        }
-                    }
-                }
-                if (connect.input.type == ConnectWifiTaskType.USE_SAVED_NETWORK) {
-                    require(connect.input.target is ConnectWifiTarget.SavedNetwork) {
-                        "使用已保存的网络连接必须提供 networkId"
-                    }
-                }
-                validateConnectionConfig(connect.config)
-            }
-            is TaskRequestPayload.WpsPbc -> {
-                require(payload.input.interfaceName.matches(Regex("[A-Za-z0-9_.-]{1,15}"))) { "非法网卡名" }
-                payload.input.localMac?.let { mac ->
-                    require(MAC_ADDRESS.matches(mac)) { "本机MAC格式非法" }
-                    require((mac.substringBefore(':').toInt(16) and 1) == 0 && mac != "00:00:00:00:00:00") {
-                        "本机MAC必须为有效单播地址"
-                    }
-                }
-                payload.input.targetMac?.let { mac ->
-                    require(MAC_ADDRESS.matches(mac)) { "目标设备 MAC 格式非法：$mac" }
-                }
-                check(normalModeTaskReadyProvider()) {
-                    "WPS-PBC 任务只能在普通模式且容器环境已配置时运行"
-                }
-            }
-            is TaskRequestPayload.WpsPin -> {
-                require(payload.input.interfaceName.matches(Regex("[A-Za-z0-9_.-]{1,15}"))) { "非法网卡名" }
-                require(android.os.Process.myUid() == 0) { "WPS PIN 需要 Root 工作模式" }
-                check(normalModeTaskReadyProvider()) { "WPS PIN 只能在普通模式运行" }
-                require(payload.input.ssid.toByteArray(Charsets.UTF_8).size in 1..32) { "SSID 长度应为 1～32 字节" }
-                require(Regex("(?:[0-9]{4}|[0-9]{8})").matches(payload.input.pin)) { "PIN 应为 4 位或 8 位数字" }
-                payload.input.localMac?.trim()?.takeIf { it.isNotEmpty() }?.let { mac ->
-                    require(MAC_ADDRESS.matches(mac)) { "本机 MAC 格式非法" }
-                    require((mac.substringBefore(':').toInt(16) and 1) == 0 && mac != "00:00:00:00:00:00") {
-                        "本机 MAC 必须为有效单播地址"
-                    }
-                }
-                require(terminalManager.isContainerSystemInstalled()) { "容器系统尚未安装" }
-                require(terminalManager.hasRootfsFile("wlantool/wps.py")) { "容器缺少 wps.py，请更新容器系统" }
-            }
+            is TaskRequestPayload.ConnectWifi -> error("旧版独立连接任务已归档")
+            is TaskRequestPayload.WpsPbc -> error("旧版独立WPS-PBC任务已归档")
+            is TaskRequestPayload.WpsPin -> error("旧版独立WPS-PIN任务已归档")
         }
     }
 
@@ -776,15 +702,7 @@ internal class TaskManager(
             }
             return
         }
-        require(request.payload is TaskRequestPayload.WpsPbc) { "当前任务不支持运行时更新" }
-        when (update.payload) {
-            is TaskUpdatePayload.WpsPbcContinuousCapture,
-            is TaskUpdatePayload.WpsPbcAutoSaveToDevice,
-            is TaskUpdatePayload.WpsPbcUseIncompleteProtocol,
-            is TaskUpdatePayload.WpsPbcIgnoreRepeatedDevices,
-            -> Unit
-            else -> error("WPS-PBC 不支持此更新")
-        }
+        error("当前任务不支持运行时更新")
     }
 
     private fun validateWpsAudit(input: WpsSecurityAuditTaskInput) {
@@ -815,19 +733,11 @@ internal class TaskManager(
     }
 
     private fun validateWpsAuditConfig(config: WpsSecurityAuditConfig) {
-        validateNetworkCardEnvironment()
         require(config.attemptTimeoutMillis in 1000L..10000L) { "PIN单次尝试时间超出范围" }
-        require(android.os.Process.myUid() == 0) { "PIN检测需要Root工作模式" }
         check(normalModeTaskReadyProvider()) { "PIN漏洞检测只能在普通模式且容器环境已配置时运行" }
         require(config.retryCount in 0..6 && config.cooldownBaseMillis in 0..8000) { "重试/冷却配置非法" }
         require(config.macChangeThreshold in 1..5) { "异常时更换的连续重试次数应为 1～5" }
-        require(config.maxAttemptsPerNetwork >= 0) { "单网络尝试上限不能为负" }
-        require(terminalManager.isContainerSystemInstalled()) { "容器系统尚未安装" }
-        require(terminalManager.hasRootfsFile("wlantool/wps.py")) { "容器缺少 wps.py，请更新容器系统" }
-        require(terminalManager.rootfsFileContains("wlantool/managed_connect.py", "class WpsPinSession")) {
-            "容器系统版本过旧，请更新以支持统一漏洞检测"
-        }
-        require(terminalManager.hasRootfsFile("bin/pixiewps")) { "容器缺少 pixiewps，请更新容器系统" }
+        managedAuditController.validateWpsEnvironment()
     }
 
     private fun validateAudit(input: PskSecurityAuditTaskInput) {
@@ -845,12 +755,13 @@ internal class TaskManager(
         require(config.macChangeThreshold in 1..5) { "异常时更换的连续重试次数应为 1～5" }
         require(config.selectedInterfaces.distinct().size == config.selectedInterfaces.size &&
             config.selectedInterfaces.all { it.matches(Regex("[A-Za-z0-9_.-]{1,15}")) }) { "所选网卡名称非法或重复" }
+        require(config.managedSourceBlacklist.distinct().size == config.managedSourceBlacklist.size &&
+            config.managedSourceBlacklist.all(String::isNotBlank)) { "MANAGED输入名称黑名单非法或重复" }
         validateConnectionConfig(config.connection)
-        if (config.connectionMethod == PskSecurityAuditConnectionMethod.NETWORK_CARD) validateNetworkCardEnvironment()
+        if (managedAuditController.inputs().any { it.source !in config.managedSourceBlacklist }) {
+            managedAuditController.validatePasswordEnvironment()
+        }
     }
-
-    /** 可作为普通 Wi-Fi 客户端的网卡；多线程模式下由任务当作可分配的窗口。 */
-    private fun managedInterfaces(): List<String> = managedInterfacesProvider()
 
     private fun validateConnectionConfig(config: ConnectWifiTaskConfig) {
         require(config.timeoutMillis > 0L) { "任务超时时间必须大于 0" }
@@ -862,33 +773,6 @@ internal class TaskManager(
         }
     }
 
-    private fun validateNetworkCardEnvironment() {
-        require(android.os.Process.myUid() == 0) { "网卡测试需要 Root 工作模式" }
-        check(normalModeTaskReadyProvider()) { "网卡测试只能在普通模式且容器环境已配置时运行" }
-        require(terminalManager.isContainerSystemInstalled()) { "容器系统尚未安装" }
-        require(terminalManager.hasRootfsFile("wlantool/managed_connect.py")) {
-            "容器缺少 managed_connect.py，请更新容器系统"
-        }
-        // 脚本靠 --interface 指定网卡；旧容器不认识这个参数，直接开跑会以参数错误退出。
-        require(terminalManager.rootfsFileContains("wlantool/managed_connect.py", "'--interface'")) {
-            "容器系统版本过旧，managed_connect.py 尚不支持指定网卡，请更新容器系统"
-        }
-    }
-
-    private fun createConnectionTask(request: io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTaskRequest,
-        androidApi: AndroidApi): ServiceTask {
-        val card = request.input.target as? ConnectWifiTarget.NetworkCard
-        if (card != null) return NetworkCardConnectTask(card, request.config, terminalManager,
-            card.name ?: androidApi.getDeviceName())
-        val ssid = when (val target = request.input.target) {
-            is ConnectWifiTarget.SavedNetwork -> androidApi.getSavedWifiList().firstOrNull { it.networkId == target.networkId }
-                ?.SSID?.removeSurrounding("\"")?.let(::decodeHexSsid)
-                ?: error("找不到 networkId=${target.networkId} 的已保存 Wi-Fi 配置")
-            is ConnectWifiTarget.TemporaryNetwork -> target.ssid
-            is ConnectWifiTarget.NetworkCard -> error("不可达")
-        }
-        return ConnectWifiTask(request, ssid, androidApi, wifiLogAnalyzer)
-    }
 
     private fun TaskRecord.rangeLocked(): TaskLogRangeSnapshot = TaskLogRangeSnapshot(
         taskId = snapshot.taskId,

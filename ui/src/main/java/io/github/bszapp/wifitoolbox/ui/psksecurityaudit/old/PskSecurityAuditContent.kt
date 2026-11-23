@@ -1,9 +1,14 @@
 package io.github.bszapp.wifitoolbox.ui.psksecurityaudit.old
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -13,14 +18,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.WrapText
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.VerticalAlignBottom
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -53,7 +64,7 @@ fun PskSecurityAuditSheets(model: PskSecurityAuditUiState) {
     val dictionaries by model.dictionaries.collectAsStateWithLifecycle()
     val history by model.history.collectAsStateWithLifecycle()
     val auditTasks by model.auditTasks.collectAsStateWithLifecycle()
-    val availableInterfaces by model.availableInterfaces.collectAsStateWithLifecycle()
+    val managedSources by model.availableManagedSources.collectAsStateWithLifecycle()
     val sharedSources = auditTasks.filter { it.snapshot.state == TaskExecutionState.RUNNING }
         .flatMap { it.auditNetworks }.filterIsInstance<AuditRecord.Dictionary>()
         .filter { it.active }.distinctBy { it.groupId ?: it.id }
@@ -91,16 +102,7 @@ fun PskSecurityAuditSheets(model: PskSecurityAuditUiState) {
                         }
                     }
                     PskSecurityAuditSheetPage.CONFIGURATION -> item {
-                        var kind by rememberSaveable { mutableStateOf(AuditRecordKind.DICTIONARY) }
-                        val pinConfig by model.wpsConfig.collectAsStateWithLifecycle()
-                        LegacyTabRow(listOf("弱密码检测", "PIN检测"), kind.ordinal,
-                            { kind = AuditRecordKind.entries[it] })
-                        if (kind == AuditRecordKind.DICTIONARY)
-                            AuditConfiguration(form.config, model::changeConfig, availableInterfaces)
-                        else {
-                            AuditInterfaceSelection(form.config, model::changeConfig, availableInterfaces)
-                            WpsAuditConfiguration(pinConfig, model::changeWpsConfig, availableInterfaces)
-                        }
+                        UnifiedAuditConfiguration(form.config, model::changeConfig, managedSources)
                     }
 
                     PskSecurityAuditSheetPage.DICTIONARIES -> {
@@ -262,9 +264,9 @@ fun PskSecurityAuditSheets(model: PskSecurityAuditUiState) {
                     }
                 }
                 if (form.page == PskSecurityAuditSheetPage.DICTIONARIES) {
-                    if (form.saved && !form.useSavedPassword && form.config.connectionMethod == PskSecurityAuditConnectionMethod.SYSTEM) item {
+                    if (form.saved && !form.useSavedPassword) item {
                         Text(
-                            "系统弱密码检测会更新此网络的保存配置。每轮结束保留配置；停止、字典耗尽或执行异常时删除，成功时保留。不恢复测试前的密码。",
+                            "系统API控制流参与评估时会更新此网络的保存配置。每轮结束保留配置；停止、字典耗尽或执行异常时删除，成功时保留。不恢复测试前的密码。",
                             style = MiuixTheme.textStyles.body2,
                         )
                     }
@@ -332,134 +334,46 @@ internal fun AuditDisclosure(title: String, detail: String) {
 }
 
 @Composable
-internal fun AuditInterfaceSelection(config: PskSecurityAuditConfig, onChange: (PskSecurityAuditConfig) -> Unit,
-    availableInterfaces: List<String>) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("使用网卡（实验性）", style = MiuixTheme.textStyles.subtitle)
-                (listOf("wlan0") + availableInterfaces + config.selectedInterfaces).distinct().forEach { name ->
-                    AuditChoice(
-                        if (name in availableInterfaces) name else "$name（未发现）",
-                        name in config.selectedInterfaces,
-                        onClick = {
-                            val selected = if (name in config.selectedInterfaces) config.selectedInterfaces - name
-                                else config.selectedInterfaces + name
-                            onChange(config.copy(selectedInterfaces = selected))
-                        },
-                    )
-                }
-                AuditDisclosure("网卡多选（实验性）", "选中的可用网卡各运行一项尝试；全部取消时保持排队。未选wlan0时保持系统Wi-Fi连接。")
-    }
-}
-
-@Composable
-private fun AuditConfiguration(
+internal fun UnifiedAuditConfiguration(
     config: PskSecurityAuditConfig,
     onChange: (PskSecurityAuditConfig) -> Unit,
-    availableInterfaces: List<String>,
+    managedSources: List<String>? = null,
 ) {
     val connection = config.connection
     val flags = connection.failureFlags
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("连接方式", style = MiuixTheme.textStyles.subtitle)
-        LegacyTabRow(
-            tabs = listOf("系统API", "网卡直连"),
-            selectedTabIndex = config.connectionMethod.ordinal,
-            onTabSelected = {
-                val method = PskSecurityAuditConnectionMethod.entries[it]
-                onChange(config.copy(connectionMethod = method))
-            })
-        AnimatedVisibility(config.connectionMethod == PskSecurityAuditConnectionMethod.NETWORK_CARD) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("MAC 策略", style = MiuixTheme.textStyles.subtitle)
-                LegacyTabRow(
-                    tabs = listOf("设备 MAC", "异常时更换", "每次更换"),
-                    selectedTabIndex = config.macMode.ordinal,
-                    onTabSelected = { onChange(config.copy(macMode = PskSecurityAuditMacMode.entries[it])) })
-                AnimatedVisibility(config.macMode == PskSecurityAuditMacMode.ON_FAILURE) {
-                    AuditSlider("连续重试次数", config.macChangeThreshold.toLong(), 1, 5, 1, "次") {
-                        onChange(config.copy(macChangeThreshold = it.toInt()))
+        Text("共同运行行为", style = MiuixTheme.textStyles.subtitle,
+            color = MiuixTheme.colorScheme.primary)
+        if (managedSources != null) {
+            Text("使用的managed控制流", style = MiuixTheme.textStyles.subtitle)
+            if (managedSources.isEmpty()) {
+                Text("当前没有可用的managed控制流",
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            } else {
+                Card(Modifier.fillMaxWidth()) {
+                    managedSources.forEach { source ->
+                        val selected = source !in config.managedSourceBlacklist
+                        AuditChoice(source, selected, {
+                            val blacklist = if (selected) {
+                                config.managedSourceBlacklist + source
+                            } else {
+                                config.managedSourceBlacklist - source
+                            }
+                            onChange(config.copy(managedSourceBlacklist = blacklist.distinct()))
+                        }, "MANAGED输入")
                     }
                 }
-                AuditInterfaceSelection(config, onChange, availableInterfaces)
             }
         }
-        Text(
-            "单次尝试",
-            style = MiuixTheme.textStyles.subtitle,
-            color = MiuixTheme.colorScheme.primary
-        )
-        AuditSlider("最大尝试时间", connection.timeoutMillis, 1000L, 10000L, 500L, "ms") {
-            onChange(config.copy(connection = connection.copy(timeoutMillis = it)))
-        }
-        Text("失败标志", style = MiuixTheme.textStyles.subtitle)
-        val failure = when {
-            flags.handshakeAttemptsExceeded != null -> 2; flags.handshakeTimeout != null -> 1; else -> 0
-        }
+        Text("MAC策略", style = MiuixTheme.textStyles.subtitle)
         LegacyTabRow(
-            tabs = listOf("密码错误", "握手超时", "握手超次"),
-            selectedTabIndex = failure,
-            onTabSelected = {
-                onChange(
-                    config.copy(
-                        connection = connection.copy(
-                            failureFlags = when (it) {
-                                0 -> ConnectWifiFailureFlags(true, null, null)
-                                1 -> ConnectWifiFailureFlags(
-                                    false,
-                                    null,
-                                    HandshakeTimeoutFlag(config.handshakeTimeoutMillis)
-                                )
-
-                                else -> ConnectWifiFailureFlags(
-                                    false,
-                                    HandshakeAttemptsExceededFlag(config.maxHandshakeAttempts),
-                                    null
-                                )
-                            }
-                        )
-                    )
-                )
-            })
-        AnimatedVisibility(failure == 1) {
-            AuditSlider(
-                "握手超时",
-                flags.handshakeTimeout?.handshakeStepTimeoutMillis ?: 1500,
-                500,
-                5000,
-                250,
-                "ms"
-            ) {
-                onChange(
-                    config.copy(
-                        handshakeTimeoutMillis = it,
-                        connection = connection.copy(
-                            failureFlags = flags.copy(
-                                handshakeTimeout = HandshakeTimeoutFlag(it)
-                            )
-                        )
-                    )
-                )
-            }
-        }
-        AnimatedVisibility(failure == 2) {
-            AuditSlider(
-                "最大握手次数",
-                (flags.handshakeAttemptsExceeded?.maxHandshakeAttempts ?: 1).toLong(),
-                1,
-                5,
-                1,
-                "次"
-            ) {
-                onChange(
-                    config.copy(
-                        maxHandshakeAttempts = it.toInt(),
-                        connection = connection.copy(
-                            failureFlags = flags.copy(
-                                handshakeAttemptsExceeded = HandshakeAttemptsExceededFlag(it.toInt())
-                            )
-                        )
-                    )
-                )
+            tabs = listOf("设备MAC", "异常时更换", "每次更换"),
+            selectedTabIndex = config.macMode.ordinal,
+            onTabSelected = { onChange(config.copy(macMode = PskSecurityAuditMacMode.entries[it])) })
+        AnimatedVisibility(config.macMode == PskSecurityAuditMacMode.ON_FAILURE) {
+            AuditSlider("连续重试次数", config.macChangeThreshold.toLong(), 1, 5, 1, "次") {
+                onChange(config.copy(macChangeThreshold = it.toInt()))
             }
         }
         Text(
@@ -484,6 +398,46 @@ private fun AuditConfiguration(
                 "冷却翻倍基数", config.cooldownBaseMillis, 0, 8000, 500, "ms",
                 valueText = if (config.cooldownBaseMillis == 0L) "不冷却" else null
             ) { onChange(config.copy(cooldownBaseMillis = it)) }
+        }
+        Text("单次尝试", style = MiuixTheme.textStyles.subtitle,
+            color = MiuixTheme.colorScheme.primary)
+        AuditDisclosure("最大尝试时间", "弱密码连接和PIN握手达到时间上限后，统一按异常重试规则处理。")
+        AuditSlider("最大尝试时间", connection.timeoutMillis, 1000L, 10000L, 500L, "ms") {
+            onChange(config.copy(connection = connection.copy(timeoutMillis = it)))
+        }
+        Text("弱密码失败标志", style = MiuixTheme.textStyles.subtitle,
+            color = MiuixTheme.colorScheme.primary)
+        val failure = when {
+            flags.handshakeAttemptsExceeded != null -> 2; flags.handshakeTimeout != null -> 1; else -> 0
+        }
+        LegacyTabRow(
+            tabs = listOf("密码错误", "握手超时", "握手超次"),
+            selectedTabIndex = failure,
+            onTabSelected = {
+                onChange(config.copy(connection = connection.copy(failureFlags = when (it) {
+                    0 -> ConnectWifiFailureFlags(true, null, null)
+                    1 -> ConnectWifiFailureFlags(false, null,
+                        HandshakeTimeoutFlag(config.handshakeTimeoutMillis))
+                    else -> ConnectWifiFailureFlags(false,
+                        HandshakeAttemptsExceededFlag(config.maxHandshakeAttempts), null)
+                })))
+            })
+        AnimatedVisibility(failure == 1) {
+            AuditSlider("握手超时", flags.handshakeTimeout?.handshakeStepTimeoutMillis ?: 1500,
+                500, 5000, 250, "ms") {
+                onChange(config.copy(handshakeTimeoutMillis = it,
+                    connection = connection.copy(failureFlags = flags.copy(
+                        handshakeTimeout = HandshakeTimeoutFlag(it)))))
+            }
+        }
+        AnimatedVisibility(failure == 2) {
+            AuditSlider("最大握手次数",
+                (flags.handshakeAttemptsExceeded?.maxHandshakeAttempts ?: 1).toLong(),
+                1, 5, 1, "次") {
+                onChange(config.copy(maxHandshakeAttempts = it.toInt(),
+                    connection = connection.copy(failureFlags = flags.copy(
+                        handshakeAttemptsExceeded = HandshakeAttemptsExceededFlag(it.toInt())))))
+            }
         }
     }
 }
@@ -653,8 +607,7 @@ fun AuditNetworkProgress(records: List<AuditRecord.Dictionary>, onStopRecord: (S
 private fun AuditRecord.Dictionary.runStatus(): String = when (state) {
     PskSecurityAuditNetworkState.CONNECTING ->
         stage?.label() ?: "正在连接路由器"
-    PskSecurityAuditNetworkState.QUEUED -> if (config.connectionMethod == PskSecurityAuditConnectionMethod.SYSTEM)
-        "排队等待连接" else "排队等待网卡"
+    PskSecurityAuditNetworkState.QUEUED -> "排队等待可用网卡"
     PskSecurityAuditNetworkState.COOLDOWN -> "冷却中，${auditCooldownRemainingLabel(nextAttemptAt)}"
     else -> state.label()
 }
@@ -680,8 +633,6 @@ fun PskSecurityAuditTaskSheet(
     onDetailedLoggingChanged: (Boolean) -> Unit = {},
     onLogPanelChanged: (AuditLogPanelConfig) -> Unit = {},
     onClearLogPanel: () -> Unit = {},
-    pinDetailedLogging: Boolean = false,
-    onPinDetailedLoggingChanged: (Boolean) -> Unit = {},
 ) {
     var show by rememberSaveable(task?.snapshot?.taskId) { mutableStateOf(true) }
     val running = task?.snapshot?.state == TaskExecutionState.RUNNING
@@ -704,10 +655,6 @@ fun PskSecurityAuditTaskSheet(
                 },
                 style = MiuixTheme.textStyles.subtitle,
             )
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("PIN详细日志", style = MiuixTheme.textStyles.footnote1)
-                Switch(checked = pinDetailedLogging, onCheckedChange = onPinDetailedLoggingChanged)
-            }
             AuditTaskLogView(
                 task = task,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -716,7 +663,6 @@ fun PskSecurityAuditTaskSheet(
                 detailedLogging = config.detailedLogging,
                 onDetailedLoggingChanged = onDetailedLoggingChanged,
                 onClearLogPanel = onClearLogPanel,
-                detailedLoggingLabel = "弱密码详细日志",
             )
             if (running) {
                 Button(
@@ -741,8 +687,8 @@ internal fun AuditTaskLogView(
     detailedLogging: Boolean? = null,
     onDetailedLoggingChanged: (Boolean) -> Unit = {},
     onClearLogPanel: () -> Unit = {},
-    detailedLoggingLabel: String = "详细日志",
 ) {
+    val context = LocalContext.current
     val softWrap = logPanel.softWrap
     val autoScroll = logPanel.autoScroll
     val listState = rememberLazyListState()
@@ -756,44 +702,70 @@ internal fun AuditTaskLogView(
     LaunchedEffect(autoScroll, task?.snapshot?.taskId, task?.logs?.generation, minIndex, softWrap, logPanel.fontSizeSp) {
         if (autoScroll && entries.isNotEmpty()) listState.animateScrollToItem(entries.size)
     }
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically,
+    Column(modifier) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(entries.size.toString() + "项", modifier = Modifier.weight(1f),
+                style = MiuixTheme.textStyles.footnote1,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            if (detailedLogging != null) Row(verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("自动换行", style = MiuixTheme.textStyles.footnote1)
-                Switch(checked = softWrap, onCheckedChange = { onLogPanelChanged(logPanel.copy(softWrap = it)) })
+                Text("详细日志", style = MiuixTheme.textStyles.footnote1)
+                Switch(checked = detailedLogging, onCheckedChange = onDetailedLoggingChanged)
             }
-            Row(verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("自动滚动", style = MiuixTheme.textStyles.footnote1)
-                Switch(checked = autoScroll, onCheckedChange = { onLogPanelChanged(logPanel.copy(autoScroll = it)) })
-            }
-            if (detailedLogging != null) {
-                Row(verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(detailedLoggingLabel, style = MiuixTheme.textStyles.footnote1)
-                    Switch(
-                        checked = detailedLogging,
-                        onCheckedChange = onDetailedLoggingChanged,
-                    )
-                }
-            }
-            TextButton(text = "清空", onClick = onClearLogPanel, enabled = entries.isNotEmpty())
         }
-        key(task?.snapshot?.taskId) {
-            RawLogView(
-                entries = entries,
-                text = TaskLogEntry::text,
-                listState = listState,
-                softWrap = softWrap,
-                fontSizeSp = logPanel.fontSizeSp,
-                onFontSizeChanged = { onLogPanelChanged(logPanel.copy(fontSizeSp = it)) },
-                modifier = Modifier.weight(1f).fillMaxWidth()
-                    .background(MiuixTheme.colorScheme.surfaceContainerHigh),
-            )
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Spacer(Modifier.weight(1f))
+            AuditLogAction(Icons.AutoMirrored.Rounded.WrapText, if (softWrap) "关闭自动换行" else "启用自动换行",
+                selected = softWrap) { onLogPanelChanged(logPanel.copy(softWrap = !softWrap)) }
+            AuditLogAction(Icons.Rounded.VerticalAlignBottom, if (autoScroll) "关闭自动滚动" else "启用自动滚动",
+                selected = autoScroll) { onLogPanelChanged(logPanel.copy(autoScroll = !autoScroll)) }
+            AuditLogAction(Icons.Rounded.ContentCopy, "复制当前可见日志", enabled = entries.isNotEmpty()) {
+                copyAuditLogs(context, entries.joinToString("\n", transform = TaskLogEntry::text))
+            }
+            AuditLogAction(Icons.Rounded.DeleteSweep, "清空当前可见日志", enabled = entries.isNotEmpty(),
+                onClick = onClearLogPanel)
+        }
+        Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+            .border(1.dp, MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = .25f))) {
+            key(task?.snapshot?.taskId) {
+                RawLogView(
+                    entries = entries,
+                    text = TaskLogEntry::text,
+                    listState = listState,
+                    softWrap = softWrap,
+                    fontSizeSp = logPanel.fontSizeSp,
+                    onFontSizeChanged = { onLogPanelChanged(logPanel.copy(fontSizeSp = it)) },
+                    showLineNumbers = true,
+                    topPadding = 8.dp,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun AuditLogAction(
+    icon: ImageVector,
+    description: String,
+    selected: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(40.dp)) {
+        Icon(icon, description, modifier = Modifier.size(22.dp),
+            tint = when {
+                !enabled -> MiuixTheme.colorScheme.onSurface.copy(alpha = .38f)
+                selected -> MiuixTheme.colorScheme.primary
+                else -> MiuixTheme.colorScheme.onSurface
+            })
+    }
+}
+
+private fun copyAuditLogs(context: Context, text: String) {
+    (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+        .setPrimaryClip(ClipData.newPlainText("漏洞检测日志", text))
+    Toast.makeText(context, "已复制当前可见日志", Toast.LENGTH_SHORT).show()
 }
 
 @Composable

@@ -36,6 +36,7 @@ import io.github.bszapp.wifitoolbox.ui.model.rememberMainScreenState
 import io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator
 import io.github.bszapp.wifitoolbox.ui.navigation.Route
 import io.github.bszapp.wifitoolbox.ui.navigation.rememberNavigator
+import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.old.PskSecurityAuditHistoryScreen
 import io.github.bszapp.wifitoolbox.ui.screen.HomeScreen
 import io.github.bszapp.wifitoolbox.ui.world.WorldFunctionsScreen
 import io.github.bszapp.wifitoolbox.ui.world.WorldRoutesScreen
@@ -156,6 +157,7 @@ fun DefaultUI(
                             entry<Route.Capture> { route -> io.github.bszapp.wifitoolbox.ui.screen.CaptureScreen(route.bssid, route.deviceMac, route.world, route.module) }
                             entry<Route.CaptureDetail> { route -> io.github.bszapp.wifitoolbox.ui.screen.CaptureDetailScreen(route) }
                             entry<Route.WpaHashcat> { io.github.bszapp.wifitoolbox.ui.hashcat.HashcatScreen(snackbarHostState = snackbarHostState) }
+                            entry<Route.PskSecurityAuditHistory> { PskSecurityAuditHistoryScreen(viewModel) }
                             entry<Route.HashcatRun> { route -> io.github.bszapp.wifitoolbox.ui.hashcat.HashcatScreen(
                                 snackbarHostState = snackbarHostState, initialHandshake = route.handshake) }
                         },
@@ -167,6 +169,10 @@ fun DefaultUI(
                     )
 
 
+
+                    io.github.bszapp.wifitoolbox.ui.psksecurityaudit.old.PskSecurityAuditSheets(viewModel.pskSecurityAudit)
+
+                    io.github.bszapp.wifitoolbox.ui.psksecurityaudit.old.WpsAuditSheets(viewModel.pskSecurityAudit)
 
                     confirmationDialogs.forEach { dialog ->
                         key(dialog.id) {

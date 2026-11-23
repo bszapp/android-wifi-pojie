@@ -12,7 +12,7 @@ import io.github.bszapp.wifitoolbox.service.wifilog.WifiLogAnalyzer
 /** 旧版漏洞检测调度器的世界模块宿主；每个漏洞检测模块持有独立任务计数器。 */
 internal class WorldAuditTasks(
     private val router: WorldRouter,
-    private val managers: WorldSupplicantPool,
+    private val managedConnections: WorldManagedConnections,
     private val terminals: TerminalManager,
     private val androidApi: () -> AndroidApi,
     private val analyzer: WifiLogAnalyzer,
@@ -24,10 +24,9 @@ internal class WorldAuditTasks(
     private val holders = mutableMapOf<Long, Holder>()
 
     private inner class Holder(val module: Long) {
+        val managed = WorldAuditManagedController(module, router, managedConnections)
         val callback = object : ITaskManagerCallback.Stub() {
-            override fun onTaskManagerChanged(currentTaskId: Long, changedTaskId: Long) {
-                runCatching { router.setLock(router.id, module, currentTaskId > 0L) }
-            }
+            override fun onTaskManagerChanged(currentTaskId: Long, changedTaskId: Long) = Unit
             override fun onTaskLogRangeChanged(taskId: Long, generation: Long,
                 oldestAvailableId: Long, latestId: Long, lineCount: Int) = Unit
             override fun onGlobalTaskLogRangeChanged(generation: Long, oldestAvailableId: Long,
@@ -37,74 +36,45 @@ internal class WorldAuditTasks(
             androidApiProvider = { runCatching(androidApi).getOrNull() },
             wifiLogAnalyzer = analyzer,
             terminalManager = terminals,
-            normalModeTaskReadyProvider = { routeValid(module) },
+            normalModeTaskReadyProvider = { auditReady(module) },
             scanResultsProvider = { scanResults(module).map { it.toScanResult() } },
             usbMonitorTaskReadyProvider = { false },
             acquireUsbMonitor = { AutoCloseable {} },
             onSavedWifiNetworksChanged = {},
             onError = { operation, error -> reportError(operation, error) },
-            managedInterfacesProvider = { managedInterfaces(module) },
-            managedLeaseProvider = { interfaceName -> acquireManaged(module, interfaceName) },
-            executionAvailable = { routeValid(module) },
+            managedAuditController = managed,
+            executionAvailable = { auditReady(module) },
             onLogEntry = { entry -> log(module, entry.taskId, entry.text) },
         ).also { it.registerCallback(callback) }
 
         fun close() {
             runCatching { manager.unregisterCallback(callback) }
             try { manager.close() } finally {
-                runCatching { router.setLock(router.id, module, false) }
+                runCatching { managed.close() }
             }
         }
     }
 
     private fun holder(world: String, module: Long): Holder {
-        requireNotNull(router.auditRoute(world, module)) { "漏洞检测模块未进入AUDIT配方" }
+        check(router.auditReady(world, module)) { "漏洞检测模块未进入AUDIT配方" }
         return synchronized(lock) { holders.getOrPut(module) { Holder(module) } }
     }
 
-    private fun routeValid(module: Long): Boolean = runCatching {
-        router.auditRoute(router.id, module) != null
+    private fun auditReady(module: Long): Boolean = runCatching {
+        router.auditReady(router.id, module)
     }.getOrDefault(false)
 
-    private fun route(module: Long): ManagedRoute =
-        requireNotNull(router.auditRoute(router.id, module)) { "漏洞检测模块已退出AUDIT配方" }
-
-    private fun managedInterfaces(module: Long): List<String> {
-        val route = runCatching { route(module) }.getOrNull() ?: return emptyList()
-        if (route.isSystem) return emptyList()
-        return listOfNotNull(route.sourceName)
-    }
-
-    private fun acquireManaged(module: Long, interfaceName: String): AutoCloseable {
-        val route = route(module)
-        check(!route.isSystem) { "系统MANAGED输入不提供独立网卡终端" }
-        require(route.sourceName == interfaceName) { "漏洞检测模块的MANAGED线路来源已变更" }
-        val lease = managers.acquireManaged(route)
-        if (lease.interfaceName != interfaceName) {
-            lease.close()
-            error("漏洞检测模块的MANAGED输入已变更")
-        }
-        return lease
-    }
-
     private fun normalize(module: Long, config: PskSecurityAuditConfig): PskSecurityAuditConfig {
-        val route = route(module)
-        return if (route.isSystem) {
-            config.copy(connectionMethod = PskSecurityAuditConnectionMethod.SYSTEM, selectedInterfaces = emptyList())
-        } else {
-            config.copy(connectionMethod = PskSecurityAuditConnectionMethod.NETWORK_CARD,
-                selectedInterfaces = listOf(requireNotNull(route.sourceName) { "MANAGED线路没有声明来源名称" }))
-        }
+        check(auditReady(module)) { "漏洞检测模块已退出AUDIT配方" }
+        // 旧字段不再承载运行路由；真实窗口始终来自当前MANAGED输入线。
+        return config.copy(selectedInterfaces = emptyList())
     }
 
     private fun normalize(module: Long, request: TaskStartRequest): TaskStartRequest = when (val payload = request.payload) {
         is TaskRequestPayload.PskSecurityAudit -> request.copy(payload = TaskRequestPayload.PskSecurityAudit(
             payload.input.copy(config = normalize(module, payload.input.config))))
-        is TaskRequestPayload.WpsSecurityAudit -> {
-            check(!route(module).isSystem) { "当前MANAGED输入不提供PIN漏洞检测" }
-            request.copy(payload = TaskRequestPayload.WpsSecurityAudit(
-                payload.input.copy(schedulerConfig = normalize(module, payload.input.schedulerConfig))))
-        }
+        is TaskRequestPayload.WpsSecurityAudit -> request.copy(payload = TaskRequestPayload.WpsSecurityAudit(
+            payload.input.copy(schedulerConfig = normalize(module, payload.input.schedulerConfig))))
         else -> error("漏洞检测模块只接受弱密码或PIN检测任务")
     }
 
@@ -116,13 +86,7 @@ internal class WorldAuditTasks(
 
     private inline fun <T> start(world: String, module: Long, block: (TaskManager) -> T): T {
         val holder = holder(world, module)
-        router.setLock(world, module, true)
-        return try { block(holder.manager) } catch (error: Throwable) {
-            if (holder.manager.currentTaskId() == TaskManager.NO_TASK_ID) {
-                runCatching { router.setLock(world, module, false) }
-            }
-            throw error
-        }
+        return block(holder.manager)
     }
 
     fun runPasswords(world: String, module: Long, request: TaskStartRequest,
@@ -167,7 +131,7 @@ internal class WorldAuditTasks(
 
     fun detachInvalid() {
         val closing = synchronized(lock) {
-            holders.keys.filterNot(::routeValid).mapNotNull { holders.remove(it) }
+            holders.keys.filterNot(::auditReady).mapNotNull { holders.remove(it) }
         }
         closing.forEach(Holder::close)
     }

@@ -5,7 +5,6 @@ Supports a legacy one-shot JSON-lines stdin protocol and a persistent FIFO sessi
 Uses nl80211/EAPOL/DHCP directly; never changes Android saved configurations.
 Detailed English text logs remain on stdout in both modes.
 """
-import ctypes
 import argparse
 import errno
 import fcntl
@@ -24,11 +23,17 @@ import threading
 import queue
 import subprocess
 import tempfile
+import shutil
+import codecs
+import pathlib
+import csv
+import re
+from datetime import datetime
+from contextlib import closing as close_resource
 from types import SimpleNamespace
 
 sys.path.insert(0, '/wlantool')
 import scan
-from managed_supplicant_guard import SupplicantPauseGuard, process_state, system_supplicants
 from managed_diagnostic_log import format_event
 from cryptography.hazmat.primitives.keywrap import aes_key_unwrap
 
@@ -111,111 +116,7 @@ class Netlink(scan.Nl80211Scanner):
         except OSError as error:
             if error.errno != errno.EPERM:
                 raise
-        if self.interface != 'wlan0':
-            raise PermissionError(errno.EPERM, 'Selected interface is owned by another controller; system supplicant was left unchanged')
-        # A SOCKET_OWNER connection can only be disconnected through its original
-        # Netlink socket. SIGSTOP preserves that socket and its port ID.
-        if not hasattr(os, 'pidfd_open'):
-            raise RuntimeError('pidfd_getfd support is required to disconnect the system-owned connection')
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.syscall.restype = ctypes.c_long
-        for pid, identity, state, _ in system_supplicants():
-            ensure_running()
-            if state not in ('T', 't'):
-                continue
-            pidfd = os.pidfd_open(pid)
-            try:
-                current_state, current_identity = process_state(pid)
-                if current_identity != identity or current_state not in ('T', 't'):
-                    raise RuntimeError('System supplicant changed while borrowing its sockets: pid=%s' % pid)
-                base = '/proc/%s' % pid
-                with open(base + '/net/netlink', encoding='utf-8') as source:
-                    sockets = {}
-                    for line in source.read().splitlines()[1:]:
-                        values = line.split()
-                        if len(values) >= 10 and values[1] == '16' and int(values[3], 16) == 0:
-                            sockets[int(values[9])] = int(values[2])
-                for entry in sorted(os.listdir(base + '/fd'), key=int):
-                    ensure_running()
-                    try:
-                        link = os.readlink(base + '/fd/' + entry)
-                    except FileNotFoundError:
-                        continue
-                    if not link.startswith('socket:['):
-                        continue
-                    inode = int(link[8:-1])
-                    if inode not in sockets:
-                        continue
-                    original_fd = int(entry)
-                    ctypes.set_errno(0)
-                    # Linux ARM/ARM64/x86 syscall number for pidfd_getfd.
-                    copied_fd = libc.syscall(ctypes.c_long(438), ctypes.c_int(pidfd),
-                                             ctypes.c_int(original_fd), ctypes.c_uint(0))
-                    if copied_fd < 0:
-                        code = ctypes.get_errno()
-                        report('supplicantSocketBorrowFailed', pid=pid, fd=original_fd,
-                               errno=code, error=os.strerror(code))
-                        if code == errno.ENOSYS:
-                            raise OSError(code, 'Kernel does not support pidfd_getfd')
-                        continue
-                    try:
-                        borrowed = socket.socket(fileno=int(copied_fd))
-                    except BaseException:
-                        os.close(copied_fd)
-                        raise
-                    with borrowed:
-                        if (select.select([pidfd], [], [], 0)[0] or
-                                os.fstat(borrowed.fileno()).st_ino != inode or
-                                borrowed.family != socket.AF_NETLINK or borrowed.proto != 16 or
-                                borrowed.getsockname() != (sockets[inode], 0)):
-                            raise RuntimeError('System supplicant socket changed during duplication')
-                        report('supplicantSocketBorrowed', pid=pid, fd=original_fd,
-                               inode=inode, portId=sockets[inode])
-                        # Do not change shared file flags, socket options, or consume
-                        # replies that belong to the paused supplicant.
-                        if select.select([borrowed], [], [], 0)[0]:
-                            report('supplicantSocketSkipped', pid=pid, fd=original_fd,
-                                   reason='Pending system supplicant messages; left queued')
-                            continue
-                        name = 'disconnect existing connection via supplicant pid=%s fd=%s portId=%s' % (
-                            pid, original_fd, sockets[inode])
-                        report('disconnectingThroughSupplicantSocket', pid=pid, fd=original_fd,
-                               portId=sockets[inode], interface=self.interface)
-                        ensure_running()
-                        seq = self._send(borrowed, self.family_id, 48, 5,
-                                         scan.pack_u32_attr(3, self.ifindex) + attrs)
-                        deadline = time.monotonic() + 2
-                        rejected = False
-                        while time.monotonic() < deadline:
-                            ensure_running()
-                            if not select.select([borrowed], [], [], .1)[0]:
-                                continue
-                            data = borrowed.recv(1024 * 1024, socket.MSG_PEEK | socket.MSG_DONTWAIT)
-                            messages = list(scan.iter_netlink_messages(data))
-                            if not messages or any(sequence != seq for _, _, sequence, _ in messages):
-                                raise RuntimeError('Unrelated response on borrowed supplicant socket; left queued')
-                            borrowed.recv(1024 * 1024, socket.MSG_DONTWAIT)
-                            for kind, _, _, payload in messages:
-                                if kind != 2:
-                                    continue
-                                try:
-                                    self._raise_netlink_error(payload)
-                                except OSError as error:
-                                    report('netlinkError', command=48, name=name,
-                                           errno=error.errno, error=str(error))
-                                    if error.errno != errno.EPERM:
-                                        raise
-                                    rejected = True
-                                    break
-                                report('netlinkAccepted', command=48, name=name)
-                                return
-                            if rejected:
-                                break
-                        if not rejected:
-                            raise TimeoutError('Timed out waiting for borrowed supplicant socket disconnect acknowledgement')
-            finally:
-                os.close(pidfd)
-        raise PermissionError(errno.EPERM, 'Could not disconnect through a paused system supplicant socket; see socket logs')
+        raise PermissionError(errno.EPERM, 'Selected interface is controlled by another program')
 
 
 log_file = None
@@ -223,10 +124,10 @@ pcap_file = None
 overall_deadline = None
 handshake_deadline = None
 stop_requested = threading.Event()
-supplicant_guard = None
 fifo_log_sink = None
 # Selected BSS metadata belongs to this script session, not to a password attempt.
 target_cache = {}
+retained_connection = None
 
 # IEEE 802.11 status/reason values used by wpa_supplicant's ieee802_11_defs.h.
 STATUS_NAMES = {1: 'Unspecified rejection', 13: 'Unsupported authentication algorithm', 15: 'Authentication challenge failed',
@@ -254,8 +155,6 @@ def ensure_running():
         raise TimeoutError('Overall task timeout; no explicit failure frame was received to establish an incorrect password')
     if handshake_deadline is not None and now >= handshake_deadline:
         raise TimeoutError('Handshake timeout measured from the first M1')
-    if supplicant_guard is not None:
-        supplicant_guard.ensure_active()
 
 
 def stage(value, message):
@@ -664,12 +563,8 @@ def compatible_rsn(data):
         return False
 
 
-def run(args, session_guard=None):
-    global log_file, pcap_file, SSID, overall_deadline, handshake_deadline
-    global supplicant_guard
-    owns_supplicant_guard = session_guard is None and args.interface == 'wlan0'
-    if session_guard is not None:
-        supplicant_guard = session_guard
+def run(args):
+    global log_file, pcap_file, SSID, overall_deadline, handshake_deadline, retained_connection
     SSID = args.ssid.encode('utf-8')
     if not 1 <= len(SSID) <= 32:
         raise ValueError('SSID must be 1-32 bytes')
@@ -721,11 +616,6 @@ def run(args, session_guard=None):
         mode = struct.unpack('=I', scan.first_attr(info, 5))[0]
         if mode != 2:
             raise RuntimeError('Interface is not managed: iftype=%s' % mode)
-        # Only wlan0 belongs to Android's main Wi-Fi connection. Secondary
-        # interfaces must leave its controller running throughout this session.
-        if owns_supplicant_guard:
-            supplicant_guard = SupplicantPauseGuard(args.timeout_millis + 15000, report)
-            supplicant_guard.start(ensure_running)
         info = nl.command(5, name='read interface after controller preparation', reply=True)[0]
         mode = struct.unpack('=I', scan.first_attr(info, 5))[0]
         if mode != 2:
@@ -977,7 +867,7 @@ def run(args, session_guard=None):
             report('completed', ip=socket.inet_ntoa(ip), prefix=prefix,
                    server=socket.inet_ntoa(options[54]), mac=own.hex(':'),
                    hostname=args.hostname, hostnameEncoding=args.hostname_encoding,
-                   message='Connectivity test passed: handshake completed and IP obtained; disconnecting immediately')
+                   message='Connection completed: handshake completed and IP obtained')
             success = True
             break
     except Exception as error:
@@ -987,14 +877,28 @@ def run(args, session_guard=None):
             detail = 'Password error: WPA four-way handshake failed; pre-shared key may be incorrect; reason=%s' % error.reason
         report('failed', error=detail, trace=traceback.format_exc())
     finally:
-        if added_address and nl:
+        keep_connection = success and args.retain_connection
+        if keep_connection:
+            retained_connection = dict(
+                interface=args.interface,
+                ssid=args.ssid,
+                bssid=ap.hex(':') if 'ap' in locals() else None,
+                mac=own.hex(':') if 'own' in locals() else None,
+                ip=socket.inet_ntoa(added_address[0]) if added_address else None,
+                prefix=added_address[1] if added_address else None,
+                addedAddress=added_address,
+                originalFlags=original_flags,
+                originalMac=original_mac,
+                changedMac=restore_mac,
+            )
+        if added_address and nl and not keep_connection:
             try:
                 route_address(nl.ifindex, *added_address, False)
                 report('temporaryAddressRemoved', ip=socket.inet_ntoa(added_address[0]))
             except Exception as error:
                 cleanup_failed = True
                 report('cleanupError', operation='remove temporary IPv4', error=repr(error))
-        if connecting and nl:
+        if connecting and nl and not keep_connection:
             try:
                 nl.command(48, scan.pack_attr(54, struct.pack('=H', 3)), 'disconnect test connection')
                 report('disconnected')
@@ -1004,7 +908,7 @@ def run(args, session_guard=None):
         for sock in (eth, events):
             if sock:
                 sock.close()
-        if restore_mac and original_mac:
+        if restore_mac and original_mac and not keep_connection:
             try:
                 flags(args.interface, flags(args.interface) & ~1)
                 set_mac(args.interface, original_mac)
@@ -1014,7 +918,7 @@ def run(args, session_guard=None):
             except Exception as error:
                 cleanup_failed = True
                 report('cleanupError', operation='restore MAC', error=repr(error))
-        if original_flags is not None:
+        if original_flags is not None and not keep_connection:
             try:
                 flags(args.interface, original_flags)
                 if nl and original_mac and read_mac(nl) != original_mac:
@@ -1025,21 +929,668 @@ def run(args, session_guard=None):
                 report('cleanupError', operation='restore interface flags', error=repr(error))
         if nl:
             nl.close()
-        if owns_supplicant_guard and supplicant_guard is not None:
-            try:
-                if not supplicant_guard.release():
-                    raise RuntimeError('System supplicant recovery was not confirmed; check guard logs')
-            except Exception as error:
-                cleanup_failed = True
-                report('cleanupError', operation='resume system wpa_supplicant', error=repr(error))
-            finally:
-                supplicant_guard = None
         report('end', success=success, cleanupCompleted=not cleanup_failed)
         if pcap_file:
             pcap_file.close()
         if log_file:
             log_file.close()
-    return 0 if success and not cleanup_failed else 1
+    exit_code = 0 if success and not cleanup_failed else 1
+    return dict(exitCode=exit_code, success=success, cleanupCompleted=not cleanup_failed,
+                retained=bool(success and not cleanup_failed and args.retain_connection), ssid=args.ssid)
+
+
+
+# WPS engine is part of the unified managed session.
+RESTART_AFTER_EXCLUDED_AP = object()
+# �յ� WSC_NACK �� wpa_supplicant �Ի��ӡ CONFIG_ERROR ��������ԣ�
+# �ڸô����ڼ��������������õ�����ľܾ�ԭ��
+NACK_DIAGNOSTIC_WINDOW = 0.2
+# Selected AP metadata belongs to the script session, as in py.
+# PINs, credentials and WPS handshake state are never cached.
+wps_target_cache = {}
+
+
+def get_hex(line):
+    a = line.split(':', 3)
+    return a[2].replace(' ', '').upper()
+
+
+class ConnectionStatus:
+    # WPS ���ֹؼ����ݣ�hex ��д�������ڷ�������߼��������ȱ��©�� PIN��
+    HANDSHAKE_FIELDS = ('pke', 'pkr', 'e_nonce', 'authkey', 'e_hash1', 'e_hash2')
+
+    CONFIG_ERROR_RE = re.compile(r'CONFIG_ERROR[^0-9A-Fa-fxX]*(0x[0-9A-Fa-f]+|\d+)', re.IGNORECASE)
+    # WSC �淶�� Configuration Error ֻ�Ǽǿ�ֱ���ж��ļ�����ఴԭʼ���ֻش���
+    CONFIG_ERROR_LABELS = {
+        0: 'no error',
+        1: 'protocol timeout',
+        2: 'device password auth failure',
+    }
+
+    def __init__(self):
+        self.status = ''
+        self.first_half_valid = False
+        self.essid = ''
+        self.wpa_psk = ''
+        self.bssid = ''
+        self.wsc_done_built = False
+        self.wps_success_received = False
+        self.protocol_completed = False
+        self.pke = ''
+        self.pkr = ''
+        self.e_nonce = ''
+        self.authkey = ''
+        self.e_hash1 = ''
+        self.e_hash2 = ''
+        self.max_m_message = 0
+        self.failure_code = ''
+        self.failure_detail = ''
+        self.nack_seen = False
+        self.nack_refined = False
+        self.nack_drain_until = 0.0
+
+    def isFirstHalfValid(self):
+        return self.first_half_valid
+
+    def got_all(self):
+        return all(getattr(self, name) for name in self.HANDSHAKE_FIELDS)
+
+    def handshake(self):
+        if not self.got_all():
+            return None
+        return dict(pke=self.pke, pkr=self.pkr, eNonce=self.e_nonce,
+                    authKey=self.authkey, eHash1=self.e_hash1,
+                    eHash2=self.e_hash2, essid=self.essid)
+
+    def note_m_message(self, number, sent):
+        try:
+            number = int(number)
+        except (TypeError, ValueError):
+            return
+        if number < 1 or number > 8:
+            return
+        self.max_m_message = max(self.max_m_message, number)
+        # M5 �� AP ������ M4���� PIN ǰ������ģ���ȷ�ϣ��յ���ǰ�����ȷ��
+        if number >= 5 and not sent:
+            self.first_half_valid = True
+
+    def mark_nack(self):
+        """��¼ WSC_NACK���Ȱ� M ��Ϣλ�ö��ԣ��������������� CONFIG_ERROR ϸ����"""
+        self.status = 'WSC_NACK'
+        if self.nack_seen:
+            return
+        self.nack_seen = True
+        self.nack_drain_until = time.monotonic() + NACK_DIAGNOSTIC_WINDOW
+        self.failure_code = 'WSC_NACK_SECOND_HALF' if self.first_half_valid else 'WSC_NACK_FIRST_HALF'
+        self.failure_detail = 'WPS registrar rejected this PIN'
+
+    def fail(self, code, detail=''):
+        """��¼������ֹԭ�����յ� NACK ʱ����������ľܾ����ۡ�"""
+        if self.nack_seen:
+            if detail and not self.failure_detail:
+                self.failure_detail = detail
+            return
+        self.failure_code = code
+        self.failure_detail = detail
+
+    def observe_failure_line(self, line):
+        """���� NACK ֮������������Ѿ���� CONFIG_ERROR д��ʧ��ԭ��"""
+        if not self.nack_seen or self.nack_refined:
+            return
+        match = self.CONFIG_ERROR_RE.search(line)
+        if match is None:
+            return
+        raw = match.group(1)
+        value = int(raw, 16) if raw.lower().startswith('0x') else int(raw, 10)
+        label = self.CONFIG_ERROR_LABELS.get(value, 'config error %d' % value)
+        self.nack_refined = True
+        self.failure_code = 'WSC_NACK_CONFIG_%d' % value
+        self.failure_detail = '%s (%s)' % (label, line.strip())
+
+    def draining_nack_diagnostics(self):
+        return self.nack_seen and time.monotonic() < self.nack_drain_until
+
+    def failure(self):
+        if not self.failure_code:
+            return None
+        return dict(code=self.failure_code, detail=self.failure_detail,
+                    maxMMessage=self.max_m_message)
+
+    def clear(self):
+        self.__init__()
+
+
+class Companion:
+    """Main application part"""
+    def __init__(self, interface, save_result=False, print_debug=False, bssid=None,
+                 exclude_macs=None, complete_protocol=False, check_running=None):
+        self.interface = interface
+        self.save_result = save_result
+        self.print_debug = print_debug
+        self.exclude_macs = exclude_macs or []
+        self.complete_protocol = complete_protocol
+        self.check_running = check_running or (lambda: None)
+        self.cleaned = False
+        self.cached_target = wps_target_cache.get((interface, (bssid or '').lower()))
+        if (bssid or '').upper() in self.exclude_macs:
+            self.cached_target = None
+        self.cached_nl = None
+        self.cached_association_started = False
+
+        self.tempdir = tempfile.mkdtemp()
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.conf', delete=False) as temp:
+            temp.write('ctrl_interface={}\nctrl_interface_group=root\nupdate_config=1\n'.format(self.tempdir))
+            if self.cached_target is not None:
+                # The script owns association; this process only handles EAP/WPS.
+                temp.write('ap_scan=0\n')
+            self.tempconf = temp.name
+        self.wpas_ctrl_path = f"{self.tempdir}/{interface}"
+        self.__init_wpa_supplicant()
+
+        self.res_socket_file = f"{tempfile.gettempdir()}/{next(tempfile._get_candidate_names())}"
+        self.retsock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.retsock.bind(self.res_socket_file)
+        self.retsock.settimeout(.2)
+
+        self.connection_status = ConnectionStatus()
+
+        self.reports_dir = os.path.dirname(os.path.realpath(__file__)) + '/reports/'
+
+        self.bssid = bssid or ""
+        self.lastPwr = 0
+
+    def __init_wpa_supplicant(self):
+        print('[*] Running wpa_supplicant��')
+        cmd = [
+            'wpa_supplicant',
+            '-K',
+            '-d',
+            '-Dnl80211,wext,hostapd,wired',
+            '-i{}'.format(self.interface),
+            '-c{}'.format(self.tempconf),
+        ]
+        if self.cached_target is not None:
+            # Receive externally initiated CONNECT events and ordinary EAPOL
+            # packets, matching the Netlink connection/control-port path below.
+            cmd.append('-pforce_connect_cmd=1 control_port=0')
+        self.wpas = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, encoding='utf-8', errors='replace')
+        self.output_lines = queue.Queue()
+        process = self.wpas
+        output_lines = self.output_lines
+
+        def receive_output():
+            try:
+                for line in process.stdout:
+                    output_lines.put(line)
+            finally:
+                output_lines.put(None)
+
+        self.output_thread = threading.Thread(target=receive_output, name='wps-supplicant-output', daemon=True)
+        self.output_thread.start()
+        # Waiting for wpa_supplicant control interface initialization
+        deadline = time.monotonic() + 10
+        while True:
+            self.check_running()
+            ret = self.wpas.poll()
+            if ret is not None:
+                raise ValueError('wpa_supplicant exited before control interface was ready: %s' % ret)
+            if os.path.exists(self.wpas_ctrl_path):
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError('wpa_supplicant control interface initialization timed out')
+            time.sleep(.1)
+
+    def __stop_wpa_supplicant(self):
+        if not hasattr(self, 'wpas'):
+            return
+        if self.wpas.poll() is None:
+            self.wpas.terminate()
+            try:
+                self.wpas.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.wpas.kill()
+                self.wpas.wait()
+        if self.wpas.stdout is not None:
+            self.output_thread.join(timeout=1)
+            self.wpas.stdout.close()
+
+    def __restart_wpa_supplicant(self):
+        # An excluded AP may already have WPS messages buffered in the old
+        # process. Never reuse that process after it was selected.
+        self.__stop_wpa_supplicant()
+        try:
+            os.remove(self.wpas_ctrl_path)
+        except FileNotFoundError:
+            pass
+        self.__init_wpa_supplicant()
+
+    def sendOnly(self, command):
+        """Sends command to wpa_supplicant"""
+        self.retsock.sendto(command.encode(), self.wpas_ctrl_path)
+
+    def sendAndReceive(self, command):
+        """Sends command to wpa_supplicant and returns the reply"""
+        self.retsock.sendto(command.encode(), self.wpas_ctrl_path)
+        deadline = time.monotonic() + 5
+        while True:
+            self.check_running()
+            try:
+                b, address = self.retsock.recvfrom(4096)
+                return b.decode('utf-8', errors='replace')
+            except socket.timeout:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('wpa_supplicant control reply timed out: %s' % command)
+
+    def __cache_selected_target(self):
+        bssid = (self.connection_status.bssid or self.bssid).lower()
+        key = (self.interface, bssid)
+        if not bssid or key in wps_target_cache or bssid.upper() in self.exclude_macs:
+            return
+
+        try:
+            ap = bytes.fromhex(bssid.replace(':', ''))
+            # GET_SCAN reads the existing kernel BSS table; it does not scan.
+            with close_resource(Netlink(self.interface)) as nl:
+                for entry in nl.read_results():
+                    bss = scan.parse_attrs(entry)
+                    if scan.first_attr(bss, 1) != ap:
+                        continue
+                    ies = (scan.first_attr(bss, 6) or
+                           scan.first_attr(bss, 11) or b'')
+                    ssid = next((value for eid, value in
+                                 scan.parse_information_elements(ies)
+                                 if eid == 0), b'')
+                    frequency = scan.first_attr(bss, 2)
+                    if not 1 <= len(ssid) <= 32 or not frequency:
+                        continue
+                    frequency = struct.unpack('=I', frequency)[0]
+                    if frequency <= 0:
+                        continue
+                    signal_value = scan.first_attr(bss, 7)
+                    strength = struct.unpack('=i', signal_value)[0] if signal_value else -10000
+                    capability = scan.first_attr(bss, 5)
+                    privacy = bool(struct.unpack('=H', capability)[0] & 0x10) if capability else True
+                    wps_target_cache[key] = dict(ap=ap, ssid=ssid, frequency=frequency,
+                                             strength=strength, privacy=privacy)
+                    print('[*] Cached WPS AP: %s frequency=%s' % (bssid, frequency))
+                    return
+        except (OSError, ValueError, struct.error) as error:
+            print('[!] Could not cache WPS AP: %s' % error)
+
+    def __connect_cached_target(self, pbc_mode):
+
+        target = self.cached_target
+        self.check_running()
+        self.connection_status.bssid = target['ap'].hex(':').upper()
+        self.connection_status.essid = target['ssid'].decode('utf-8', errors='replace')
+        self.lastPwr = target['strength'] / 100
+        print('[*] Reusing cached WPS AP: %s frequency=%s; skipping scan' % (
+            self.connection_status.bssid, target['frequency']))
+        # Match wps_build_assoc_req_ie(): Version, Request Type and WFA Version2.
+        request_type = 1 if pbc_mode else 2
+        wps = (b'\x00\x50\xf2\x04' +
+               struct.pack('!HHB', 0x104a, 1, 0x10) +
+               struct.pack('!HHB', 0x103a, 1, request_type) +
+               struct.pack('!HH', 0x1049, 6) + b'\x00\x37\x2a\x00\x01\x20')
+        assoc_ie = bytes([221, len(wps)]) + wps
+        attrs = scan.pack_attr(6, target['ap'])
+        attrs += scan.pack_u32_attr(38, target['frequency'])
+        attrs += scan.pack_attr(52, target['ssid'])
+        attrs += scan.pack_u32_attr(53, 0)  # Open-system authentication.
+        attrs += scan.pack_attr(42, assoc_ie)
+        attrs += scan.pack_attr(68, b'')  # CONTROL_PORT.
+        attrs += scan.pack_attr(102, struct.pack('=H', 0x888e))
+        attrs += scan.pack_attr(103, b'')  # CONTROL_PORT_NO_ENCRYPT.
+        if target['privacy']:
+            attrs += scan.pack_attr(70, b'')  # PRIVACY.
+        self.cached_nl = Netlink(self.interface)
+        self.check_running()
+        self.connection_status.status = 'associating'
+        self.__print_with_indicators('*', 'Associating with AP��')
+        self.cached_association_started = True
+        self.cached_nl.command(46, attrs, 'CONNECT WPS using cached AP without scanning')
+
+    @staticmethod
+    def _explain_wpas_not_ok_status(command: str, respond: str):
+        if command.startswith(('WPS_REG', 'WPS_PBC')):
+            if respond == 'UNKNOWN COMMAND':
+                return ('[!] It looks like your wpa_supplicant is compiled without WPS protocol support. '
+                        'Please build wpa_supplicant with WPS support ("CONFIG_WPS=y")')
+        return '[!] Something went wrong �� check out debug log'
+
+    def __handle_wpas(self, pbc_mode=False, verbose=None, bssid=""):
+        if not verbose:
+            verbose = self.print_debug
+        while True:
+            self.check_running()
+            try:
+                line = self.output_lines.get(timeout=.1)
+                break
+            except queue.Empty:
+                continue
+        if not line:
+            self.wpas.wait()
+            return False
+
+        if verbose:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+        line = line.rstrip('\n')
+
+        if line.startswith('WPS: '):
+            if 'Building Message WSC_Done' in line:
+                self.connection_status.wsc_done_built = True
+                self.__print_with_indicators('*', 'Sending WPS Message WSC_Done��')
+            elif 'Building Message M' in line:
+                n = int(line.split('Building Message M')[1].replace('D', ''))
+                self.connection_status.note_m_message(n, sent=True)
+                self.__print_with_indicators('*', 'Sending WPS Message M{}��'.format(n))
+            elif 'Received M2D' in line:
+                self.__print_with_indicators('*', 'Received WPS Message M2D')
+            elif 'Received M' in line:
+                n = int(line.split('Received M')[1])
+                self.connection_status.note_m_message(n, sent=False)
+                self.__print_with_indicators('*', 'Received WPS Message M{}'.format(n))
+                if n == 5:
+                    print('[+] The first half of the PIN is valid')
+            elif 'Received WSC_NACK' in line:
+                # ���ٵ����ж���wrong PIN������������һС��������õ�����ľܾ�ԭ��
+                self.connection_status.mark_nack()
+                self.__print_with_indicators('*', 'Received WSC NACK')
+                self.__drain_nack_diagnostics(verbose)
+            elif 'Enrollee Nonce' in line and 'hexdump' in line:
+                self.connection_status.e_nonce = get_hex(line)
+                print('[P] E-Nonce: {}'.format(self.connection_status.e_nonce))
+            elif 'DH own Public Key' in line and 'hexdump' in line:
+                self.connection_status.pkr = get_hex(line)
+                print('[P] PKR: {}'.format(self.connection_status.pkr))
+            elif 'DH peer Public Key' in line and 'hexdump' in line:
+                self.connection_status.pke = get_hex(line)
+                print('[P] PKE: {}'.format(self.connection_status.pke))
+            elif 'AuthKey' in line and 'hexdump' in line:
+                self.connection_status.authkey = get_hex(line)
+                print('[P] AuthKey: {}'.format(self.connection_status.authkey))
+            elif 'E-Hash1' in line and 'hexdump' in line:
+                self.connection_status.e_hash1 = get_hex(line)
+                print('[P] E-Hash1: {}'.format(self.connection_status.e_hash1))
+            elif 'E-Hash2' in line and 'hexdump' in line:
+                self.connection_status.e_hash2 = get_hex(line)
+                print('[P] E-Hash2: {}'.format(self.connection_status.e_hash2))
+            elif 'Network Key' in line and 'hexdump' in line:
+                self.connection_status.status = 'GOT_PSK'
+                self.connection_status.wpa_psk = bytes.fromhex(get_hex(line)).decode('utf-8', errors='replace')
+        elif ': State: ' in line:
+            if '-> SCANNING' in line:
+                self.connection_status.status = 'scanning'
+                self.__print_with_indicators('*', 'Scanning��')
+        elif 'WPS-SUCCESS' in line:
+            self.connection_status.wps_success_received = True
+        elif (
+            'EAPOL: SUPP_BE entering state RECEIVE' in line
+            and self.connection_status.wsc_done_built
+            and self.connection_status.wps_success_received
+        ):
+            # This state is entered after eapol_send() returns, so the WSC_Done
+            # response has reached the driver instead of merely being built.
+            self.connection_status.status = 'WPS_SUCCESS'
+            self.connection_status.protocol_completed = True
+            print('[+] WPS protocol completed')
+        elif 'WPS-TIMEOUT' in line:
+            self.connection_status.status = 'WPS_FAIL'
+            self.connection_status.fail('WPS_TIMEOUT', line.strip())
+            print('[-] wpa_supplicant returned WPS-TIMEOUT')
+        elif 'WPS-OVERLAP-DETECTED' in line:
+            self.connection_status.status = 'WPS_FAIL'
+            self.connection_status.fail('WPS_OVERLAP', line.strip())
+            print('[-] wpa_supplicant detected WPS PBC overlap')
+        elif ('WPS-FAIL' in line) and (self.connection_status.status != ''):
+            self.connection_status.status = 'WPS_FAIL'
+            self.connection_status.fail('WPS_FAIL', line.strip())
+            print('[-] wpa_supplicant returned WPS-FAIL')
+        elif pbc_mode and ('selected BSS ' in line):
+            found_bssid = line.split('selected BSS ')[-1].split()[0].upper()
+            if found_bssid in self.exclude_macs:
+                print(f'[*] Ignored excluded AP: {found_bssid}. Aborting this WPS session...')
+                self.connection_status.status = 'EXCLUDED_AP'
+                self.connection_status.fail('EXCLUDED_AP', 'selected AP {} is excluded'.format(found_bssid))
+                return True
+
+            self.connection_status.bssid = found_bssid
+            self.__cache_selected_target()
+            print('[*] Selected AP: {}'.format(found_bssid))
+        elif 'Trying to authenticate with' in line:
+            target_bssid = line.split('Trying to authenticate with ')[-1].split()[0].upper()
+            if target_bssid in self.exclude_macs:
+                print(f'[*] Excluded AP {target_bssid} is authenticating. Aborting this WPS session...')
+                self.connection_status.status = 'EXCLUDED_AP'
+                self.connection_status.fail('EXCLUDED_AP', 'authenticating AP {} is excluded'.format(target_bssid))
+                return True
+
+            self.connection_status.status = 'authenticating'
+            self.connection_status.bssid = target_bssid
+            self.__cache_selected_target()
+            if 'SSID' in line:
+                self.connection_status.essid = codecs.decode("'".join(line.split("'")[1:-1]), 'unicode-escape').encode('latin1').decode('utf-8', errors='replace')
+            self.__print_with_indicators('*', 'Authenticating��')
+        elif 'Authentication response' in line:
+            self.__print_with_indicators('*', 'Authenticated')
+        elif 'Trying to associate with' in line:
+            self.connection_status.status = 'associating'
+            if 'SSID' in line:
+                self.connection_status.essid = codecs.decode("'".join(line.split("'")[1:-1]), 'unicode-escape').encode('latin1').decode('utf-8', errors='replace')
+            self.__print_with_indicators('*', 'Associating with AP��')
+        elif ('Associated with' in line) and (self.interface in line):
+            match = re.search(r'Associated with ((?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})', line)
+            if match is None:
+                return True
+            associated_bssid = match.group(1).upper()
+            self.connection_status.bssid = associated_bssid
+            if self.connection_status.essid:
+                self.__print_with_indicators('+', 'Associated with {} (ESSID: {})'.format(associated_bssid, self.connection_status.essid))
+            else:
+                self.__print_with_indicators('+', 'Associated with {}'.format(associated_bssid))
+        elif 'EAPOL: txStart' in line:
+            self.connection_status.status = 'eapol_start'
+            self.__print_with_indicators('*', 'Sending EAPOL Start��')
+        elif 'EAP entering state IDENTITY' in line:
+            self.__print_with_indicators('*', 'Received Identity Request')
+        elif 'using real identity' in line:
+            self.__print_with_indicators('*', 'Sending Identity Response��')
+        elif self.bssid in line and 'level=' in line:
+            self.lastPwr = line.split("level=")[1].split(" ")[0]
+        elif bssid in line and 'level=' in line:
+            signal = line.split("level=")[1].split(" ")[0]
+            if 'noise=' in line:
+                noise = line.split("noise=")[1].split(" ")[0]
+                print ("[i] Current signal: {}, noise: {}".format(signal, noise))
+            else:
+                print ("[i] Current signal: {}".format(signal))
+
+        # NACK ���������ڽ��� CONFIG_ERROR���Ѿ���ľܾ�ԭ��д��ʧ��ԭ��
+        self.connection_status.observe_failure_line(line)
+
+        return True
+
+    def __drain_nack_diagnostics(self, verbose):
+        """NACK ֮�� wpa_supplicant �Ի��ӡ CONFIG_ERROR���ڶ̴������н�ز�����Щ����С�
+
+        ���ڳ�ʱ��������̽�������β��ȡ��ָ���ճ��� check_running ��Ч��
+        """
+        deadline = self.connection_status.nack_drain_until
+        while self.connection_status.draining_nack_diagnostics():
+            try:
+                line = self.output_lines.get(timeout=max(.01, min(.1, deadline - time.monotonic())))
+            except queue.Empty:
+                continue
+            self.check_running()
+            if not line:
+                break
+            if verbose:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            self.connection_status.observe_failure_line(line.rstrip('\n'))
+
+    def __credentialPrint(self, wps_pin=None, wpa_psk=None, essid=None):
+        print(f"[+] WPS PIN: '{wps_pin}'")
+        print(f"[+] WPA PSK: '{wpa_psk}'")
+        print(f"[+] AP SSID: '{essid}'")
+
+    def __saveResult(self, bssid, essid, wps_pin, wpa_psk):
+        if not os.path.exists(self.reports_dir):
+            os.makedirs(self.reports_dir)
+        filename = self.reports_dir + 'stored'
+        dateStr = datetime.now().strftime("%d.%m.%Y %H:%M")
+        with open(filename + '.txt', 'a', encoding='utf-8') as file:
+            file.write('{}\nBSSID: {}\nESSID: {}\nWPS PIN: {}\nWPA PSK: {}\n\n'.format(
+                        dateStr, bssid, essid, wps_pin, wpa_psk
+                    )
+            )
+        writeTableHeader = not os.path.isfile(filename + '.csv')
+        with open(filename + '.csv', 'a', newline='', encoding='utf-8') as file:
+            csvWriter = csv.writer(file, delimiter=';', quoting=csv.QUOTE_ALL)
+            if writeTableHeader:
+                csvWriter.writerow(['Date', 'BSSID', 'ESSID', 'WPS PIN', 'WPA PSK'])
+            csvWriter.writerow([dateStr, bssid, essid, wps_pin, wpa_psk])
+        print(f'[i] Credentials saved to {filename}.txt, {filename}.csv')
+
+    def single_connection(self, bssid=None, pin=None, pbc_mode=False, verbose=None):
+        while True:
+            result = self.__single_connection_attempt(
+                bssid=bssid,
+                pin=pin,
+                pbc_mode=pbc_mode,
+                verbose=verbose,
+            )
+            if result is not RESTART_AFTER_EXCLUDED_AP:
+                return result
+            print('[*] Recreating wpa_supplicant before retrying PBC selection��')
+            self.__restart_wpa_supplicant()
+            time.sleep(0.5)
+
+    def __single_connection_attempt(self, bssid=None, pin=None, pbc_mode=False, verbose=None):
+        self.connection_status.clear()
+
+        if pbc_mode:
+            # Consume each reply before WPS_PBC so a stale blacklist reply
+            # cannot be mistaken for the WPS_PBC response.
+            for mac in self.exclude_macs:
+                self.sendAndReceive(f'BLACKLIST {mac}')
+                self.sendAndReceive(f'BSSID_IGNORE {mac}')
+
+            if bssid:
+                print(f"[*] Starting WPS push button connection to {bssid}��")
+                cmd = f'WPS_PBC {bssid}'
+            else:
+                if self.exclude_macs:
+                    print(f"[*] Starting WPS push button connection (excluding {len(self.exclude_macs)} MACs)��")
+                else:
+                    print("[*] Starting WPS push button connection��")
+                cmd = 'WPS_PBC'
+        else:
+            print(f"[*] Trying PIN '{pin}'��")
+            cmd = f'WPS_REG {bssid} {pin}'
+
+        r = self.sendAndReceive(cmd)
+        if 'OK' not in r:
+            self.connection_status.status = 'WPS_FAIL'
+            self.connection_status.fail('SUPPPLICANT_REJECT', r.strip())
+            print(self._explain_wpas_not_ok_status(cmd, r))
+            return False
+
+        if self.cached_target is not None:
+            # WPS_REG/WPS_PBC first initializes the normal WPS state machine.
+            # ap_scan=0 keeps its scheduled scan from triggering a driver scan.
+            self.__connect_cached_target(pbc_mode)
+
+        while True:
+            target_bssid = bssid.lower() if bssid else ""
+            res = self.__handle_wpas(pbc_mode=pbc_mode, verbose=verbose, bssid=target_bssid)
+            if not res:
+                break
+            status = self.connection_status.status
+            if status == 'WSC_NACK':
+                break
+            elif status == 'GOT_PSK' and not self.complete_protocol:
+                break
+            elif status == 'WPS_SUCCESS':
+                break
+            elif status == 'WPS_FAIL':
+                break
+            elif status == 'EXCLUDED_AP':
+                break
+
+        if self.connection_status.status == 'WSC_NACK':
+            print('[-] WPS NACK: {} ({})'.format(
+                self.connection_status.failure_code, self.connection_status.failure_detail))
+
+        if self.connection_status.status == 'EXCLUDED_AP':
+            # Do not let an excluded AP reach WSC_Done. Confirm cancellation,
+            # then discard the entire process and its buffered handshake output.
+            self.sendAndReceive('WPS_CANCEL')
+            return RESTART_AFTER_EXCLUDED_AP
+
+        self.__cache_selected_target()
+
+        # In the historical/incomplete mode, stop immediately after M8 exposes
+        # the Network Key. In complete mode wpa_supplicant must be allowed to
+        # build and transmit WSC_Done; WPS-SUCCESS confirms that protocol end.
+        if not self.connection_status.protocol_completed:
+            # The process can be cleaned up immediately after this method
+            # returns, so do not merely queue WPS_CANCEL. Waiting for its reply
+            # guarantees wpa_supplicant handled the incomplete termination.
+            self.sendAndReceive('WPS_CANCEL')
+
+        if self.connection_status.wpa_psk:
+            final_bssid = bssid
+            if pbc_mode and self.connection_status.bssid:
+                final_bssid = self.connection_status.bssid
+
+            display_pin = pin if not pbc_mode else '<PBC mode>'
+
+            self.__credentialPrint(display_pin, self.connection_status.wpa_psk, self.connection_status.essid)
+            if self.save_result:
+                self.__saveResult(final_bssid, self.connection_status.essid, display_pin, self.connection_status.wpa_psk)
+            return not self.complete_protocol or self.connection_status.protocol_completed
+        return False
+
+    def __print_with_indicators(self, level, msg):
+        print('[{}] [{}] {}'.format(level, self.lastPwr, msg))
+
+    def cleanup(self):
+        if self.cleaned:
+            return
+        self.cleaned = True
+        if hasattr(self, 'retsock'):
+            self.retsock.close()
+        try:
+            self.__stop_wpa_supplicant()
+        finally:
+            if self.cached_nl is not None:
+                try:
+                    if self.cached_association_started:
+                        try:
+                            attrs = scan.pack_attr(54, struct.pack('=H', 3))
+                            self.cached_nl.command(48, attrs, 'disconnect cached WPS connection')
+                        except OSError as error:
+                            if error.errno != errno.ENOTCONN:
+                                raise
+                finally:
+                    self.cached_nl.close()
+                    self.cached_nl = None
+        for name in ('res_socket_file', 'tempconf'):
+            path = getattr(self, name, None)
+            if path and os.path.exists(path):
+                os.remove(path)
+        if hasattr(self, 'tempdir'):
+            shutil.rmtree(self.tempdir, ignore_errors=True)
+
+    def __del__(self):
+        try:
+            self.cleanup()
+        except (ImportError, AttributeError, TypeError):
+            pass
 
 
 def read_control():
@@ -1074,6 +1625,7 @@ def _arguments_from_request(request, interface='wlan0'):
         timeout_millis=request['timeoutMillis'], handshake_timeout=request.get('handshakeTimeoutMillis'),
         max_attempts=request.get('maxHandshakeAttempts'), password_error=request.get('passwordError', True),
         handshake_only=request.get('handshakeOnly', False),
+        retain_connection=request.get('retainConnection', False),
         output=None,
     )
 
@@ -1133,120 +1685,209 @@ def _read_fifo_commands(command_pipe, requests, session_state):
         _close_fifo_session(requests, session_state)
 
 
-class WpsPinSession:
-    """Adapt the existing WPS FIFO protocol without changing its implementation.
 
-    The managed session remains the interface owner. Its wlan0 pause guard stays
-    alive while WPS runs; the nested guard preserves that already-paused state.
-    Close this child before returning the interface to a direct PSK attempt.
-    """
-    def __init__(self, interface, forward):
-        self.forward = forward
-        self.directory = tempfile.TemporaryDirectory(prefix='managed-wps-')
-        self.command_fd = self.event_fd = None
-        self.process = None
-        self.buffer = b''
-        self.restored = False
+
+def _run_wps_request(request, interface, event_writer):
+    global overall_deadline
+    request_id = request['requestId']
+    emit_lock = threading.RLock()
+    original_stdout, original_stderr = sys.stdout, sys.stderr
+
+    def emit(kind, **fields):
+        with emit_lock:
+            _write_fifo_event(event_writer, kind, **fields)
+
+    def forward_log(content):
+        if not content.strip():
+            return
+        emit('wpsLog', requestId=request_id, text=content)
+        packet = re.search(r'(Sending|Received) WPS Message (M[1-8]D?|WSC_Done)', content)
+        if packet:
+            emit('wpsProgress', requestId=request_id, stage='HANDSHAKE', packet=packet[2],
+                 direction='SENDING' if packet[1] == 'Sending' else 'RECEIVED')
+        elif 'Received WSC NACK' in content:
+            emit('wpsProgress', requestId=request_id, stage='HANDSHAKE', packet='WSC_NACK', direction='RECEIVED')
+        else:
+            for value, progress in (
+                ('Scanning��', 'SCANNING'), ('Authenticating��', 'AUTHENTICATING'),
+                ('Associating with AP��', 'ASSOCIATING'), ('Associated with ', 'ASSOCIATED'),
+                ('Sending EAPOL Start��', 'EAPOL_START'), ('Received Identity Request', 'IDENTITY_REQUEST'),
+                ('Sending Identity Response��', 'IDENTITY_RESPONSE'), ('WPS protocol completed', 'PROTOCOL_COMPLETED'),
+            ):
+                if value in content:
+                    emit('wpsProgress', requestId=request_id, stage=progress)
+                    break
+
+    class FifoConsole:
+        def __init__(self, stream):
+            self.stream = stream
+            self.pending = ''
+            self.lock = threading.RLock()
+        def write(self, value):
+            with self.lock:
+                self.pending += value
+                while '\n' in self.pending or len(self.pending) >= 8192:
+                    newline = self.pending.find('\n')
+                    end = newline if 0 <= newline < 8192 else 8192
+                    line = self.pending[:end]
+                    self.pending = self.pending[end + (1 if newline == end else 0):]
+                    forward_log(line)
+                self.stream.write(value)
+            return len(value)
+        def flush(self):
+            self.stream.flush()
+        def finish(self):
+            with self.lock:
+                if self.pending:
+                    forward_log(self.pending)
+                    self.pending = ''
+                self.stream.flush()
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+    companion = state = request_nl = None
+    original_flags = original_mac = actual_mac = None
+    restore_mac = success = False
+    network = None
+    message = ''
+    timed_out = False
+    cleanup_completed = True
+    sys.stdout = FifoConsole(original_stdout)
+    sys.stderr = FifoConsole(original_stderr)
+    try:
+        mode = request.get('mode')
+        bssid = request.get('mac')
+        pin = request.get('pin')
+        excluded = request.get('excludeMacs', [])
+        valid_mac = lambda value: isinstance(value, str) and re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}', value)
+        if mode not in ('pin', 'pbc') or (bssid is not None and not valid_mac(bssid)):
+            raise ValueError('Invalid WPS mode or target MAC')
+        if mode == 'pin' and (not bssid or not isinstance(pin, str) or not re.fullmatch(r'(?:[0-9]{4}|[0-9]{8})', pin)):
+            raise ValueError('PIN mode requires MAC and one 4/8-digit PIN')
+        if not isinstance(excluded, list) or any(not valid_mac(mac) for mac in excluded):
+            raise ValueError('Invalid excludeMacs')
+        local_mac = request.get('localMac')
+        local_mac = local_mac.strip() if isinstance(local_mac, str) and local_mac.strip() else None
+        requested_mac = None
+        if local_mac:
+            if not valid_mac(local_mac):
+                raise ValueError('Invalid localMac format')
+            requested_mac = bytes.fromhex(local_mac.replace(':', ''))
+            if requested_mac[0] & 1 or requested_mac == bytes(6):
+                raise ValueError('localMac must be a valid unicast address')
+        request_nl = Netlink(interface)
+        timeout_millis = request.get('timeoutMillis', 0)
+        if timeout_millis is not None and timeout_millis < 0:
+            raise ValueError('timeoutMillis must be zero or greater')
+        overall_deadline = time.monotonic() + timeout_millis / 1000 if timeout_millis else None
+        original_flags = flags(interface)
+        original_mac = read_mac(request_nl)
+        actual_mac = original_mac
+        if requested_mac is not None:
+            restore_mac = True
+            flags(interface, original_flags & ~1)
+            set_mac(interface, requested_mac)
+            actual_mac = read_mac(request_nl)
+            if actual_mac != requested_mac:
+                raise RuntimeError('Driver did not retain the requested local MAC')
+        flags(interface, original_flags | 1)
+        if read_mac(request_nl) != actual_mac:
+            raise RuntimeError('Local MAC changed after bringing the interface up')
+        emit('wpsAttemptStarted', requestId=request_id)
+        companion = Companion(interface, bssid=bssid, exclude_macs=[mac.upper() for mac in excluded],
+                              complete_protocol=request.get('completeProtocol', True), check_running=ensure_running)
+        state = companion.connection_status
+        success = companion.single_connection(bssid=bssid, pin=pin, pbc_mode=mode == 'pbc')
+        state = companion.connection_status
+        final_mac = (state.bssid or bssid or '').lower()
+        if state.wpa_psk and state.essid and valid_mac(final_mac):
+            network = dict(ssid=state.essid, mac=final_mac, password=state.wpa_psk)
+        message = state.status
+    except BaseException as error:
+        message = str(error)
+        timed_out = isinstance(error, TimeoutError)
+        if state is not None:
+            state.fail('EXCEPTION', message)
+        print('[-] WPS request failed: %s' % message, flush=True)
+    finally:
+        if companion is not None:
+            try:
+                companion.cleanup()
+            except BaseException as error:
+                cleanup_completed = False
+                print('[-] WPS request cleanup failed: %r' % error, flush=True)
+        if restore_mac and original_mac is not None:
+            try:
+                flags(interface, flags(interface) & ~1)
+                set_mac(interface, original_mac)
+                if read_mac(request_nl) != original_mac:
+                    raise RuntimeError('Original local MAC could not be confirmed')
+            except BaseException as error:
+                cleanup_completed = False
+                print('[-] Restore local MAC failed: %r' % error, flush=True)
+        if original_flags is not None:
+            try:
+                flags(interface, original_flags)
+            except BaseException as error:
+                cleanup_completed = False
+                print('[-] Restore interface flags failed: %r' % error, flush=True)
+        if request_nl is not None:
+            request_nl.close()
+        sys.stdout.finish(); sys.stderr.finish()
+        sys.stdout, sys.stderr = original_stdout, original_stderr
+    return dict(success=bool(success), network=network, message=message, cleanupCompleted=cleanup_completed,
+                timedOut=timed_out,
+                localMac=actual_mac.hex(':') if actual_mac is not None else None,
+                firstHalfValid=bool(state.isFirstHalfValid()) if state is not None else False,
+                maxMMessage=state.max_m_message if state is not None else 0,
+                failure=state.failure() if state is not None else None,
+                handshake=state.handshake() if state is not None else None)
+
+
+def _scan_request(interface, trigger):
+    global retained_connection
+    with close_resource(Netlink(interface)) as nl:
+        if trigger:
+            try:
+                nl._trigger_scan()
+            except (scan.ScanTooFrequent, OSError) as error:
+                if not isinstance(error, scan.ScanTooFrequent) and getattr(error, 'errno', None) != errno.EBUSY:
+                    raise
+            deadline = time.monotonic() + 3
+            events = nl.events_socket()
+            try:
+                while time.monotonic() < deadline:
+                    ensure_running()
+                    if select.select([events], [], [], .1)[0] and any(command in (34, 35) for command, _ in read_events(nl, events)):
+                        break
+            finally:
+                events.close()
+        networks = [parsed for payload in nl.read_results() if (parsed := scan.parse_bss(payload)) is not None]
+    connection = retained_connection if retained_connection and retained_connection.get('interface') == interface else None
+    return dict(networks=networks, scanning=False, connection=connection)
+
+
+def _disconnect_request(interface):
+    global retained_connection
+    current = retained_connection if retained_connection and retained_connection.get('interface') == interface else None
+    with close_resource(Netlink(interface)) as nl:
         try:
-            commands = os.path.join(self.directory.name, 'commands')
-            events = os.path.join(self.directory.name, 'events')
-            os.mkfifo(commands, 0o600)
-            os.mkfifo(events, 0o600)
-            self.command_fd = os.open(commands, os.O_RDWR | os.O_NONBLOCK)
-            self.event_fd = os.open(events, os.O_RDWR | os.O_NONBLOCK)
-            self.process = subprocess.Popen(
-                [sys.executable, os.path.join(os.path.dirname(__file__), 'wps.py'),
-                 '-i', interface, '--command-pipe', commands, '--event-pipe', events],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                close_fds=True,
-            )
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                ensure_running()
-                event = self.receive()
-                if event and event.get('type') == 'ready':
-                    if event.get('protocol') != 3:
-                        raise RuntimeError('Update container: WPS FIFO protocol 3 is required')
-                    return
-            raise TimeoutError('WPS child session initialization timed out')
-        except BaseException:
-            self.close()
-            raise
-
-    def send(self, request):
-        data = (json.dumps(request, ensure_ascii=False) + '\n').encode('utf-8')
-        if os.write(self.command_fd, data) != len(data):
-            raise OSError('Incomplete WPS FIFO command')
-
-    def receive(self):
-        if b'\n' not in self.buffer and select.select([self.event_fd], [], [], .1)[0]:
-            self.buffer += os.read(self.event_fd, 65536)
-        if len(self.buffer) > 1024 * 1024:
-            raise RuntimeError('WPS event exceeded size limit')
-        if b'\n' in self.buffer:
-            line, self.buffer = self.buffer.split(b'\n', 1)
-            event = json.loads(line)
-            if event.get('type') == 'stopped':
-                self.restored = event.get('supplicantRestored') is True
-            self.forward(event)
-            return event
-        if self.process.poll() is not None:
-            if self.restored:
-                return None
-            raise RuntimeError('WPS child exited with %s' % self.process.returncode)
-        return None
-
-    def run(self, request):
-        self.send(dict(request, mode='pin', type='run'))
-        cancelled_at = None
-        while True:
-            if supplicant_guard is not None:
-                supplicant_guard.ensure_active()
-            if stop_requested.is_set() and cancelled_at is None:
-                self.send(dict(type='cancel', requestId=request['requestId']))
-                cancelled_at = time.monotonic()
-            if cancelled_at is not None and time.monotonic() - cancelled_at > 10:
-                raise TimeoutError('WPS cancellation cleanup was not confirmed')
-            event = self.receive()
-            if not event:
-                continue
-            if event.get('type') == 'result' and event.get('requestId') == request['requestId']:
-                return event
-            if event.get('type') in ('error', 'stopped'):
-                raise RuntimeError('WPS session ended before attempt cleanup: %s' % event)
-
-    def close(self):
-        error = None
-        try:
-            if self.process is not None:
-                if self.process.poll() is None:
-                    self.send(dict(type='shutdown'))
-                    deadline = time.monotonic() + 15
-                    while self.process.poll() is None and time.monotonic() < deadline:
-                        self.receive()
-                if self.process.poll() is None:
-                    raise TimeoutError('WPS child did not stop')
-                # Drain restoration confirmation written immediately before exit.
-                while b'\n' in self.buffer or select.select([self.event_fd], [], [], 0)[0]:
-                    self.receive()
-                if not self.restored:
-                    raise RuntimeError('WPS child did not confirm cleanup')
-        except BaseException as caught:
-            error = caught
-        finally:
-            if self.process is not None and self.process.poll() is None:
-                self.process.kill()
-                self.process.wait()
-            for descriptor in (self.command_fd, self.event_fd):
-                if descriptor is not None:
-                    os.close(descriptor)
-            self.directory.cleanup()
-        if error is not None:
-            raise error
-
+            nl.disconnect_existing()
+        except OSError as error:
+            if error.errno not in (errno.ENOTCONN, errno.ENETDOWN):
+                raise
+        if current and current.get('addedAddress'):
+            route_address(nl.ifindex, *current['addedAddress'], False)
+    if current and current.get('changedMac') and current.get('originalMac') is not None:
+        flags(interface, flags(interface) & ~1)
+        set_mac(interface, current['originalMac'])
+    if current and current.get('originalFlags') is not None:
+        flags(interface, current['originalFlags'])
+    retained_connection = None
+    return dict(disconnected=True)
 
 def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
-    global supplicant_guard, fifo_log_sink, overall_deadline, handshake_deadline
+    global fifo_log_sink, overall_deadline, handshake_deadline
     requests = queue.Queue()
     session_state = dict(lock=threading.Lock(), active=threading.Event(), closing=threading.Event(),
                          activeRequestId=None, cancelled=set(), pending=set())
@@ -1255,21 +1896,8 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
         name='managed-connect-command-fifo', daemon=True,
     )
     event_writer = None
-    supplicant_restored = supplicant_guard is None
     request_id = None
     cleanup_completed = True
-    wps_session = None
-    wps_cleaned = True
-
-    def forward_wps(event):
-        kind = event.get('type')
-        if kind == 'log':
-            _write_fifo_event(event_writer, 'wpsLog', requestId=request_id,
-                              text=event.get('content', ''))
-        elif kind == 'progress':
-            fields = {key: value for key, value in event.items() if key != 'type'}
-            _write_fifo_event(event_writer, 'wpsProgress', **fields)
-
     def forward_log(event, fields, line):
         nonlocal cleanup_completed
         if event == 'begin':
@@ -1277,32 +1905,22 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
         if event == 'end':
             cleanup_completed = fields.get('cleanupCompleted', False)
         lifecycle = {}
-        if event in ('supplicantGuardReady', 'supplicantGuardFinished', 'supplicantResumeError',
-                     'supplicantGuardError', 'begin', 'failed', 'cleanupError'):
+        if event in ('begin', 'failed', 'cleanupError'):
             lifecycle = dict(diagnosticEvent=event, diagnosticError=fields.get('error'),
-                             restored=fields.get('restored'))
-        _write_fifo_event(event_writer, 'output', requestId=request_id, text=line, **lifecycle)
+                             cleanupCompleted=fields.get('cleanupCompleted'))
+        _write_fifo_event(event_writer, 'output', requestId=request_id, text=line,
+                          protocolEvent=event, protocolFields=fields, **lifecycle)
 
     try:
         event_writer = open(event_pipe, 'w', encoding='utf-8', buffering=1)
         fifo_log_sink = forward_log
         reader.start()
-        report('ready', protocol=3)
-        # Only the wlan0 session owns the pause guard. Other interfaces never
-        # pause Android's supplicant, including between password attempts.
-        if interface == 'wlan0':
-            supplicant_guard = SupplicantPauseGuard(None, report)
-            supplicant_guard.start(ensure_running)
-        else:
-            supplicant_guard = None
-            report('supplicantUnchanged', interface=interface)
-        _write_fifo_event(event_writer, 'ready', protocol=3)
+        report('ready', protocol=4)
+        _write_fifo_event(event_writer, 'ready', protocol=4)
         while True:
             try:
                 kind, payload = requests.get(timeout=.25)
             except queue.Empty:
-                if supplicant_guard is not None:
-                    supplicant_guard.ensure_active()
                 continue
             if kind == 'shutdown':
                 break
@@ -1335,22 +1953,27 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
             try:
                 if cancelled:
                     raise InterruptedError('Request cancelled before execution')
-                if request.get('taskType') == 'pin':
+                operation = request.get('operation', 'connect')
+                if operation == 'wps':
                     cleanup_completed = False
-                    if wps_session is None:
-                        wps_session = WpsPinSession(interface, forward_wps)
-                    _write_fifo_event(event_writer, 'wpsAttemptStarted', requestId=request_id)
-                    pin_result = wps_session.run(request)
+                    pin_result = _run_wps_request(request, interface, event_writer)
                     cleanup_completed = pin_result.get('cleanupCompleted') is True
                     exit_code = 0 if pin_result.get('success') else 1
-                else:
-                    if wps_session is not None:
-                        cleanup_completed = False
-                        child, wps_session = wps_session, None
-                        child.close()
-                        cleanup_completed = True
+                elif operation in ('scan', 'state'):
+                    pin_result = _scan_request(interface, operation == 'scan')
+                    exit_code = 0
+                elif operation == 'disconnect':
+                    pin_result = _disconnect_request(interface)
+                    exit_code = 0
+                elif operation in ('storeCredential', 'forget'):
+                    pin_result = dict(accepted=True)
+                    exit_code = 0
+                elif operation == 'connect':
                     args = _arguments_from_request(request, interface)
-                    exit_code = run(args, session_guard=supplicant_guard)
+                    pin_result = run(args)
+                    exit_code = pin_result.get('exitCode', 1)
+                else:
+                    raise ValueError('Unknown managed operation: %s' % operation)
             except BaseException as error:
                 report('failed', error=repr(error), trace=traceback.format_exc())
                 exit_code = 1
@@ -1366,9 +1989,6 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
             request_id = None
             if not cleanup_completed:
                 break
-            if supplicant_guard is not None and supplicant_guard.process.poll() is not None:
-                # A failed guard cannot safely own another attempt; end this session.
-                break
     except BaseException as error:
         report('failed', error=repr(error), trace=traceback.format_exc())
         if event_writer is not None:
@@ -1379,26 +1999,9 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
         return 1
     finally:
         stop_requested.set()
-        if wps_session is not None:
-            try:
-                wps_session.close()
-            except BaseException as error:
-                wps_cleaned = False
-                report('cleanupError', operation='close WPS child', error=repr(error))
-        if supplicant_guard is not None:
-            try:
-                if not supplicant_guard.release():
-                    raise RuntimeError('System supplicant recovery was not confirmed; check guard logs')
-                supplicant_restored = wps_cleaned
-            except Exception as error:
-                supplicant_restored = False
-                report('cleanupError', operation='resume system wpa_supplicant', error=repr(error))
-            finally:
-                supplicant_guard = None
         if event_writer is not None:
-            supplicant_restored = supplicant_restored and wps_cleaned
             try:
-                _write_fifo_event(event_writer, 'stopped', supplicantRestored=supplicant_restored)
+                _write_fifo_event(event_writer, 'stopped', cleanupCompleted=True)
             except (BrokenPipeError, OSError):
                 pass
             fifo_log_sink = None
@@ -1433,7 +2036,7 @@ def main():
         return 1
     args = _arguments_from_request(request, interface)
     threading.Thread(target=read_control, daemon=True).start()
-    return run(args)
+    return run(args).get('exitCode', 1)
 
 
 if __name__ == '__main__':

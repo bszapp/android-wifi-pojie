@@ -1,273 +1,260 @@
 package io.github.bszapp.wifitoolbox.service
 
-import android.os.SystemClock
 import android.util.Log
+import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.WorldScan
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
+/** 网卡管理器模块持有managed或monitor配方所需的唯一底层资源。 */
 internal class WorldSupplicantPool(
     private val router: WorldRouter,
     private val terminals: TerminalManager,
-    private val onEvents: (Long, List<WorldSupplicant.Event>) -> Unit,
-    private val onLogs: (Long, List<WorldSupplicant.LogLine>) -> Unit,
+    private val deviceName: () -> String,
 ) : AutoCloseable {
-    private data class Session(
-        val backend: WorldSupplicant,
-        val startedAt: Long,
-        var state: WorldScan? = null,
-        var eventCursor: Long = 0,
-        var logCursor: Long = 0,
-    )
-
-    private fun backend(id: Long, name: String) = WorldSupplicant(name, terminals) { line ->
-        onLogs(id, listOf(WorldSupplicant.LogLine(-1, System.currentTimeMillis(), line)))
+    internal interface MonitorFrameSink {
+        fun frame(header: ByteArray, bytes: ByteArray, offset: Int, length: Int)
     }
 
+    internal data class MonitorState(
+        val channels: List<io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChannel>,
+        val frequency: Int?,
+        val hopping: Boolean,
+        val scanning: Boolean,
+        val networks: List<io.github.bszapp.wifitoolbox.contract.world.WorldNetwork>,
+        val error: String?,
+        val active: Boolean,
+    )
+
+    private data class ManagedSession(
+        val input: ManagerInput,
+        val controller: ManagedCardSession,
+        var state: WorldScan? = null,
+    )
+
+    private data class MonitorSession(
+        val input: ManagerInput,
+        val radio: WorldMonitorRadio,
+        var stream: WorldMonitorStream? = null,
+        val observers: LinkedHashSet<MonitorFrameSink> = linkedSetOf(),
+    )
+
+    private val lock = Any()
+    private val managedSessions = mutableMapOf<Long, ManagedSession>()
+    private val monitorSessions = mutableMapOf<Long, MonitorSession>()
+    private val errors = mutableMapOf<Long, String>()
+    private var available = true
     private val executor = Executors.newSingleThreadScheduledExecutor { job ->
         Thread(job, "world-card-managers").apply { isDaemon = true }
     }
-    private val lock = Any()
-    private val sessions = mutableMapOf<Long, Session>()
-    private val managedLeases = mutableMapOf<Long, String>()
-    private val retryAt = mutableMapOf<Long, Long>()
-    private var available = true
-    private val errors = mutableMapOf<Long, String>()
+    private val monitorExecutor = Executors.newSingleThreadScheduledExecutor { job ->
+        Thread(job, "world-monitor-managers").apply { isDaemon = true }
+    }
+    private val silentSink = object : ManagedEventSink {
+        override fun ensureRunning() = Unit
+        override fun userLog(text: String, time: Long) = Unit
+    }
 
     fun start(dispatch: (() -> Unit) -> Unit) {
         executor.scheduleWithFixedDelay({
-            try {
-                dispatch(::synchronize)
-            } catch (error: Exception) {
-                Log.e("WorldSupplicantPool", "更新网卡管理器状态失败", error)
-            }
+            try { dispatch(::synchronize) }
+            catch (error: Throwable) { Log.e("WorldSupplicantPool", "更新网卡管理器状态失败", error) }
         }, 0, 750, TimeUnit.MILLISECONDS)
+        monitorExecutor.scheduleWithFixedDelay({
+            try { pumpMonitor() }
+            catch (error: Throwable) { Log.e("WorldSupplicantPool", "读取monitor数据失败", error) }
+        }, 0, 60, TimeUnit.MILLISECONDS)
     }
 
     fun setContainerAvailable(value: Boolean) = synchronized(lock) {
         available = value
-        if (!value) sessions.keys.toList().forEach(::dispose)
-        retryAt.clear()
+        if (!value) {
+            managedSessions.keys.toList().forEach(::disposeManaged)
+            monitorSessions.keys.toList().forEach(::disposeMonitor)
+        }
+        errors.clear()
         publish()
     }
 
-    fun detachInvalid() {
+    fun detachInvalid() = synchronized(lock) {
         val inputs = router.managerInputs()
+        managedSessions.keys.toList().forEach { id ->
+            if (inputs[id] != managedSessions[id]?.input || inputs[id]?.mode != 2) disposeManaged(id)
+        }
+        monitorSessions.keys.toList().forEach { id ->
+            if (inputs[id] != monitorSessions[id]?.input || inputs[id]?.mode != 6) disposeMonitor(id)
+        }
+        publish()
+    }
+
+    private fun synchronize() {
+        val refresh = mutableListOf<Pair<Long, ManagedSession>>()
         synchronized(lock) {
-            sessions.keys.toList().forEach { id ->
-                val session = sessions.getValue(id)
-                if (session.backend.interfaceName != inputs[id]) {
-                    dispose(id)
-                    retryAt.remove(id)
-                    errors.remove(id)
+            if (!available) return
+            val inputs = router.managerInputs()
+            managedSessions.keys.toList().forEach { id ->
+                if (inputs[id] != managedSessions[id]?.input || inputs[id]?.mode != 2) disposeManaged(id)
+            }
+            monitorSessions.keys.toList().forEach { id ->
+                if (inputs[id] != monitorSessions[id]?.input || inputs[id]?.mode != 6) disposeMonitor(id)
+            }
+            for ((id, input) in inputs) {
+                if (input.mode == 2 && managedSessions[id] == null) {
+                    try {
+                        val controller = ManagedCardSession(terminals, input.name, deviceName)
+                        controller.start()
+                        managedSessions[id] = ManagedSession(input, controller)
+                        errors.remove(id)
+                    } catch (error: Throwable) {
+                        errors[id] = error.message ?: "网卡管理会话启动失败"
+                    }
+                } else if (input.mode == 6 && monitorSessions[id] == null) {
+                    monitorSessions[id] = MonitorSession(input, WorldMonitorRadio(terminals, input.name))
                 }
             }
+            refresh += managedSessions.map { it.key to it.value }
             publish()
+        }
+        refresh.forEach { (id, session) ->
+            runCatching { session.controller.execute(ManagedRequest.ReadState, silentSink) as ManagedResult.State }
+                .onSuccess { state -> synchronized(lock) {
+                    if (managedSessions[id] === session) {
+                        session.state = state.value
+                        errors.remove(id)
+                        publish()
+                    }
+                } }
+                .onFailure { error -> synchronized(lock) {
+                    if (managedSessions[id] === session) errors[id] = error.message ?: "读取网卡状态失败"
+                    publish()
+                } }
         }
     }
 
     private fun publish() {
-        val inputs = router.managerInputs()
-        val leased = if (available) managedLeases.filter { (id, name) -> inputs[id] == name } else emptyMap()
-        router.managerState(
-            sessions.filter { (id, session) -> session.state != null && inputs[id] == session.backend.interfaceName }
-                .mapValues { (_, session) -> session.backend.interfaceName } + leased,
-            errors.toMap(),
-        )
+        val ready = managedSessions.mapValues { it.value.input } + monitorSessions.mapValues { it.value.input }
+        router.managerState(if (available) ready else emptyMap(), errors.toMap())
     }
 
-    private fun synchronize() {
+    fun state(id: Long): WorldScan? = synchronized(lock) { managedSessions[id]?.state }
+
+    fun execute(id: Long, request: ManagedRequest, sink: ManagedEventSink): ManagedResult {
+        val session = synchronized(lock) {
+            requireNotNull(managedSessions[id]) { "网卡管理器尚未进入managed配方" }
+        }
+        val result = session.controller.execute(request, sink)
+        val refreshed = when (result) {
+            is ManagedResult.State -> result.value
+            is ManagedResult.Connection -> if (result.outcome == ManagedConnectionOutcome.SUCCESS) runCatching {
+                (session.controller.execute(ManagedRequest.ReadState, silentSink) as ManagedResult.State).value
+            }.getOrNull() else null
+            ManagedResult.Accepted -> runCatching {
+                (session.controller.execute(ManagedRequest.ReadState, silentSink) as ManagedResult.State).value
+            }.getOrNull()
+            is ManagedResult.Wps -> null
+        }
         synchronized(lock) {
-            if (!available) return
-            val inputs = router.managerInputs()
-            sessions.keys.toList().forEach { id ->
-                val session = sessions.getValue(id)
-                if (session.backend.interfaceName != inputs[id]) dispose(id)
+            if (managedSessions[id] === session && refreshed != null) {
+                session.state = refreshed
+                publish()
             }
-            retryAt.keys.retainAll(inputs.keys)
-            errors.keys.retainAll(inputs.keys)
-            for ((id, name) in inputs) {
-                if (id in managedLeases) continue
-                val now = SystemClock.elapsedRealtime()
-                if (sessions[id] == null && (retryAt[id] ?: 0) <= now) {
-                    var backend: WorldSupplicant? = null
-                    try {
-                        backend = backend(id, name)
-                        backend.start()
-                        sessions[id] = Session(backend, now)
-                        errors.remove(id)
-                    } catch (error: Exception) {
-                        runCatching { backend?.close() }
-                        cannotRun(id, error)
-                    }
-                }
-                val session = sessions[id] ?: continue
-                try {
-                    if (session.backend.attach()) {
-                        session.state = session.backend.scanState()
-                        flushEvents(id, session)
-                        flushLogs(id, session)
-                    } else if (now - session.startedAt >= 10_000) {
-                        error("容器网卡控制接口启动超时")
-                    }
-                } catch (error: Exception) {
-                    dispose(id)
-                    cannotRun(id, error)
-                }
-            }
-            publish()
         }
-    }
-
-    private fun cannotRun(id: Long, error: Throwable) {
-        retryAt[id] = SystemClock.elapsedRealtime() + 5_000
-        val text = error.message ?: "网卡管理器未能启动"
-        if (errors.put(id, text) != text) Log.w("WorldSupplicantPool", text, error)
-    }
-
-    private fun dispose(id: Long) {
-        val session = sessions.remove(id) ?: return
-        runCatching { session.backend.close() }
-            .onFailure { Log.e("WorldSupplicantPool", "网卡进程收尾失败", it) }
-    }
-
-    fun state(id: Long): WorldScan? = synchronized(lock) {
-        sessions[id]?.state
-    }
-
-    private fun flushEvents(id: Long, session: Session) {
-        val batch = session.backend.events(session.eventCursor)
-        val events = if (session.eventCursor + 1 < batch.oldest) {
-            listOf(WorldSupplicant.Event(batch.oldest - 1, System.currentTimeMillis(), "网卡事件缓冲已满，部分日志丢失")) + batch.entries
-        } else batch.entries
-        if (events.isNotEmpty()) onEvents(id, events)
-        session.eventCursor = batch.latest
-    }
-
-    private fun flushLogs(id: Long, session: Session) {
-        val batch = session.backend.logs(session.logCursor)
-        val entries = if (session.logCursor + 1 < batch.oldest) {
-            listOf(WorldSupplicant.LogLine(batch.oldest - 1, System.currentTimeMillis(), "网卡日志缓冲已满，部分日志丢失")) + batch.entries
-        } else batch.entries
-        if (entries.isNotEmpty()) onLogs(id, entries)
-        session.logCursor = batch.latest
-    }
-
-    fun flushEvents(id: Long) = synchronized(lock) {
-        sessions[id]?.let {
-            flushEvents(id, it)
-            flushLogs(id, it)
-        }
+        return result
     }
 
     fun validAddress(address: String) = address.matches(Regex("(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")) &&
         address != "00:00:00:00:00:00" && address.take(2).toInt(16) and 1 == 0
 
-    internal class ManagedLease internal constructor(
-        val interfaceName: String,
-        private val release: () -> Unit,
-    ) : AutoCloseable {
-        private val closed = java.util.concurrent.atomic.AtomicBoolean()
-        override fun close() {
-            if (closed.compareAndSet(false, true)) release()
+    fun containerInstalled() = terminals.isContainerSystemInstalled()
+    fun hasContainerFile(path: String) = terminals.hasRootfsFile(path)
+
+    private fun disposeManaged(id: Long) {
+        runCatching { managedSessions.remove(id)?.controller?.close() }
+            .onFailure { Log.e("WorldSupplicantPool", "关闭managed会话失败", it) }
+    }
+
+    private fun disposeMonitor(id: Long) {
+        val session = monitorSessions.remove(id) ?: return
+        runCatching { session.stream?.close() }
+        runCatching { session.radio.close() }
+    }
+
+    private fun pumpMonitor() {
+        val snapshot = synchronized(lock) {
+            monitorSessions.mapNotNull { (id, session) ->
+                session.stream?.let { Triple(id, it, session.observers.toList()) }
+            }
         }
-    }
-
-    fun acquireManaged(route: ManagedRoute): ManagedLease = synchronized(lock) {
-        require(route.provider == ManagedProvider.CARD_MANAGER) { "MANAGED线路未指向网卡管理器" }
-        val id = route.endpoint
-        check(available) { "容器系统当前不可用" }
-        check(id !in managedLeases) { "这个MANAGED控制后端已有运行中的任务" }
-        val name = requireNotNull(router.managerInputs()[id]) { "网卡管理器上游已变更" }
-        require(name == route.sourceName) { "MANAGED线路来源已变更" }
-        val session = requireNotNull(sessions[id]) { "网卡管理器尚未就绪" }
-        require(session.backend.interfaceName == name) { "网卡管理器上游已变更" }
-        managedLeases[id] = name
-        dispose(id)
-        errors.remove(id)
-        publish()
-        ManagedLease(name) { releaseManaged(id, name) }
-    }
-
-    fun acquireWps(route: ManagedRoute): ManagedLease = acquireManaged(route)
-
-    private fun releaseManaged(id: Long, interfaceName: String) = synchronized(lock) {
-        if (managedLeases[id] != interfaceName) return@synchronized
-        managedLeases.remove(id)
-        if (available && router.managerInputs()[id] == interfaceName) {
-            var backend: WorldSupplicant? = null
+        val alive = terminals.aliveSnapshot().terminalIds
+        for ((id, stream, observers) in snapshot) {
             try {
-                backend = this@WorldSupplicantPool.backend(id, interfaceName)
-                val startedAt = SystemClock.elapsedRealtime()
-                backend.start()
-                while (!backend.attach()) {
-                    check(SystemClock.elapsedRealtime() - startedAt < 12_000) { "恢复网卡管理器超时" }
-                    Thread.sleep(50)
+                stream.drain { header, bytes, offset, length ->
+                    observers.forEach { it.frame(header, bytes, offset, length) }
                 }
-                sessions[id] = Session(backend, startedAt, backend.scanState())
-                errors.remove(id)
-            } catch (error: Exception) {
-                runCatching { backend?.close() }
-                cannotRun(id, error)
+                check(stream.terminal in alive) { "monitor采集进程已退出" }
+            } catch (error: Throwable) {
+                synchronized(lock) {
+                    val session = monitorSessions[id]
+                    if (session?.stream === stream) {
+                        runCatching { stream.close() }
+                        session.stream = null
+                        errors[id] = error.message ?: "monitor数据流读取失败"
+                        publish()
+                    }
+                }
             }
         }
-        publish()
     }
 
-    fun applyAddress(id: Long, address: String) = synchronized(lock) {
-        require(validAddress(address)) { "本机MAC必须为有效的单播地址" }
-        val name = requireNotNull(router.managerInputs()[id]) { "网卡管理器上游已变更" }
-        val old = requireNotNull(sessions[id]) { "网卡管理器尚未就绪" }
-        require(old.backend.interfaceName == name) { "网卡管理器上游已变更" }
-        val current = java.net.NetworkInterface.getByName(name)?.hardwareAddress
-            ?.joinToString(":") { "%02x".format(it.toInt() and 255) }
-        if (address.equals(current, true)) return@synchronized
-        dispose(id)
-        val backend = backend(id, name)
-        try {
-            val start = SystemClock.elapsedRealtime()
-            backend.start(address)
-            while (!backend.attach()) {
-                check(SystemClock.elapsedRealtime() - start < 12_000) { "设置本机MAC后等待网卡管理器超时" }
-                Thread.sleep(50)
-            }
-            sessions[id] = Session(backend, start, backend.scanState())
+    fun observeMonitor(id: Long, sink: MonitorFrameSink): AutoCloseable = synchronized(lock) {
+        val session = requireNotNull(monitorSessions[id]) { "网卡控制器尚未进入monitor配方" }
+        session.observers.add(sink)
+        if (session.stream == null) {
+            session.stream = WorldMonitorStream.open(terminals, session.input.name)
+            session.radio.setReceiving(true)
             errors.remove(id)
-        } catch (error: Exception) {
-            runCatching { backend.close() }
-            cannotRun(id, error)
-            throw error
-        } finally { publish() }
-    }
-
-    fun testConnection(id: Long, ssid: String, password: String): TemporaryWifiNetworkRequest = synchronized(lock) {
-        val session = requireNotNull(sessions[id]) { "网卡管理器尚未就绪" }
-        require(router.managerInputs()[id] == session.backend.interfaceName) { "网卡管理器上游已变更" }
-        val network = session.backend.temporary(ssid, password)
-        TemporaryWifiNetworkRequest(network, removedExistingConfiguration = false) {
+        }
+        AutoCloseable {
             synchronized(lock) {
-                if (sessions[id] === session) {
-                    session.backend.removeTemporary(network)
-                    session.state = session.backend.scanState()
+                val current = monitorSessions[id] ?: return@synchronized
+                current.observers.remove(sink)
+                if (current.observers.isEmpty()) {
+                    runCatching { current.stream?.close() }
+                    current.stream = null
+                    current.radio.setReceiving(false)
                 }
             }
         }
     }
 
-    fun <T> execute(id: Long, action: (WorldSupplicant) -> T): T = synchronized(lock) {
-        check(id !in managedLeases) { "MANAGED控制后端正在执行任务" }
-        val session = requireNotNull(sessions[id]) { "网卡管理器尚未就绪" }
-        require(router.managerInputs()[id] == session.backend.interfaceName) { "网卡管理器上游已变更" }
-        val result = action(session.backend)
-        session.state = session.backend.scanState()
-        result
+    fun monitorCommand(id: Long, action: WorldAction, argument: String) = synchronized(lock) {
+        val session = requireNotNull(monitorSessions[id]) { "网卡控制器尚未进入monitor配方" }
+        when (action) {
+            WorldAction.MONITOR_CHANNELS -> session.radio.initialize()
+            WorldAction.MONITOR_SCAN -> session.radio.scan()
+            WorldAction.MONITOR_HOP -> session.radio.configure(
+                if (argument == "false") MonitorCapturePlan.Stopped else MonitorCapturePlan.Hopping,
+            )
+            WorldAction.MONITOR_FREQUENCY -> session.radio.configure(MonitorCapturePlan.Fixed(argument.toInt()))
+            else -> error("未知monitor控制操作")
+        }
+    }
+
+    fun monitorState(id: Long): MonitorState = synchronized(lock) {
+        val session = requireNotNull(monitorSessions[id]) { "网卡控制器尚未进入monitor配方" }
+        MonitorState(
+            session.radio.channels, session.radio.frequency, session.radio.hopping, session.radio.scanning,
+            session.radio.networks(), errors[id] ?: session.radio.error, session.stream != null,
+        )
     }
 
     override fun close() {
         executor.shutdownNow()
+        monitorExecutor.shutdownNow()
         synchronized(lock) {
-            check(managedLeases.isEmpty()) { "MANAGED控制任务尚未结束" }
-            sessions.keys.toList().forEach(::dispose)
+            available = false
+            managedSessions.keys.toList().forEach(::disposeManaged)
+            monitorSessions.keys.toList().forEach(::disposeMonitor)
         }
     }
 }

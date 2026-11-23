@@ -52,7 +52,6 @@ fun ListScreen(
     val submode by viewModel.wifiList.submode.collectAsStateWithLifecycle()
     val auditTasks by viewModel.pskSecurityAudit.auditTasks.collectAsStateWithLifecycle()
     val auditConfig by viewModel.pskSecurityAudit.config.collectAsStateWithLifecycle()
-    val wpsAuditConfig by viewModel.pskSecurityAudit.wpsConfig.collectAsStateWithLifecycle()
     val logPanel by viewModel.pskSecurityAudit.logPanelConfig.collectAsStateWithLifecycle()
 
     var pendingMonitorExport by remember { mutableStateOf<MonitorPcapExportResult?>(null) }
@@ -98,7 +97,6 @@ fun ListScreen(
         submode = submode,
         auditTasks = auditTasks,
         auditConfig = auditConfig,
-        wpsAuditConfig = wpsAuditConfig,
         logPanel = logPanel,
         runningWpsPbcTask = taskState.tasks.values.map { it.snapshot }.filter {
             it.state == TaskExecutionState.RUNNING && it.request.payload is TaskRequestPayload.WpsPbc
@@ -169,8 +167,8 @@ fun ListScreen(
             override fun auditStopDictionaryNetwork(ssid: String) =
                 viewModel.pskSecurityAudit.stopDictionaryNetwork(ssid)
 
-            override fun auditSetDetailedLogging(kind: AuditRecordKind, enabled: Boolean) =
-                viewModel.pskSecurityAudit.setDetailedLogging(kind, enabled)
+            override fun auditSetDetailedLogging(enabled: Boolean) =
+                viewModel.pskSecurityAudit.setDetailedLogging(enabled)
 
             override fun auditChangeLogPanel(config: AuditLogPanelConfig) =
                 viewModel.pskSecurityAudit.changeLogPanel(config)

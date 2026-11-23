@@ -71,12 +71,9 @@ private fun RecipeSlot(type: FlowType?, modifier: Modifier, emptyLabel: String, 
     val shape = RoundedCornerShape(8.dp)
     val icon = when (type) {
         FlowType.INTERFACE -> Icons.Rounded.Memory
-        FlowType.ANDROID -> Icons.Rounded.Android
-        FlowType.MANAGER -> Icons.Rounded.DeviceHub
         FlowType.MANAGED -> Icons.Rounded.Wifi
         FlowType.MONITOR -> Icons.Rounded.SettingsInputAntenna
         FlowType.SCAN -> Icons.Rounded.Radar
-        FlowType.NETWORK_DATA -> Icons.Rounded.Storage
         null -> Icons.Rounded.Remove
     }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {

@@ -24,7 +24,7 @@ import kotlinx.parcelize.Parcelize
  * UI 的配置和展示状态不属于任务。
  * 系统测试按旧版更新配置；空密码使用已有配置。每轮断开并保留配置，下一轮继续更新。
  * 单条记录停止、字典耗尽或执行异常后遗忘配置；成功的网络保留配置。不备份或恢复原密码。
- * 网卡方式独立控制脚本终端及清理，不修改 Android 保存配置，不复用普通连通性测试任务。
+ * 网卡方式与普通连接共用MANAGED线路和网卡控制器常驻会话，不修改Android保存配置。
  */
 enum class PskSecurityAuditConnectionMethod { SYSTEM, NETWORK_CARD }
 
@@ -54,9 +54,11 @@ data class PskSecurityAuditConfig(
     val macChangeThreshold: Int = 1,
     /**
      * 网卡多选（实验性），仅网卡连接方式使用。空列表表示暂停分配，已有记录保持排队。
-     * 每张选中且可用的网卡一次只跑一个密码；仅wlan0会话暂停系统supplicant。
+     * 每条选中且可用的MANAGED输入一次只跑一个密码。
      */
     val selectedInterfaces: List<String> = listOf("wlan0"),
+    /** 未选中的MANAGED来源。空列表表示全部选中，后续新增来源也会自动选中。 */
+    val managedSourceBlacklist: List<String> = emptyList(),
     val detailedLogging: Boolean = false,
 ) : Parcelable
 

@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit
 
 internal class WorldCapturePool(
     private val router: WorldRouter,
+    private val monitors: WorldMonitorConnections,
     private val terminalManager: TerminalManager,
     private val savedNetworks: () -> List<WifiConfiguration>,
     private val reportError: (String, Throwable) -> Unit,
@@ -18,16 +19,14 @@ internal class WorldCapturePool(
         Thread(task, "world-capture-close").apply { isDaemon = true }
     }
     private val recorders = mutableMapOf<Long, WorldCaptureRecorder>()
-    private val radios = mutableMapOf<MonitorSource, WorldMonitorRadio>()
-    private val scans = mutableMapOf<Long, Set<MonitorSource>>()
+    private val scans = mutableSetOf<Long>()
     private var lastRevision = -1L
-    private val streams = mutableMapOf<MonitorSource, WorldMonitorStream>()
-    private val sourceErrors = mutableMapOf<MonitorSource, String>()
-    private val retryAt = mutableMapOf<MonitorSource, Long>()
-    private val failedLocks = mutableSetOf<Long>()
+    private val streams = mutableMapOf<MonitorRoute, AutoCloseable>()
+    private val sourceErrors = mutableMapOf<MonitorRoute, String>()
+    private val retryAt = mutableMapOf<MonitorRoute, Long>()
     private val fileErrors = mutableMapOf<Long, String>()
     private data class Subscription(val module: Long, val input: MonitorInput)
-    private var subscriptions = emptyMap<MonitorSource, List<Subscription>>()
+    private var subscriptions = emptyMap<MonitorRoute, List<Subscription>>()
     private var available = true
     private val lock = Any()
 
@@ -38,15 +37,11 @@ internal class WorldCapturePool(
     fun setContainerAvailable(value: Boolean) = synchronized(lock) {
         available = value
         if (!value) {
-            radios.values.forEach { it.close() }
-            radios.clear()
-            scans.keys.forEach { router.setLock(router.id, it, false) }
             scans.clear()
             pump()
             streams.keys.toList().forEach(::closeStream)
             recorders.keys.toList().forEach { id ->
                 dispose(id)
-                router.setLock(router.id, id, false)
             }
             subscriptions = emptyMap()
             finalizers.submit {}.get()
@@ -67,32 +62,25 @@ internal class WorldCapturePool(
             putAll(fileErrors)
             for ((module, recorder) in recorders) recorder.analysisError?.let { put(module, it) }
             for ((source, targets) in subscriptions) {
-                val message = sourceErrors[source] ?: radios[source]?.error ?: continue
+                val message = sourceErrors[source] ?: runCatching { monitors.state(source).error }.getOrNull() ?: continue
                 targets.forEach { putIfAbsent(it.module, it.input.label + "，" + message) }
             }
-            for ((module, sources) in scans) {
-                for (source in sources) radios[source]?.error?.let { putIfAbsent(module, it) }
+            for (module in scans) {
+                router.captureInputs(router.id, module).forEach { input ->
+                    runCatching { monitors.state(input.route).error }.getOrNull()?.let { putIfAbsent(module, it) }
+                }
             }
         }
         router.captureFailures(failures)
         if (!available) return@synchronized
-        if (recorders.isEmpty() && streams.isEmpty() && radios.isEmpty()) return@synchronized
+        if (recorders.isEmpty() && streams.isEmpty() && scans.isEmpty()) return@synchronized
         for ((id, recorder) in recorders) {
             try { recorder.settleClear() } catch (error: Exception) { writeFailed(id, error) }
         }
         val world = router.snapshot()
-        for (id in failedLocks) {
-            if (world.modules.any { it.id == id } && id !in scans) router.setLock(world.worldId, id, false)
-        }
-        failedLocks.clear()
-        for (source in radios.keys.toList()) {
-            if (!router.validMonitorSource(source)) radios.remove(source)?.close()
-        }
-        for ((module, sources) in scans.toMap()) {
-            if (sources.none { radios[it]?.scanning == true }) {
-                scans.remove(module)
-                if (recorders[module]?.recording != true && world.modules.any { it.id == module }) router.setLock(world.worldId, module, false)
-            }
+        for (module in scans.toList()) {
+            val inputs = runCatching { router.captureInputs(world.worldId, module) }.getOrElse { emptyList() }
+            if (inputs.none { runCatching { monitors.state(it.route).scanning }.getOrDefault(false) }) scans.remove(module)
         }
         val ids = world.modules.filter { it.recipe == WorldRecipe.CAPTURE }.mapTo(hashSetOf()) { it.id }
         // 交付已收到的旧路径数据，再整体替换订阅。下一批帧只经过新的线路。
@@ -102,9 +90,8 @@ internal class WorldCapturePool(
         if (lastRevision == revision && retryAt.isEmpty()) return@synchronized
         lastRevision = revision
         val desired = recorders.filterValues { it.recording }.flatMap { (module, _) ->
-            router.setLock(world.worldId, module, true)
             router.captureInputs(world.worldId, module).map { Subscription(module, it) }
-        }.groupBy { it.input.source }
+        }.groupBy { it.input.route }
         subscriptions = desired
         (streams.keys - desired.keys).forEach(::closeStream)
         retryAt.keys.retainAll(desired.keys)
@@ -113,7 +100,17 @@ internal class WorldCapturePool(
         for (source in desired.keys) {
             if (source in streams || (retryAt[source] ?: 0L) > now) continue
             try {
-                streams[source] = WorldMonitorStream.open(terminalManager, source.interfaceName)
+                streams[source] = monitors.subscribe(source, object : WorldMonitorConnections.Sink {
+                    override fun frame(header: ByteArray, bytes: ByteArray, offset: Int, length: Int) {
+                        synchronized(lock) {
+                            for (target in subscriptions[source].orEmpty()) {
+                                val recorder = recorders[target.module]?.takeIf { it.recording } ?: continue
+                                try { recorder.acceptFrame(header, bytes, offset, length) }
+                                catch (error: Exception) { writeFailed(target.module, error) }
+                            }
+                        }
+                    }
+                })
                 sourceErrors.remove(source)
                 retryAt.remove(source)
             } catch (error: Exception) {
@@ -121,10 +118,9 @@ internal class WorldCapturePool(
                 retryAt[source] = now + 3000
             }
         }
-        for ((source, radio) in radios) radio.setReceiving(source in streams)
     }
 
-    private fun closeStream(source: MonitorSource) {
+    private fun closeStream(source: MonitorRoute) {
         try { streams.remove(source)?.close() } catch (error: Exception) { reportError("关闭监听流", error) }
     }
 
@@ -132,30 +128,10 @@ internal class WorldCapturePool(
         lastRevision = -1
         fileErrors[module] = error.message ?: "录制写入失败"
         runCatching { recorders[module]?.stop() }
-        failedLocks.add(module)
         reportError("录制写入失败", error)
     }
 
     private fun pump() {
-        if (streams.isEmpty()) return
-        val alive = terminalManager.aliveSnapshot().terminalIds
-        for ((source, stream) in streams.toMap()) {
-            val targets = subscriptions[source].orEmpty()
-            try {
-                stream.drain { header, bytes, offset, length ->
-                    for (target in targets) {
-                        val recorder = recorders[target.module]?.takeIf { it.recording } ?: continue
-                        try { recorder.acceptFrame(header, bytes, offset, length) }
-                        catch (error: Exception) { writeFailed(target.module, error) }
-                    }
-                }
-                check(stream.terminal in alive) { "采集进程已退出" }
-            } catch (error: Exception) {
-                closeStream(source)
-                sourceErrors[source] = error.message ?: "读取监听源失败"
-                retryAt[source] = android.os.SystemClock.elapsedRealtime() + 3000
-            }
-        }
         for ((module, recorder) in recorders) {
             try { recorder.flush() } catch (error: Exception) { writeFailed(module, error) }
         }
@@ -168,7 +144,6 @@ internal class WorldCapturePool(
             check(available) { "容器维护中" }
             val recorder = recorders.getOrPut(id) { WorldCaptureRecorder(id, terminalManager, savedNetworks, reportError) }
             recorder.start()
-            failedLocks.remove(id)
             fileErrors.remove(id)
         } else {
             pump()
@@ -192,28 +167,20 @@ internal class WorldCapturePool(
         val inputs = router.captureInputs(worldId, module)
         if (action == WorldAction.MONITOR_SCAN) {
             require(inputs.isNotEmpty()) { "没有有效监听输入" }
-            router.setLock(worldId, module, true)
-            val sources = router.captureInputs(worldId, module).map { it.source }.toSet()
-            scans[module] = sources
+            scans.add(module)
             var failure: Exception? = null
-            for (source in sources) {
-                try { radio(source).scan() } catch (error: Exception) { failure = error }
+            for (input in inputs) {
+                try { monitors.command(input.route, WorldAction.MONITOR_SCAN) } catch (error: Exception) { failure = error }
             }
             failure?.let { throw it }
         } else {
-            val source = inputs.firstOrNull { it.label == label }?.source ?: error("该监听输入已失效")
-            val radio = radio(source)
+            val route = inputs.firstOrNull { it.label == label }?.route ?: error("该监听输入已失效")
             when (action) {
-                WorldAction.MONITOR_CHANNELS -> radio.initialize()
-                WorldAction.MONITOR_HOP -> radio.configure(if (argument == "false") MonitorCapturePlan.Stopped else MonitorCapturePlan.Hopping)
-                WorldAction.MONITOR_FREQUENCY -> radio.configure(MonitorCapturePlan.Fixed(argument.toInt()))
+                WorldAction.MONITOR_CHANNELS, WorldAction.MONITOR_HOP, WorldAction.MONITOR_FREQUENCY ->
+                    monitors.command(route, action, argument)
                 else -> error("未知信道操作")
             }
         }
-    }
-
-    private fun radio(source: MonitorSource): WorldMonitorRadio = radios.getOrPut(source) {
-        WorldMonitorRadio(terminalManager, source).also { it.setReceiving(source in streams) }
     }
 
     fun recording(module: Long) = synchronized(lock) { recorders[module]?.recording == true }
@@ -231,20 +198,21 @@ internal class WorldCapturePool(
             clearProgress = recorder?.clearProgress(),
             bytes = recorder?.bytes() ?: 0L,
             sources = names.map { it.label },
-            activeSources = names.filter { recorder?.recording == true && it.source in streams }.map { it.label },
+            activeSources = names.filter { recorder?.recording == true && it.route in streams }.map { it.label },
             errors = buildMap {
                 fileErrors[id]?.let { put("录制", it) }
                 recorder?.analysisError?.let { put("解析", it) }
-                for (input in names) (sourceErrors[input.source] ?: radios[input.source]?.error)?.let { put(input.label, it) }
+                for (input in names) (sourceErrors[input.route] ?: runCatching { monitors.state(input.route).error }.getOrNull())
+                    ?.let { put(input.label, it) }
             },
             communicationSession = range?.sessionGeneration ?: 0L,
             latestCommunicationId = range?.latestId ?: 0L,
             accessPoints = emptyList(),
-            channels = names.associate { it.label to radios[it.source]?.channels.orEmpty() },
-            frequencies = names.mapNotNull { i -> radios[i.source]?.frequency?.let { i.label to it } }.toMap(),
-            hopping = names.filter { radios[it.source]?.hopping == true }.map { it.label },
-            scanning = names.any { radios[it.source]?.scanning == true },
-            networks = names.flatMap { radios[it.source]?.networks().orEmpty() }
+            channels = names.associate { it.label to runCatching { monitors.state(it.route).channels }.getOrDefault(emptyList()) },
+            frequencies = names.mapNotNull { i -> runCatching { monitors.state(i.route).frequency }.getOrNull()?.let { i.label to it } }.toMap(),
+            hopping = names.filter { runCatching { monitors.state(it.route).hopping }.getOrDefault(false) }.map { it.label },
+            scanning = names.any { runCatching { monitors.state(it.route).scanning }.getOrDefault(false) },
+            networks = names.flatMap { runCatching { monitors.state(it.route).networks }.getOrDefault(emptyList()) }
                 .groupBy { it.bssid to it.frequency }.values.map { rows -> rows.maxBy { it.level } },
         )
     }
@@ -286,8 +254,6 @@ internal class WorldCapturePool(
         executor.shutdownNow()
         synchronized(lock) {
             pump()
-            radios.values.forEach { it.close() }
-            radios.clear()
             streams.keys.toList().forEach(::closeStream)
             recorders.keys.toList().forEach(::dispose)
         }

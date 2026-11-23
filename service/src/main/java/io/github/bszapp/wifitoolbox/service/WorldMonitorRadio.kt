@@ -7,7 +7,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
 /** 绑定单个转换器。下游可发起信道设置与被动扫描，结果由同一转换器回传。 */
-internal class WorldMonitorRadio(terminals: TerminalManager, source: MonitorSource) : AutoCloseable {
+internal class WorldMonitorRadio(terminals: TerminalManager, interfaceName: String) : AutoCloseable {
     @Volatile var error: String? = null
         private set
     @Volatile var scanning = false
@@ -18,7 +18,7 @@ internal class WorldMonitorRadio(terminals: TerminalManager, source: MonitorSour
     private val scanner = MonitorWifiScanner(terminals, onHoppingFailed = {
         error = it.message
         plan = MonitorCapturePlan.Stopped
-    }, onChannelChanged = {}, interfaceName = source.interfaceName)
+    }, onChannelChanged = {}, interfaceName = interfaceName)
 
     val hopping get() = plan == MonitorCapturePlan.Hopping
     val channels get() = scanner.availableChannels()

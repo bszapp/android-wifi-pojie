@@ -9,7 +9,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
 
-/** 一个有订阅者的monitor转换器持有一条采集流。PCAP记录头和帧在进程内直接交给各输入线。 */
+/** 网卡控制器的monitor配方在有订阅者时持有一条采集流。PCAP记录头和帧在进程内直接交给各输入线。 */
 internal class WorldMonitorStream private constructor(
     private val terminals: TerminalManager,
     private val pipe: File,

@@ -4,10 +4,13 @@ import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -26,6 +29,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -50,6 +54,7 @@ internal fun <T> RawLogView(
     modifier: Modifier = Modifier.fillMaxSize(),
     fontSizeSp: Float? = null,
     onFontSizeChanged: (Float) -> Unit = {},
+    showLineNumbers: Boolean = false,
 ) {
     var fontSize by remember { mutableFloatStateOf(fontSizeSp ?: 13f) }
     val configuredFontSize by rememberUpdatedState(fontSizeSp)
@@ -98,15 +103,27 @@ internal fun <T> RawLogView(
         overscrollEffect = null,
     ) {
         items(count = entries.size) { index ->
-            Text(
-                text = text(entries[index]),
-                fontFamily = FontFamily.Monospace,
-                fontSize = fontSize.sp,
-                softWrap = softWrap,
-                maxLines = if (softWrap) Int.MAX_VALUE else 1,
-                color = MiuixTheme.colorScheme.onSurface,
-                style = MiuixTheme.textStyles.body2,
-            )
+            Row(if (softWrap) Modifier.fillMaxWidth() else Modifier) {
+                if (showLineNumbers) Text(
+                    text = (index + 1).toString(),
+                    modifier = Modifier.widthIn(min = 40.dp).padding(end = 8.dp),
+                    textAlign = TextAlign.End,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = fontSize.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    style = MiuixTheme.textStyles.body2,
+                )
+                Text(
+                    text = text(entries[index]),
+                    modifier = if (softWrap) Modifier.weight(1f) else Modifier,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = fontSize.sp,
+                    softWrap = softWrap,
+                    maxLines = if (softWrap) Int.MAX_VALUE else 1,
+                    color = MiuixTheme.colorScheme.onSurface,
+                    style = MiuixTheme.textStyles.body2,
+                )
+            }
         }
         item { Spacer(Modifier.height(12.dp)) }
     }

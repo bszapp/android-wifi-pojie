@@ -4,31 +4,22 @@ import android.os.SystemClock
 import android.net.wifi.SupplicantState
 import io.github.bszapp.wifitoolbox.contract.task.*
 import io.github.bszapp.wifitoolbox.service.AndroidApi
-import io.github.bszapp.wifitoolbox.service.TerminalManager
+import io.github.bszapp.wifitoolbox.service.ManagedCardSessionSink
 import io.github.bszapp.wifitoolbox.service.wifilog.WifiLogAnalyzer
 import io.github.bszapp.wifitoolbox.service.wifilog.WifiLogEvent
 import io.github.bszapp.wifitoolbox.service.wifilog.WifiLogObservation
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /**
  * 弱密码检测专用单次执行器，移植旧版 ConnectWorker 的系统连接及结果判定。
  * 调度器在取得结果后调用 cleanConnection；只有网络移出队列才调用 forgetNetwork。
- * 网卡方式按网卡分执行器，每个执行器持有一个脚本 FIFO 会话，同一张网卡同一时刻只跑一次连接；
- * 系统方式共用 supplicant，始终串行。两个分支均不创建普通连通性测试任务。
+ * 这里只处理系统API连接；网卡脚本会话由网卡控制器持有。
  */
 internal class PskSecurityAuditConnectWorker(
     private val androidApi: AndroidApi,
     private val wifiLogAnalyzer: WifiLogAnalyzer,
-    private val terminalManager: TerminalManager,
-    private val managedLeaseProvider: (String) -> AutoCloseable,
 ) {
-    /**
-     * 每张网卡一个执行器，各持各的 Python/FIFO 会话；键为网卡名。
-     * 多线程下调度器保证同一网卡同一时刻只有一个任务在跑，因此懒创建是安全的。
-     */
-    private val networkCardWorkers = ConcurrentHashMap<String, PskSecurityAuditNetworkCardWorker>()
     private var systemAttempt: SystemAttempt? = null
     var rejectionDescription: String? = null
         private set
@@ -36,58 +27,15 @@ internal class PskSecurityAuditConnectWorker(
     fun performTaskLogic(
         ssid: String,
         password: String,
-        mac: String?,
-        config: PskSecurityAuditConfig,
-        interfaceName: String,
-        context: TaskContext,
+        config: ConnectWifiTaskConfig,
+        context: ManagedCardSessionSink,
         onSystemConfigurationPrepared: () -> Unit,
     ): ConnectionAttemptResult {
         rejectionDescription = null
-        return when (config.connectionMethod) {
-            PskSecurityAuditConnectionMethod.SYSTEM -> {
-                // 系统连接开始前结束可能仍存活的网卡脚本会话，确保其先恢复系统 supplicant。
-                closeNetworkCardSession(context)
-                performSystemConnection(ssid, password, config, context, onSystemConfigurationPrepared)
-            }
-            PskSecurityAuditConnectionMethod.NETWORK_CARD ->
-                networkCardWorker(interfaceName).performTaskLogic(ssid, password, mac, config, context)
-        }
+        return performSystemConnection(ssid, password, config, context, onSystemConfigurationPrepared)
     }
 
-    private fun networkCardWorker(interfaceName: String) =
-        networkCardWorkers.computeIfAbsent(interfaceName) {
-            PskSecurityAuditNetworkCardWorker(
-                terminalManager, androidApi::getDeviceName, it, managedLeaseProvider,
-            )
-        }
-
-    fun performPin(interfaceName: String, request: org.json.JSONObject, timeoutMillis: Long,
-        context: TaskContext, onProgress: (WpsHandshakeProgress) -> Unit): WpsFifoSession.Result =
-        networkCardWorker(interfaceName).performPin(request, timeoutMillis, context, onProgress)
-
-    /** 任务结束或切回系统连接方式时调用；必须等所有窗口的会话都收干净。 */
-    fun closeNetworkCardSession(context: TaskContext) {
-        closeUnusedNetworkCardSessions(emptySet(), context)
-    }
-
-    fun closeUnusedNetworkCardSessions(keep: Set<String>, context: TaskContext) {
-        val pending = networkCardWorkers.values.filter { it.interfaceName !in keep }
-        val failures = mutableListOf<Throwable>()
-        pending.forEach { card ->
-            runCatching { card.closeSession(context) }
-                .onSuccess { networkCardWorkers.remove(card.interfaceName, card) }.onFailure { error ->
-                context.log("关闭网卡会话失败：iface=${card.interfaceName} ${error.message ?: error.javaClass.name}")
-                failures += error
-            }
-        }
-        failures.firstOrNull()?.let { error ->
-            failures.drop(1).forEach(error::addSuppressed)
-            throw error
-        }
-    }
-
-    fun cleanConnection(method: PskSecurityAuditConnectionMethod, interfaceName: String, context: TaskContext) {
-        if (method == PskSecurityAuditConnectionMethod.SYSTEM) {
+    fun cleanConnection(context: ManagedCardSessionSink) {
             val attempt = systemAttempt ?: return
             // 停止指令只中断判定，实际断开确认仍须完成，才能交还连接执行权。
             var interrupted = Thread.interrupted()
@@ -96,23 +44,23 @@ internal class PskSecurityAuditConnectWorker(
                 val before = androidApi.readPskSecurityAuditConnectionState()
                 var sawActiveState = before.isConnecting()
                 androidApi.disconnectPskSecurityAuditNetwork()
-                context.log("断开请求已接受：networkId=${attempt.networkId}，等待实际断开")
+                context.userLog("断开请求已接受：networkId=${attempt.networkId}，等待实际断开")
                 val deadline = started + attempt.timeoutMillis
                 while (true) {
                     val signal = attempt.signals.poll()
                     if (signal != null && attempt.belongsToSubmission(signal)) {
                         // 本轮结果已经锁定，清理阶段的密码错误等日志仅记录原文。
-                        context.log("清理 WPA 原文：${signal.event.rawLine}")
+                        context.userLog("清理 WPA 原文：${signal.event.rawLine}")
                         if (signal.event is WifiLogEvent.Disconnected) attempt.disconnected = true
                     }
                     if (attempt.disconnected) {
-                        context.log("实际断开已确认：WPA 断开事件，耗时=${SystemClock.elapsedRealtime() - started}ms")
+                        context.userLog("实际断开已确认：WPA 断开事件，耗时=${SystemClock.elapsedRealtime() - started}ms")
                         return
                     }
                     val state = androidApi.readPskSecurityAuditConnectionState()
                     if (state.isConnecting()) sawActiveState = true
                     if (state.isDisconnected() && (sawActiveState || !attempt.linkObserved)) {
-                        context.log("实际断开已确认：supplicantState=$state，耗时=${SystemClock.elapsedRealtime() - started}ms")
+                        context.userLog("实际断开已确认：supplicantState=$state，耗时=${SystemClock.elapsedRealtime() - started}ms")
                         return
                     }
                     val remaining = deadline - SystemClock.elapsedRealtime()
@@ -120,7 +68,7 @@ internal class PskSecurityAuditConnectWorker(
                     try {
                         attempt.signals.poll(remaining.coerceAtMost(20L), TimeUnit.MILLISECONDS)?.let {
                             if (attempt.belongsToSubmission(it)) {
-                                context.log("清理 WPA 原文：${it.event.rawLine}")
+                                context.userLog("清理 WPA 原文：${it.event.rawLine}")
                                 if (it.event is WifiLogEvent.Disconnected) attempt.disconnected = true
                             }
                         }
@@ -133,11 +81,12 @@ internal class PskSecurityAuditConnectWorker(
                 systemAttempt = null
                 if (interrupted) Thread.currentThread().interrupt()
             }
-        }
-        if (method == PskSecurityAuditConnectionMethod.NETWORK_CARD) {
-            // 完成或撤销本轮连接后仍保留脚本会话，直到任务生命周期结束。
-            networkCardWorker(interfaceName).cleanConnection(context)
-        }
+    }
+
+    fun retainConnection() {
+        val attempt = systemAttempt ?: return
+        attempt.subscription.close()
+        systemAttempt = null
     }
 
     fun forgetNetwork(ssid: String): Boolean = androidApi.forgetPskSecurityAuditNetwork(ssid)
@@ -147,17 +96,17 @@ internal class PskSecurityAuditConnectWorker(
     private fun performSystemConnection(
         ssid: String,
         password: String,
-        config: PskSecurityAuditConfig,
-        context: TaskContext,
+        config: ConnectWifiTaskConfig,
+        context: ManagedCardSessionSink,
         onSystemConfigurationPrepared: () -> Unit,
     ): ConnectionAttemptResult {
         context.ensureRunning()
         check(systemAttempt == null) { "上一轮连接尚未清理" }
-        val attempt = SystemAttempt(ssid, config.connection.timeoutMillis)
+        val attempt = SystemAttempt(ssid, config.timeoutMillis)
         attempt.subscription = wifiLogAnalyzer.subscribeAttempt { attempt.signals.offer(it) }
         systemAttempt = attempt
-        context.updateProgress(TaskProgress.ConnectWifi(ConnectWifiStage.ROUTER_COMMUNICATION))
-        context.log("进入阶段：与路由器建立通信")
+        context.progress(TaskProgress.ConnectWifi(ConnectWifiStage.ROUTER_COMMUNICATION))
+        context.userLog("进入阶段：与路由器建立通信")
         val apiStarted = SystemClock.elapsedRealtime()
         val submission = androidApi.connectPskSecurityAuditNetwork(ssid, password) { networkId ->
             onSystemConfigurationPrepared()
@@ -167,15 +116,15 @@ internal class PskSecurityAuditConnectWorker(
             attempt.submittedAtMillis = System.currentTimeMillis()
             attempt.submittedAtElapsed = SystemClock.elapsedRealtime()
         }
-        context.log("连接请求返回：networkId=${submission.networkId} accepted=${submission.accepted} " +
+        context.userLog("连接请求返回：networkId=${submission.networkId} accepted=${submission.accepted} " +
             "apiElapsed=${SystemClock.elapsedRealtime() - apiStarted}ms，单次结束保留配置")
         if (!submission.accepted) {
             rejectionDescription = "系统未接受连接请求"
-            context.log("连接请求未被接受，按现有重试规则处理，不等待握手超时")
+            context.userLog("连接请求未被接受，按现有重试规则处理，不等待握手超时")
             return ConnectionAttemptResult.REJECTED
         }
         // 保留原先 API 返回后启动总超时的规则。
-        val timeoutMillis = (context.auditConfiguration?.invoke() ?: config).connection.timeoutMillis
+        val timeoutMillis = (context.connectionConfig?.invoke() ?: config).timeoutMillis
         attempt.timeoutMillis = timeoutMillis
         val deadline = SystemClock.elapsedRealtime() + timeoutMillis
         var handshakeStarted: Long? = null
@@ -183,7 +132,7 @@ internal class PskSecurityAuditConnectWorker(
         var associationId: Long? = null
         while (true) {
             context.ensureRunning()
-            val flags = (context.auditConfiguration?.invoke() ?: config).connection.failureFlags
+            val flags = (context.connectionConfig?.invoke() ?: config).failureFlags
             val handshakeDeadline = handshakeStarted?.let { start ->
                 flags.handshakeTimeout?.let { start + it.handshakeStepTimeoutMillis }
             }
@@ -199,10 +148,10 @@ internal class PskSecurityAuditConnectWorker(
                 val current = SystemClock.elapsedRealtime()
                 if (current >= nextDeadline) {
                     if (handshakeDeadline != null && handshakeDeadline <= deadline) {
-                        context.log("连接失败：握手超时，用时=${flags.handshakeTimeout!!.handshakeStepTimeoutMillis}ms")
+                        context.userLog("连接失败：握手超时，用时=${flags.handshakeTimeout!!.handshakeStepTimeoutMillis}ms")
                         return ConnectionAttemptResult.FAILED
                     }
-                    context.log("连接超时：${timeoutMillis}ms；" +
+                    context.userLog("连接超时：${timeoutMillis}ms；" +
                         if (associationId == null) "未观察到本轮关联开始" else "未观察到本轮连接结果")
                     return ConnectionAttemptResult.TIMEOUT
                 }
@@ -272,11 +221,11 @@ internal class PskSecurityAuditConnectWorker(
                 }
             }
             // 先完成判定，再写日志及发布进度；日志 ID 去重不合并真实的 M2 重试。
-            context.log("WPA 原文：${event.rawLine}")
-            message?.let(context::log)
+            context.userLog("WPA 原文：${event.rawLine}")
+            message?.let(context::userLog)
             nextStage?.let { stage(context, it) }
             if (result != null) {
-                context.log("判定=$result logId=${signal.logId} " +
+                context.userLog("判定=$result logId=${signal.logId} " +
                     "sourceToReceive=${signal.receivedAtElapsed - sourceAt}ms " +
                     "receiveToDecision=${decisionAt - signal.receivedAtElapsed}ms")
                 return result
@@ -284,9 +233,9 @@ internal class PskSecurityAuditConnectWorker(
         }
     }
 
-    private fun stage(context: TaskContext, stage: ConnectWifiStage) {
-        context.updateProgress(TaskProgress.ConnectWifi(stage))
-        context.log("进入阶段：WPA 握手 ${when (stage) {
+    private fun stage(context: ManagedCardSessionSink, stage: ConnectWifiStage) {
+        context.progress(TaskProgress.ConnectWifi(stage))
+        context.userLog("进入阶段：WPA 握手 ${when (stage) {
             ConnectWifiStage.WPA_HANDSHAKE_1_OF_4 -> "1/4"
             ConnectWifiStage.WPA_HANDSHAKE_2_OF_4 -> "2/4"
             ConnectWifiStage.WPA_HANDSHAKE_3_OF_4 -> "3/4"

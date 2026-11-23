@@ -30,6 +30,13 @@ internal class WorldModuleTasks(private val log: (Long, String) -> Unit) {
         log(task.id, stage)
     }
 
+    @Synchronized fun setStage(slot: WorldTaskSlot, stage: String) {
+        val id = runningTaskId ?: return
+        val task = records[id] ?: return
+        if (task.slot != slot || task.phase != WorldTaskPhase.RUNNING || task.stage == stage) return
+        records[id] = task.copy(stage = stage.take(512))
+    }
+
     @Synchronized fun updateWps(slot: WorldTaskSlot, wps: WorldWpsState, stage: String? = null) {
         val id = runningTaskId ?: return
         val task = records[id] ?: return

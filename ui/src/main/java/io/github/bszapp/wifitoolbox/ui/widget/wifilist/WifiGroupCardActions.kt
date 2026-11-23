@@ -42,6 +42,7 @@ fun WifiGroupCardActions(
     auditStopAll: Boolean = false,
     monitorMode: Boolean = false,
     onConnect: () -> Unit = {},
+    onAppendConnection: (() -> Unit)? = null,
     onDisconnect: () -> Unit = {},
     onOpenDetail: () -> Unit = {},
     allowWpsPin: Boolean = false,
@@ -78,6 +79,16 @@ fun WifiGroupCardActions(
                             onCheckedChange = {
                                 menuExpanded = false
                                 onWpsPin()
+                            },
+                        )
+                    )
+                    if (isConnected && onAppendConnection != null) add(
+                        MenuItemConfig(
+                            title = "追加连接",
+                            icon = Icons.Outlined.Link,
+                            onCheckedChange = {
+                                menuExpanded = false
+                                onAppendConnection()
                             },
                         )
                     )

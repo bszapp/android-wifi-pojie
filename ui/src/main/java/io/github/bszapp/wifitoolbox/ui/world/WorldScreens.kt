@@ -47,6 +47,7 @@ import io.github.bszapp.wifitoolbox.contract.world.*
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.RunningTaskCard
 import io.github.bszapp.wifitoolbox.ui.component.RandomMacButton
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import top.yukonga.miuix.kmp.basic.TabRow
@@ -80,6 +81,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -96,6 +98,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.RadioButton
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
@@ -314,9 +317,11 @@ private fun WorldAuditPanel(
     }
     val scanResults = remember { kotlinx.coroutines.flow.MutableStateFlow<List<android.net.wifi.ScanResult>>(emptyList()) }
     val savedNetworks = remember { kotlinx.coroutines.flow.MutableStateFlow<SavedWifiList?>(null) }
-    val interfaces = remember { kotlinx.coroutines.flow.MutableStateFlow<List<String>>(emptyList()) }
+    val managedSources = remember {
+        kotlinx.coroutines.flow.MutableStateFlow<List<String>>(emptyList())
+    }
     val model = remember(taskController, world.worldId, module.id) {
-        PskSecurityAuditUiState(application, taskController, scanResults, savedNetworks, interfaces, scope)
+        PskSecurityAuditUiState(application, taskController, scanResults, savedNetworks, managedSources, scope)
     }
     var scan by remember { mutableStateOf<WorldScan?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -325,14 +330,14 @@ private fun WorldAuditPanel(
     val auditTasks by model.auditTasks.collectAsStateWithLifecycle()
     val history by model.history.collectAsStateWithLifecycle()
     val auditConfig by model.config.collectAsStateWithLifecycle()
-    val wpsConfig by model.wpsConfig.collectAsStateWithLifecycle()
     val logPanel by model.logPanelConfig.collectAsStateWithLifecycle()
     var showTask by rememberSaveable { mutableStateOf(false) }
+    var displayedTaskId by rememberSaveable { mutableStateOf<Long?>(null) }
 
     suspend fun readState() {
         scan = controller.scanState(world.worldId, module.id)
         scanResults.value = scan?.results.orEmpty().map(WorldNetwork::asScanResult)
-        interfaces.value = listOfNotNull(scan?.wpsSourceName)
+        managedSources.value = scan?.auditManagedSources.orEmpty()
         savedNetworks.value = SavedWifiList(controller.savedNetworks().mapNotNull { it.configuration })
         error = null
     }
@@ -367,7 +372,10 @@ private fun WorldAuditPanel(
                 name: String?, config: ConnectWifiTaskConfig) = kotlin.error("漏洞检测页不提供连接任务")
             override fun confirmSavedConfigurationConnectivityTest(sheetInstanceId: String, ssid: String,
                 password: String, config: ConnectWifiTaskConfig) = Unit
-            override fun displayTask(taskId: Long) { showTask = true }
+            override fun displayTask(taskId: Long) {
+                displayedTaskId = taskId
+                showTask = true
+            }
             override fun consumeWifiQrNetwork() = Unit
             override fun consumeConnectWifiSheetCloseRequest(requestId: Long) = Unit
             override fun auditOpenNetwork(ssid: String, saved: Boolean, append: Boolean) =
@@ -391,6 +399,12 @@ private fun WorldAuditPanel(
     }
 
     val runningTask = taskState.currentTaskId?.let(taskState.tasks::get)
+    val latestTask = taskState.tasks.values.maxByOrNull { it.snapshot.taskId }
+    LaunchedEffect(taskState.currentTaskId, taskState.tasks.keys) {
+        if (taskState.currentTaskId != null) displayedTaskId = taskState.currentTaskId
+        else if (displayedTaskId !in taskState.tasks) displayedTaskId = latestTask?.snapshot?.taskId
+    }
+    val displayedTask = displayedTaskId?.let(taskState.tasks::get) ?: latestTask
     WorldFeatureLayout(module.title(), bottom, navigation, actions = {
         WorldToolbarButton(ListToolbarAction.HISTORY, true) { navigator.push(Route.PskSecurityAuditHistory) }
         WorldToolbarButton(ListToolbarAction.REFRESH,
@@ -398,7 +412,10 @@ private fun WorldAuditPanel(
     }, refreshing = scan?.scanning == true, refresh = ::refresh, floating = {
         Column(Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = bottom + 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.End) {
-            if (runningTask != null) AuditTaskFab(running = true) { showTask = true }
+            if (displayedTask != null) AuditTaskFab(running = runningTask != null) {
+                displayedTaskId = runningTask?.snapshot?.taskId ?: latestTask?.snapshot?.taskId
+                showTask = true
+            }
             FloatingActionButton(onClick = { model.configure(NormalWifiSubmode.SECURITY_AUDIT) }) {
                 Icon(Icons.Rounded.Tune, "编辑检测运行行为", tint = MiuixTheme.colorScheme.onPrimary)
             }
@@ -414,7 +431,7 @@ private fun WorldAuditPanel(
                 auditBatch = auditBatch,
                 auditTasks = auditTasks,
                 auditHistory = history,
-                displayedTask = runningTask,
+                displayedTask = displayedTask,
             ),
             actions = actions,
             modifier = modifier,
@@ -424,17 +441,18 @@ private fun WorldAuditPanel(
     }
     PskSecurityAuditSheets(model)
     WpsAuditSheets(model)
-    if (showTask && runningTask != null) PskSecurityAuditTaskSheet(
-        task = runningTask,
+    if (showTask && displayedTask != null) PskSecurityAuditTaskSheet(
+        task = displayedTask,
         config = auditConfig,
         logPanel = logPanel,
         onLogPanelChanged = model::changeLogPanel,
-        onStop = { taskState.currentTaskId?.let(taskController::stopTask) },
+        onStop = {
+            displayedTask.snapshot.takeIf { it.state == TaskExecutionState.RUNNING }
+                ?.taskId?.let(taskController::stopTask)
+        },
         onDismiss = { showTask = false },
-        onDetailedLoggingChanged = { model.setDetailedLogging(AuditRecordKind.DICTIONARY, it) },
-        pinDetailedLogging = wpsConfig.detailedLogging,
-        onPinDetailedLoggingChanged = { model.setDetailedLogging(AuditRecordKind.WPS, it) },
-        onClearLogPanel = { model.clearLogPanel(runningTask.snapshot.taskId) },
+        onDetailedLoggingChanged = model::setDetailedLogging,
+        onClearLogPanel = { model.clearLogPanel(displayedTask.snapshot.taskId) },
     )
     commands.FailureDialog()
 }
@@ -461,9 +479,27 @@ private fun WorldFunctionPanel(
     var form by remember { mutableStateOf<ConnectWifiSheetContent?>(null) }
     var localMac by remember(form) { mutableStateOf("") }
     val controls = scan?.controls.orEmpty()
+    val managedInputs = scan?.managedInputs.orEmpty()
+    val connectionInputs = managedInputs.filter {
+        it.available && (WorldAction.CONNECT in it.controls || WorldAction.CONNECT_SAVED in it.controls)
+    }
+    val wpsInputs = managedInputs.filter { it.available && it.supportsWps }
     val canWps = module.kind == ModuleKind.CONNECTION && module.recipe == WorldRecipe.CONNECT &&
-        scan?.wpsSourceName != null && WorldAction.WPS_PIN in controls && WorldAction.WPS_PBC in controls
-    val managerRoute = scan?.localMacSupported == true
+        wpsInputs.isNotEmpty()
+    var selectedConnectionInputId by remember(module.id) { mutableStateOf<Long?>(null) }
+    var selectedWpsInputId by remember(module.id) { mutableStateOf<Long?>(null) }
+    val selectedConnectionInput = connectionInputs.firstOrNull { it.inputId == selectedConnectionInputId }
+    val selectedWpsInput = wpsInputs.firstOrNull { it.inputId == selectedWpsInputId }
+    LaunchedEffect(connectionInputs.map { it.inputId }) {
+        if (selectedConnectionInputId !in connectionInputs.map { it.inputId }) {
+            selectedConnectionInputId = connectionInputs.firstOrNull()?.inputId
+        }
+    }
+    LaunchedEffect(wpsInputs.map { it.inputId }) {
+        if (selectedWpsInputId !in wpsInputs.map { it.inputId }) {
+            selectedWpsInputId = wpsInputs.firstOrNull()?.inputId
+        }
+    }
     var showWpsPbcInput by remember { mutableStateOf(false) }
     var pinTarget by remember { mutableStateOf<WorldNetwork?>(null) }
     var manual by remember { mutableStateOf(false) }
@@ -565,30 +601,53 @@ private fun WorldFunctionPanel(
             taskPanel.endStartWatch()
         }
     }
+    fun chooseConnectionInput(ssid: String, append: Boolean = false) {
+        val normalized = ssid.removeSurrounding("\"")
+        val candidates = if (append) connectionInputs.filter {
+            it.connectedName?.removeSurrounding("\"") != normalized
+        } else connectionInputs
+        selectedConnectionInputId = candidates.firstOrNull { it.connectedName.isNullOrBlank() }?.inputId
+            ?: candidates.firstOrNull { it.connectedName?.removeSurrounding("\"") != normalized }?.inputId
+            ?: candidates.firstOrNull()?.inputId
+    }
     fun submit(input: WorldConnectionStart) = commands.run {
+        val selected = connectionInputs.firstOrNull { it.inputId == input.managedInputId }
+            ?: error("请选择可用的MANAGED输入")
         if (input.action in setOf(WorldAction.TEST_CONNECTION, WorldAction.CONNECT) &&
-            WorldAction.CONNECT_REPLACE in controls && controller.savedNetworks().any { it.name == input.ssid }) {
+            WorldAction.CONNECT_REPLACE in selected.controls && controller.savedNetworks().any { it.name == input.ssid }) {
             replacement = input
             form = null
         } else start(input)
     }
     fun submitWps(input: WorldWpsStart) = commands.run { startWps(input) }
     fun networkForm(name: String, password: String = "") = ConnectWifiSheetContent.Network(name,
-        saved.any { it.name == name }, initialPassword = password, routed = true, savesOnConnect = WorldAction.CONNECT_REPLACE in controls,
+        saved.any { it.name == name }, initialPassword = password, routed = true,
         savedIds = if (WorldAction.CONNECT_SAVED in controls) saved.filter { it.name == name }.map { it.id } else emptyList())
     fun savedForm(id: Int) {
-        saved.find { it.id == id }?.let { form = ConnectWifiSheetContent.Configuration(id, it.name) }
+        saved.find { it.id == id }?.let {
+            chooseConnectionInput(it.name)
+            form = ConnectWifiSheetContent.Configuration(id, it.name)
+        }
     }
     val results = scan?.results.orEmpty().takeIf { hasScan }.orEmpty()
-    val connectedName = scan?.connectedName?.removeSurrounding("\"").takeIf { canConnect }
-    val link = scan?.link.takeIf { canConnect }
-    val groups = remember(results, saved, connectedName, link) {
+    val connectedInputs = managedInputs.filter { !it.connectedName.isNullOrBlank() }.takeIf { canConnect }.orEmpty()
+    val connectedNames = connectedInputs.map { it.connectedName.orEmpty().removeSurrounding("\"") }.toSet()
+    val groups = remember(results, saved, connectedInputs) {
         val configurations = saved.mapNotNull { it.configuration }
         val rows = MergedWifiGroup.buildFrom(results.map(WorldNetwork::asScanResult), configurations, null)
-        val visible = rows.map { it.copy(connectedByModule = it.ssid == connectedName, routedLink = link?.takeIf { actual -> actual.ssid == it.ssid }) }.toMutableList()
-        if (!connectedName.isNullOrEmpty() && rows.none { it.ssid == connectedName }) {
-            visible.add(MergedWifiGroup(connectedName, emptyList(),
-                saved.filter { it.name == connectedName }.mapNotNull { it.configuration }, null, null, true, link))
+        val visible = rows.map { group ->
+            val connection = connectedInputs.firstOrNull {
+                it.connectedName?.removeSurrounding("\"") == group.ssid
+            }
+            group.copy(connectedByModule = connection != null, routedLink = connection?.link)
+        }.toMutableList()
+        connectedInputs.distinctBy { it.connectedName?.removeSurrounding("\"") }.forEach { connection ->
+            val connectedName = connection.connectedName.orEmpty().removeSurrounding("\"")
+            if (connectedName.isNotEmpty() && rows.none { it.ssid == connectedName }) {
+                visible.add(MergedWifiGroup(connectedName, emptyList(),
+                    saved.filter { it.name == connectedName }.mapNotNull { it.configuration },
+                    null, null, true, connection.link))
+            }
         }
         visible.sortedByDescending { it.isConnected }
     }
@@ -625,13 +684,16 @@ private fun WorldFunctionPanel(
                             action(if (enabled) WorldAction.WIFI_OFF else WorldAction.WIFI_ON)
                         })
                     }
-                    add(ListPageMenuOption("disconnect", "断开连接") { action(WorldAction.DISCONNECT, scan?.connectedId?.toString().orEmpty()) })
+                    add(ListPageMenuOption("disconnect", "断开全部连接") { action(WorldAction.DISCONNECT) })
                 }
             }
             WorldToolbarMenu(ListToolbarAction.MORE.icon, "更多", options)
         }
         if (canWps && WorldAction.WPS_PBC in controls) {
-            WorldToolbarButton(ListToolbarAction.PBC, canWps && !commands.busy) { showWpsPbcInput = true }
+            WorldToolbarButton(ListToolbarAction.PBC, canWps && !commands.busy) {
+                selectedWpsInputId = wpsInputs.firstOrNull()?.inputId
+                showWpsPbcInput = true
+            }
         }
         WorldToolbarButton(ListToolbarAction.REFRESH, hasScan && !commands.busy && scan?.scanning != true, refresh)
     }, refreshing = scan?.scanning == true, refresh = refresh) { modifier, padding ->
@@ -652,7 +714,15 @@ private fun WorldFunctionPanel(
                     group = group, assessments = group.networks.mapNotNull { assessments[it.BSSID.lowercase()] },
                     handshakeDeviceCount = 0, discoveredHiddenNameCount = 0,
                     monitorMode = !canConnect || group.ssid.isEmpty(),
-                    onDisconnect = { action(WorldAction.DISCONNECT, scan?.connectedId?.toString().orEmpty()) },
+                    onDisconnect = { action(WorldAction.DISCONNECT, group.ssid) },
+                    onAppendConnection = connectionInputs.firstOrNull {
+                        it.connectedName?.removeSurrounding("\"") != group.ssid
+                    }?.takeIf { group.ssid in connectedNames && taskPanel.rows.isEmpty() }?.let {
+                        {
+                            chooseConnectionInput(group.ssid, append = true)
+                            form = networkForm(group.ssid)
+                        }
+                    },
                     onConnectSaved = if (canConnect && WorldAction.CONNECT_SAVED in controls) ::savedForm else null,
                     routedPin = true,
                     onManageConfig = { id ->
@@ -664,10 +734,14 @@ private fun WorldFunctionPanel(
                     } },
                     allowWpsPin = canWps && WorldAction.WPS_PIN in controls &&
                         results.any { it.ssid == group.ssid && it.acceptsPin() },
-                    onWpsPin = { pinTarget = results.filter { row -> row.ssid == group.ssid && row.acceptsPin() }.maxByOrNull { it.level } },
+                    onWpsPin = {
+                        selectedWpsInputId = wpsInputs.firstOrNull()?.inputId
+                        pinTarget = results.filter { row -> row.ssid == group.ssid && row.acceptsPin() }.maxByOrNull { it.level }
+                    },
                     onClick = { detail = group; detailOpen = true },
                     onConnect = {
                         if (canConnect && !commands.busy) {
+                            chooseConnectionInput(group.ssid)
                             form = networkForm(group.ssid)
                         }
                     },
@@ -675,10 +749,28 @@ private fun WorldFunctionPanel(
             }
         }
     }
-    if (connectionDetails) WindowDialog(show = true, title = scan?.connectedName ?: "连接状态",
-        summary = listOfNotNull(scan?.connectionState, scan?.pairingState, scan?.failure, scan?.ipv4Address).joinToString("\n"),
+    if (connectionDetails) WindowDialog(show = true, title = "连接状态",
         onDismissRequest = { connectionDetails = false }) {
-        TextButton("确定", { connectionDetails = false })
+        Column(Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (managedInputs.isEmpty()) Text("没有可用的MANAGED输入")
+            managedInputs.forEach { input ->
+                val connected = !input.connectedName.isNullOrBlank()
+                val summary = buildList {
+                    add(if (input.available) input.connectionState ?: if (connected) "已连接" else "未连接" else "当前不可用")
+                    input.connectedName?.takeIf(String::isNotBlank)?.let { add("网络:" + it.removeSurrounding("\"")) }
+                    input.ipv4Address?.takeIf(String::isNotBlank)?.let { add("IP:" + it) }
+                    input.failure?.takeIf(String::isNotBlank)?.let { add("异常:" + it) }
+                }.joinToString("\n")
+                Card(Modifier.fillMaxWidth()) {
+                    BasicComponent(title = input.displayName(), summary = summary,
+                        endActions = if (connected) ({
+                            TextButton("断开", { action(WorldAction.DISCONNECT, value = input.inputId.toString()) })
+                        }) else null)
+                }
+            }
+            TextButton("关闭", { connectionDetails = false }, Modifier.fillMaxWidth())
+        }
     }
     detail?.let { group ->
         WifiDetailSheet(show = detailOpen, group = groups.find { it.ssid == group.ssid } ?: group,
@@ -693,6 +785,7 @@ private fun WorldFunctionPanel(
                 TextField(value = password, onValueChange = { password = it }, label = "WiFi密码",
                     visualTransformation = PasswordVisualTransformation())
                 TextButton(text = "下一步", enabled = canConnect && ssid.isNotBlank() && !commands.busy, onClick = {
+                    chooseConnectionInput(ssid)
                     form = networkForm(ssid, password)
                     manual = false
                 })
@@ -716,16 +809,28 @@ private fun WorldFunctionPanel(
         }
         ConnectWifiTaskSheet(content = content, trackedTask = null, isSubmitting = commands.busy, dismissRequested = false,
             onSelectSaved = if (canConnect && WorldAction.CONNECT_SAVED in controls) ::savedForm else null,
-            routedAddress = if (managerRoute) ({ RoutedAddress(localMac) { localMac = it } }) else null,
+            routedSource = ({ ManagedInputSelector(connectionInputs, selectedConnectionInputId) {
+                selectedConnectionInputId = it
+                localMac = ""
+            } }),
+            routedAddress = if (selectedConnectionInput?.localMacSupported == true) ({
+                RoutedAddress(localMac) { localMac = it }
+            }) else null,
+            routedSavesOnConnect = selectedConnectionInput?.let { WorldAction.CONNECT_REPLACE in it.controls },
             onSubmit = { submission ->
-                val mac = if (managerRoute) localMac.trim() else ""
+                val sourceId = selectedConnectionInputId
+                val mac = if (selectedConnectionInput?.localMacSupported == true) localMac.trim() else ""
                 when (submission) {
                     is ConnectWifiSheetSubmission.UseSavedNetwork -> submit(WorldConnectionStart(WorldAction.CONNECT_SAVED,
-                        name, networkId = (content as ConnectWifiSheetContent.Configuration).networkId, localMac = mac, config = submission.config))
+                        name, networkId = (content as ConnectWifiSheetContent.Configuration).networkId,
+                        localMac = mac, config = submission.config,
+                        managedInputId = sourceId ?: error("请选择可用的MANAGED输入")))
                     is ConnectWifiSheetSubmission.TestConnectivity -> submit(WorldConnectionStart(WorldAction.TEST_CONNECTION,
-                        name, credential = submission.password, localMac = mac, config = submission.config))
+                        name, credential = submission.password, localMac = mac, config = submission.config,
+                        managedInputId = sourceId ?: error("请选择可用的MANAGED输入")))
                     is ConnectWifiSheetSubmission.SaveAndConnect -> submit(WorldConnectionStart(WorldAction.CONNECT,
-                        name, credential = submission.password, localMac = mac, config = submission.config))
+                        name, credential = submission.password, localMac = mac, config = submission.config,
+                        managedInputId = sourceId ?: error("请选择可用的MANAGED输入")))
                     is ConnectWifiSheetSubmission.SaveOnly -> commands.run {
                         controller.saveNetwork(name, submission.password, -1)
                         saved = controller.savedNetworks()
@@ -735,31 +840,35 @@ private fun WorldFunctionPanel(
                 }
             }, onStop = {}, onDismiss = { form = null })
     }
-    val wpsSourceName = scan?.wpsSourceName
-    if (pinTarget != null && wpsSourceName != null) {
+    if (pinTarget != null && selectedWpsInput != null) {
         val chosen = requireNotNull(pinTarget)
         var showPinInput by remember(chosen.bssid) { mutableStateOf(true) }
         WpsPinInputSheet(
             form = WpsPinFormState(chosen.ssid, submitting = commands.busy, visible = showPinInput),
             onStart = { pin, localMac, _ ->
                 submitWps(WorldWpsStart(WorldAction.WPS_PIN, ssid = chosen.ssid,
-                    pin = pin, localMac = localMac.trim()))
+                    pin = pin, localMac = localMac.trim(), managedInputId = requireNotNull(selectedWpsInputId)))
             },
             onDismiss = { showPinInput = false },
             onDismissFinished = { pinTarget = null },
-            fixedSourceName = wpsSourceName,
-            allowLocalMac = scan?.localMacSupported == true,
+            allowLocalMac = selectedWpsInput.localMacSupported,
+            routedSource = ({ ManagedInputSelector(wpsInputs, selectedWpsInputId) {
+                selectedWpsInputId = it
+            } }),
         )
     }
-    if (wpsSourceName != null) {
+    if (selectedWpsInput != null) {
         WpsPbcInputSheet(show = showWpsPbcInput, isStarting = commands.busy,
-            fixedSourceName = wpsSourceName,
-            allowLocalMac = scan?.localMacSupported == true,
+            allowLocalMac = selectedWpsInput.localMacSupported,
+            routedSource = ({ ManagedInputSelector(wpsInputs, selectedWpsInputId) {
+                selectedWpsInputId = it
+            } }),
             onStart = { input ->
                 submitWps(WorldWpsStart(WorldAction.WPS_PBC,
                     localMac = input.localMac.orEmpty(), continuousCapture = input.continuousCapture,
                     autoSaveToDevice = input.autoSaveToDevice, useIncompleteProtocol = input.useIncompleteProtocol,
-                    ignoreRepeatedDevices = input.ignoreRepeatedDevices))
+                    ignoreRepeatedDevices = input.ignoreRepeatedDevices,
+                    managedInputId = requireNotNull(selectedWpsInputId)))
             },
             onDismiss = { showWpsPbcInput = false })
     }
@@ -783,16 +892,14 @@ private fun WorldFunctionPanel(
                 taskPanel.refresh()
             } },
             onDismiss = { dismissedWpsTaskId = wpsTask.id },
-            onConnect = { network -> commands.run {
-                val connectionModule = world.modules.firstOrNull {
-                    it.kind == ModuleKind.CONNECTION && it.recipe == WorldRecipe.CONNECT
-                } ?: error("请先创建并接通网络连接模块")
-                controller.startConnection(world.worldId, connectionModule.id,
-                    WorldConnectionStart(WorldAction.CONNECT, ssid = network.ssid, credential = network.password))
-            } })
+            onConnect = { network ->
+                chooseConnectionInput(network.ssid)
+                form = networkForm(network.ssid, network.password)
+            })
     }
     qrNetwork?.let { chosen ->
         LaunchedEffect(chosen) {
+            chooseConnectionInput(chosen.ssid)
             form = networkForm(chosen.ssid, chosen.password)
             qrNetwork = null
         }
@@ -1056,6 +1163,43 @@ private fun WorldCapturePanel(
 }
 
 @Composable
+private fun ManagedInputSelector(
+    inputs: List<WorldManagedInputState>,
+    selectedId: Long?,
+    select: (Long) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("MANAGED输入源", style = MiuixTheme.textStyles.subtitle)
+        Card(Modifier.fillMaxWidth()) {
+            if (inputs.isEmpty()) BasicComponent(title = "没有可用的MANAGED输入", enabled = false)
+            inputs.forEach { input ->
+                val summary = buildList {
+                    add(if (input.available) input.connectionState ?: "可用" else "当前不可用")
+                    input.connectedName?.takeIf(String::isNotBlank)?.let {
+                        add("已连接:" + it.removeSurrounding("\""))
+                    }
+                    if (input.supportsWps) add("支持WPS")
+                }.joinToString("\n")
+                BasicComponent(
+                    title = input.displayName(),
+                    summary = summary,
+                    role = Role.RadioButton,
+                    enabled = input.available,
+                    onClick = { select(input.inputId) },
+                    endActions = {
+                        RadioButton(selected = input.inputId == selectedId, onClick = null,
+                            enabled = input.available)
+                    },
+                )
+            }
+        }
+    }
+}
+
+private fun WorldManagedInputState.displayName() =
+    "输入" + (inputIndex + 1) + ":" + name
+
+@Composable
 private fun RoutedAddress(value: String, change: (String) -> Unit) {
     TextField(value = value, onValueChange = change, label = "本机MAC（留空沿用当前地址）", singleLine = true,
         modifier = Modifier.fillMaxWidth(), trailingIcon = { RandomMacButton(change) })
@@ -1195,18 +1339,18 @@ private fun rememberWorldCommands(): WorldCommands {
 
 private fun WorldTaskState.asWpsTrackedTask(): TrackedTaskState {
     val wps = requireNotNull(wps) { "WPS任务缺少状态" }
-    val sourceName = wps.sourceName.takeIf(String::isNotBlank)
+    val inputName = wps.inputName.takeIf(String::isNotBlank)
         ?: error("WPS任务缺少MANAGED线路来源")
     val payload = if (action == WorldAction.WPS_PIN) {
         TaskRequestPayload.WpsPin(WpsPinTaskInput(wps.ssid, wps.pin,
-            wps.localMac.takeIf(String::isNotBlank), sourceName))
+            wps.localMac.takeIf(String::isNotBlank), inputName))
     } else {
         TaskRequestPayload.WpsPbc(WpsPbcTaskInput(
             continuousCapture = wps.continuousCapture,
             autoSaveToDevice = wps.autoSaveToDevice,
             useIncompleteProtocol = wps.useIncompleteProtocol,
             ignoreRepeatedDevices = wps.ignoreRepeatedDevices,
-            interfaceName = sourceName,
+            interfaceName = inputName,
             localMac = wps.localMac.takeIf(String::isNotBlank),
         ))
     }

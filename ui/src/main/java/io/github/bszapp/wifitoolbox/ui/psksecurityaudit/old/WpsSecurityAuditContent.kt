@@ -37,13 +37,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.bszapp.wifitoolbox.contract.task.AuditRecord
 import io.github.bszapp.wifitoolbox.contract.settings.AuditLogPanelConfig
 import io.github.bszapp.wifitoolbox.contract.task.AuditHistoryRecord
-import io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditMacMode
 import io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditNetworkState
 import io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeStage
 import io.github.bszapp.wifitoolbox.contract.task.WpsPacketDirection
 import io.github.bszapp.wifitoolbox.contract.task.TaskExecutionState
 import io.github.bszapp.wifitoolbox.contract.task.TrackedTaskState
-import io.github.bszapp.wifitoolbox.contract.task.WpsSecurityAuditConfig
 import io.github.bszapp.wifitoolbox.contract.task.WpsSecurityAuditPhase
 import io.github.bszapp.wifitoolbox.contract.wifilist.supportsWps
 import io.github.bszapp.wifitoolbox.contract.wifilist.supportsWpsPin
@@ -52,7 +50,6 @@ import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
 import io.github.bszapp.wifitoolbox.ui.component.WeakPasswordResult
 import io.github.bszapp.wifitoolbox.ui.component.TagItem
 import io.github.bszapp.wifitoolbox.ui.component.TagStyle
-import io.github.bszapp.wifitoolbox.ui.component.WifiInterfaceSelector
 import io.github.bszapp.wifitoolbox.ui.model.PskSecurityAuditUiState
 import io.github.bszapp.wifitoolbox.ui.model.WpsAuditSheetPage
 import top.yukonga.miuix.kmp.basic.BasicComponent
@@ -71,14 +68,13 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 fun WpsAuditSheets(model: PskSecurityAuditUiState) {
     val form by model.wpsForm.collectAsStateWithLifecycle()
     val history by model.history.collectAsStateWithLifecycle()
-    val availableInterfaces by model.availableInterfaces.collectAsStateWithLifecycle()
     val schedulerConfig by model.config.collectAsStateWithLifecycle()
     val safeBottom = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()
     val maxHeight = LocalConfiguration.current.screenHeightDp.dp * .8f
     SingleOverlayBottomSheet(show = form.show, title = when (form.page) {
         WpsAuditSheetPage.TARGET -> "PIN检测"
         WpsAuditSheetPage.ACCESS_POINTS -> "选择接入点"
-        WpsAuditSheetPage.CONFIGURATION -> "PIN漏洞检测运行行为"
+        WpsAuditSheetPage.CONFIGURATION -> "漏洞检测运行行为"
         WpsAuditSheetPage.DETAIL -> "PIN漏洞检测详情"
         WpsAuditSheetPage.RECOVERY -> "未完成的PIN漏洞检测"
     }, onDismissRequest = model::dismissWps) {
@@ -87,8 +83,7 @@ fun WpsAuditSheets(model: PskSecurityAuditUiState) {
                 contentPadding = PaddingValues(bottom = 8.dp)) {
                 when (form.page) {
                     WpsAuditSheetPage.CONFIGURATION -> item {
-                        AuditInterfaceSelection(schedulerConfig, model::changeConfig, availableInterfaces)
-                        WpsAuditConfiguration(form.config, model::changeWpsConfig, availableInterfaces)
+                        UnifiedAuditConfiguration(schedulerConfig, model::changeConfig)
                     }
                     WpsAuditSheetPage.ACCESS_POINTS -> {
                         item { Text("选择接入点", style = MiuixTheme.textStyles.subtitle) }
@@ -118,7 +113,6 @@ fun WpsAuditSheets(model: PskSecurityAuditUiState) {
                         if (form.saved) item {
                             Text("此网络已有保存配置，测试成功后保存配置的密码可能随之变化。", style = MiuixTheme.textStyles.body2)
                         }
-                        item { AuditInterfaceSelection(schedulerConfig, model::changeConfig, availableInterfaces) }
                         if (!form.supportsWps) item { Text("此网络未广播 WPS 能力，无法进行PIN漏洞检测。", style = MiuixTheme.textStyles.body2) }
                         form.selectedMac?.let { mac -> item {
                             Card(Modifier.fillMaxWidth()) {
@@ -220,34 +214,6 @@ private fun WpsResumeSummary(record: AuditHistoryRecord.Wps) {
                 Text("后三位已尝试${record.secondHalfIndex}项", style = MiuixTheme.textStyles.body2)
             }
             else -> Unit
-        }
-    }
-}
-
-@Composable
-internal fun WpsAuditConfiguration(config: WpsSecurityAuditConfig, onChange: (WpsSecurityAuditConfig) -> Unit,
-    availableInterfaces: List<String> = emptyList()) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("MAC 策略", style = MiuixTheme.textStyles.subtitle)
-        LegacyTabRow(tabs = listOf("设备 MAC", "异常时更换", "每次更换"), selectedTabIndex = config.macMode.ordinal,
-            onTabSelected = { onChange(config.copy(macMode = PskSecurityAuditMacMode.entries[it])) })
-        AnimatedVisibility(config.macMode == PskSecurityAuditMacMode.ON_FAILURE) {
-            AuditSlider("连续重试次数", config.macChangeThreshold.toLong(), 1, 5, 1, "次") {
-                onChange(config.copy(macChangeThreshold = it.toInt()))
-            }
-        }
-        Text("异常重试", style = MiuixTheme.textStyles.subtitle, color = MiuixTheme.colorScheme.primary)
-        AuditDisclosure("重试规则", "连接异常时重试当前 PIN，达到次数后继续测试。失败原因可在运行日志查看。")
-        AuditSlider("重试次数", config.retryCount.toLong(), 0, 6, 1, "次",
-            valueText = if (config.retryCount == 6) "无限" else null) { onChange(config.copy(retryCount = it.toInt())) }
-        AnimatedVisibility(config.retryCount != 0) {
-            AuditSlider("冷却翻倍基数", config.cooldownBaseMillis, 0, 8000, 500, "ms",
-                valueText = if (config.cooldownBaseMillis == 0L) "不冷却" else null) { onChange(config.copy(cooldownBaseMillis = it)) }
-        }
-        Text("单次尝试", style = MiuixTheme.textStyles.subtitle, color = MiuixTheme.colorScheme.primary)
-        AuditDisclosure("尝试时间", "单次尝试超时后，按异常重试设置处理。")
-        AuditSlider("单次尝试最大用时", config.attemptTimeoutMillis, 1000L, 10000L, 500L, "ms") {
-            onChange(config.copy(attemptTimeoutMillis = it))
         }
     }
 }

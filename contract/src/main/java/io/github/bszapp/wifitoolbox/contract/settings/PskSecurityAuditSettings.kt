@@ -34,6 +34,7 @@ class PskSecurityAuditConfigSetting : ValueSetting<PskSecurityAuditConfig>("pass
             put("macMode", config.macMode.name)
             put("macChangeThreshold", config.macChangeThreshold)
             put("selectedInterfaces", JSONArray(config.selectedInterfaces))
+            put("managedSourceBlacklist", JSONArray(config.managedSourceBlacklist))
             put("detailedLogging", config.detailedLogging)
         }
     }
@@ -72,6 +73,10 @@ class PskSecurityAuditConfigSetting : ValueSetting<PskSecurityAuditConfig>("pass
                 (0 until names.length()).map { names.optString(it) }
                     .filter { it.matches(Regex("[A-Za-z0-9_.-]{1,15}")) }.distinct()
             } ?: defaults.selectedInterfaces,
+            managedSourceBlacklist = json.optJSONArray("managedSourceBlacklist")?.let { sources ->
+                (0 until sources.length()).map { sources.optString(it) }
+                    .filter(String::isNotBlank).distinct()
+            } ?: defaults.managedSourceBlacklist,
             detailedLogging = json.optBoolean("detailedLogging", defaults.detailedLogging),
         ))
     }
@@ -85,7 +90,6 @@ class WpsAuditConfigSetting : ValueSetting<WpsSecurityAuditConfig>("wps", WpsSec
             put("retryCount", config.retryCount)
             put("cooldownBaseMillis", config.cooldownBaseMillis)
             put("attemptTimeoutMillis", config.attemptTimeoutMillis)
-            put("maxAttemptsPerNetwork", config.maxAttemptsPerNetwork)
             put("detailedLogging", config.detailedLogging)
             put("interfaceName", config.interfaceName)
         }
@@ -100,7 +104,6 @@ class WpsAuditConfigSetting : ValueSetting<WpsSecurityAuditConfig>("wps", WpsSec
             retryCount = json.optInt("retryCount", defaults.retryCount),
             cooldownBaseMillis = json.optLong("cooldownBaseMillis", defaults.cooldownBaseMillis),
             attemptTimeoutMillis = json.optLong("attemptTimeoutMillis", defaults.attemptTimeoutMillis),
-            maxAttemptsPerNetwork = json.optInt("maxAttemptsPerNetwork", defaults.maxAttemptsPerNetwork),
             detailedLogging = json.optBoolean("detailedLogging", defaults.detailedLogging),
             interfaceName = json.optString("interfaceName", defaults.interfaceName)
                 .takeIf { it.matches(Regex("[A-Za-z0-9_.-]{1,15}")) } ?: defaults.interfaceName,

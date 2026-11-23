@@ -46,7 +46,7 @@ import kotlinx.parcelize.Parcelize
 enum class WpsSecurityAuditPhase { FAIRY_DUST, FIRST_HALF, SECOND_HALF, DONE }
 
 /**
- * 一次握手捕获到的 WPS 关键数据，全部为大写 hex 字符串，由 wps.py 通过 FIFO result 回传。
+ * 一次握手捕获到的WPS关键数据，全部为大写hex字符串，由managed_connect.py通过FIFO结果回传。
  * [essid] 为空表示脚本尚未解析到，仅影响展示，不参与 pixiewps 计算。
  */
 @Parcelize
@@ -74,12 +74,20 @@ data class WpsSecurityAuditConfig(
     val cooldownBaseMillis: Long = 1000,
     /** 单次尝试最大用时，到点中断本次尝试（不论走到哪一步）并按一次异常处理；范围同弱密码检测。 */
     val attemptTimeoutMillis: Long = 5000,
-    /** 单网络握手次数上限，0 表示不限。达到上限只记录测试已结束，不推断防护结论。 */
-    val maxAttemptsPerNetwork: Int = 0,
     val detailedLogging: Boolean = false,
     /** 旧版单网卡设置保留读取；新任务使用统一调度配置的selectedInterfaces。 */
     val interfaceName: String = "wlan0",
 ) : Parcelable
+
+/** 统一漏洞检测运行行为以弱密码调度配置为来源，PIN保留自身专属状态。 */
+fun WpsSecurityAuditConfig.withSharedAuditBehavior(config: PskSecurityAuditConfig) = copy(
+    macMode = config.macMode,
+    macChangeThreshold = config.macChangeThreshold,
+    retryCount = config.retryCount,
+    cooldownBaseMillis = config.cooldownBaseMillis,
+    attemptTimeoutMillis = config.connection.timeoutMillis,
+    detailedLogging = config.detailedLogging,
+)
 
 @Parcelize
 data class WpsSecurityAuditTarget(

@@ -5,6 +5,9 @@ import android.os.SystemClock
 import io.github.bszapp.wifitoolbox.contract.task.*
 import io.github.bszapp.wifitoolbox.contract.wifilist.supportsWps
 import io.github.bszapp.wifitoolbox.service.AndroidApi
+import io.github.bszapp.wifitoolbox.service.ManagedAuditController
+import io.github.bszapp.wifitoolbox.service.ManagedAuditInput
+import io.github.bszapp.wifitoolbox.service.ManagedResult
 import io.github.bszapp.wifitoolbox.service.TerminalManager
 import org.json.JSONObject
 import java.util.UUID
@@ -39,9 +42,9 @@ internal class WpsSecurityAuditAttempt(
     fun ensureRunning() { if (stopped) throw InterruptedException("PIN记录已收到停止请求") }
     fun finishStopped() { stopEntry(entry, context) }
 
-    fun runAttempt(window: String, worker: PskSecurityAuditConnectWorker, child: TaskContext) {
+    fun runAttempt(input: ManagedAuditInput, managed: ManagedAuditController, child: TaskContext) {
         val attempts = entry.record.attempts
-        val session = PinSession(window, worker, child) { progress ->
+        val session = PinSession(input, managed, child) { progress ->
             entry.record = entry.record.copy(handshakeProgress = progress, updatedAt = System.currentTimeMillis())
             publish(child)
         }
@@ -57,33 +60,27 @@ internal class WpsSecurityAuditAttempt(
         } catch (error: Exception) {
             entry.record = entry.record.copy(state = PskSecurityAuditNetworkState.ERROR,
                 nextAttemptAt = null, message = "PIN执行异常：${error.message ?: error.javaClass.name}")
-            child.logAuditResult("[$window:${entry.record.ssid}] E:${error.message ?: error.javaClass.name}")
+            val pin = entry.record.attemptPin ?: entry.pendingPin.orEmpty()
+            child.logAuditResult("${input.logSource}:PIN(${logValue(entry.record.ssid)},${logValue(pin)}):" +
+                "异常(${logValue(error.message ?: error.javaClass.name)})")
             throw error
         } finally {
-            try { worker.cleanConnection(PskSecurityAuditConnectionMethod.NETWORK_CARD, window, child) }
-            catch (error: Exception) { throw ConnectionCleanupException(error) }
-            finally {
-                if (stopped && entry.record.active) stopEntry(entry, child)
-                entry.record = entry.record.copy(window = null, handshakeProgress = null, attemptPin = null,
-                    updatedAt = System.currentTimeMillis())
-                publish(child)
-            }
+            if (stopped && entry.record.active) stopEntry(entry, child)
+            entry.record = entry.record.copy(window = null, handshakeProgress = null, attemptPin = null,
+                updatedAt = System.currentTimeMillis())
+            publish(child)
         }
     }
 
-    private class PinSession(val interfaceName: String, val worker: PskSecurityAuditConnectWorker,
+    private class PinSession(val input: ManagedAuditInput, val managed: ManagedAuditController,
         val context: TaskContext, val onProgress: (WpsHandshakeProgress) -> Unit) {
-        fun run(request: JSONObject, timeoutMillis: Long): WpsFifoSession.Result =
-            worker.performPin(interfaceName, request, timeoutMillis, context, onProgress)
+        fun run(request: JSONObject, timeoutMillis: Long) =
+            managed.runPin(input.id, request, timeoutMillis, context, onProgress)
     }
 
     private fun attempt(entry: Entry, context: TaskContext, session: PinSession) {
         checkNetworkRunning(entry, context)
         val selectedConfig = config
-        selectedConfig.maxAttemptsPerNetwork.takeIf { it > 0 && entry.record.attempts >= it }?.let {
-            finishByLimit(entry, context, it)
-            return
-        }
         val pin = entry.pendingPin ?: currentPin(entry)?.also { entry.pendingPin = it }
         if (pin == null) {
             if (entry.record.phase == WpsSecurityAuditPhase.FAIRY_DUST) {
@@ -114,12 +111,12 @@ internal class WpsSecurityAuditAttempt(
                 WpsSecurityAuditPhase.DONE -> entry.record.lastAttemptIndex
             },
             handshakeProgress = WpsHandshakeProgress(WpsHandshakeStage.PREPARING),
-            attemptPin = pin, window = session.interfaceName,
+            attemptPin = pin, window = session.input.displayName,
             updatedAt = System.currentTimeMillis(), message = describe(entry, pin, localMac))
         context.log("[${entry.record.ssid}] 尝试 PIN $pin（${phaseLabel(entry.record.phase)}）" +
             (localMac?.let { " mac=$it" } ?: ""))
         publish(context)
-        val result = try {
+        val managedAttempt = try {
             session.run(JSONObject().put("mode", "pin").put("mac", targetMac).put("pin", pin)
                 .put("localMac", localMac ?: JSONObject.NULL).put("completeProtocol", true),
                 timeoutMillis = selectedConfig.attemptTimeoutMillis)
@@ -132,7 +129,8 @@ internal class WpsSecurityAuditAttempt(
             // 无法取得完整且已清理的本轮结果，会话不能继续交给后续网络。
             throw ConnectionCleanupException(error)
         }
-        val duration = SystemClock.elapsedRealtime() - started
+        val result = managedAttempt.result
+        val duration = managedAttempt.durationMillis
         // 与弱密码检测使用同一统计器；只有失败结果新增样本，超时/拒绝并入上一样本。
         when (classifyAttempt(result)) {
             AttemptLogResult.FAILED -> entry.statistics.recordConclusive(duration)
@@ -144,7 +142,7 @@ internal class WpsSecurityAuditAttempt(
             handshakeProgress = null, attemptPin = null,
             averageAttemptMillis = entry.statistics.averageAttemptMillis,
         )
-        logAttemptResult(context, session.interfaceName, entry.record.ssid, pin, result, duration)
+        logAttemptResult(context, session.input.logSource, entry.record.ssid, pin, result, duration)
         // success 表示完整协议结果；已取得密码的安全结论独立于协议是否正常结束。
         result.network?.let { network ->
             entry.pendingPin = null
@@ -192,7 +190,7 @@ internal class WpsSecurityAuditAttempt(
     }
 
     /** 协议终态与是否取得配置分别回传；精简结果优先使用已取得配置的事实。 */
-    private fun classifyAttempt(result: WpsFifoSession.Result): AttemptLogResult = when {
+    private fun classifyAttempt(result: ManagedResult.Wps): AttemptLogResult = when {
         result.network != null -> AttemptLogResult.SUCCESS
         result.timedOut -> AttemptLogResult.TIMEOUT
         result.maxMMessage < REACHED_PIN_CHECK_M_MESSAGE &&
@@ -201,14 +199,14 @@ internal class WpsSecurityAuditAttempt(
     }
 
     private fun logAttemptResult(context: TaskContext, interfaceName: String, ssid: String, pin: String,
-        result: WpsFifoSession.Result, duration: Long) {
+        result: ManagedResult.Wps, duration: Long) {
         val label = when (classifyAttempt(result)) {
-            AttemptLogResult.SUCCESS -> "成功"
+            AttemptLogResult.SUCCESS -> "成功(PSK=${logValue(requireNotNull(result.network).password)})"
             AttemptLogResult.FAILED -> "失败(${duration}ms)"
             AttemptLogResult.TIMEOUT -> "超时"
             AttemptLogResult.REJECTED -> "路由器拒绝接入"
         }
-        context.logAuditResult("$interfaceName:(${logValue(ssid)},${logValue(pin)}):$label")
+        context.logAuditResult("$interfaceName:PIN(${logValue(ssid)},${logValue(pin)}):$label")
     }
 
     private fun logValue(text: String) = text.replace("\r", "\\r").replace("\n", "\\n")
@@ -219,7 +217,7 @@ internal class WpsSecurityAuditAttempt(
      * 这次握手是否已经拿到路由器的答复——就是这个 PIN 不对。
      *
      * Registrar 流程里收到的是奇数 M1/M3/M5/M7、发出的是偶数 M2/M4/M6/M8。
-     * [WpsFifoSession.Result.maxMMessage] 达到 [REACHED_PIN_CHECK_M_MESSAGE] 即收到过 M3（并发出 M4），
+     * [ManagedResult.Wps.maxMMessage] 达到 [REACHED_PIN_CHECK_M_MESSAGE] 即收到过 M3（并发出 M4），
      * 说明 AP 的 WPS 栈正常工作、没有 lock、也没有拒连。它随后不管是不回 M5、直接回 NACK 还是掐掉会话，
      * 都是它在校验我们 M4 里的 R-Hash1 时判了不通过——答复已经拿到，重跑一遍同样的握手只会得到同样的答案，
      * 所以算错误，直接推进游标。
@@ -227,17 +225,17 @@ internal class WpsSecurityAuditAttempt(
      * 反过来，连 M3 都没收到（未关联、没启动 WPS、超时、supplicant 拒绝命令、脚本异常）才是异常：
      * 拿不到 PIN 的结论，交给 [retryOrAdvance] 重跑同一次握手。
      */
-    private fun isPinRejected(result: WpsFifoSession.Result): Boolean =
+    private fun isPinRejected(result: ManagedResult.Wps): Boolean =
         result.maxMMessage >= REACHED_PIN_CHECK_M_MESSAGE
 
     /**
      * 把脚本回传的失败原因翻译成日志文案。
      *
-     * wps.py 收到 WSC_NACK 一定会回传原因码（`WSC_NACK_FIRST_HALF` / `WSC_NACK_SECOND_HALF` /
+     * managed_connect.py收到WSC_NACK一定会回传原因码（`WSC_NACK_FIRST_HALF` / `WSC_NACK_SECOND_HALF` /
      * `WSC_NACK_CONFIG_<n>`），先看有没有这个码，有就照实展开。一个码都没有时按实际走到的
      * M 消息位置描述——M2 之后没有后文就结束属于异常，要说"M2 后无响应"，不能笼统写成"未进入握手"。
      */
-    private fun failureLabel(result: WpsFifoSession.Result): String {
+    private fun failureLabel(result: ManagedResult.Wps): String {
         val failure = result.failure ?: return when {
             result.maxMMessage >= REACHED_PIN_CHECK_M_MESSAGE -> "已走完 M3/M4 但脚本未回传原因码"
             result.maxMMessage > 0 -> "M${result.maxMMessage} 后无响应，脚本未回传原因码"
@@ -259,7 +257,7 @@ internal class WpsSecurityAuditAttempt(
     }
 
     /** 仙尘阶段：用第一次握手的完整数据离线计算漏洞 PIN，只算一次。 */
-    private fun captureHandshake(entry: Entry, result: WpsFifoSession.Result, context: TaskContext) {
+    private fun captureHandshake(entry: Entry, result: ManagedResult.Wps, context: TaskContext) {
         if (entry.record.vulnPin != null) return
         val handshake = result.handshake ?: entry.record.handshake ?: return
         entry.record = entry.record.copy(handshake = handshake)
@@ -323,15 +321,6 @@ internal class WpsSecurityAuditAttempt(
                 else -> "本阶段已完成"
             })
         context.log("[${entry.record.ssid}] ${entry.record.message}")
-    }
-
-    private fun finishByLimit(entry: Entry, context: TaskContext, limit: Int) {
-        entry.pendingPin = null
-        entry.record = entry.record.copy(state = PskSecurityAuditNetworkState.EXHAUSTED,
-            phase = WpsSecurityAuditPhase.DONE, nextAttemptAt = null,
-            updatedAt = System.currentTimeMillis(), handshakeProgress = null, attemptPin = null,
-            message = "已达到单网络尝试上限 $limit，未取得密码")
-        context.log("[${entry.record.ssid}] 达到尝试上限 $limit，提前结束")
     }
 
     /** 纯读取；游标推进与重试判定由 [advance] / [retryOrAdvance] 负责。 */

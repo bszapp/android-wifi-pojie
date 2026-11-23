@@ -219,7 +219,9 @@ internal fun ConnectWifiTaskSheet(
     onSubmit: (ConnectWifiSheetSubmission) -> Unit,
     onStop: () -> Unit,
     onDismiss: () -> Unit,
+    routedSource: (@Composable () -> Unit)? = null,
     routedAddress: (@Composable () -> Unit)? = null,
+    routedSavesOnConnect: Boolean? = null,
     onSelectSaved: ((Int) -> Unit)? = null,
 ) {
     /*
@@ -399,7 +401,9 @@ internal fun ConnectWifiTaskSheet(
                             ConnectWifiConfigurationContent(
                                 content = it,
                                 formState = formState,
+                                routedSource = routedSource,
                                 routedAddress = routedAddress,
+                                routedSavesOnConnect = routedSavesOnConnect,
                                 onSelectSaved = onSelectSaved,
                             )
                         }
@@ -561,11 +565,16 @@ private class ConnectWifiConfigurationFormState {
 
 @Composable
 private fun ConnectWifiConfigurationContent(
+    routedSource: (@Composable () -> Unit)?,
     routedAddress: (@Composable () -> Unit)?,
+    routedSavesOnConnect: Boolean?,
     onSelectSaved: ((Int) -> Unit)?,
     content: ConnectWifiSheetContent,
     formState: ConnectWifiConfigurationFormState,
 ) {
+    val savesOnConnect = routedSavesOnConnect
+        ?: (content as? ConnectWifiSheetContent.Network)?.savesOnConnect
+        ?: true
     /*
      * 配置页只有中间表单参与滚动。
      * LazyColumn 内容较少时会按内容高度显示，
@@ -673,8 +682,8 @@ private fun ConnectWifiConfigurationContent(
                         },
                     )
                     OperationTypeRow(
-                        title = if (content.savesOnConnect) "保存并连接" else "连接",
-                        summary = if (!content.routed) "保存网络配置后运行连接任务" else if (content.savesOnConnect) "保存配置并连接此网络" else "通过当前managed控制流连接",
+                        title = if (savesOnConnect) "保存并连接" else "连接",
+                        summary = if (!content.routed) "保存网络配置后运行连接任务" else if (savesOnConnect) "保存配置并连接此网络" else "通过所选managed控制流连接",
                         selected = formState.operation == ConnectWifiOperation.SAVE_AND_CONNECT,
                         onClick = {
                             formState.operation = ConnectWifiOperation.SAVE_AND_CONNECT
@@ -736,6 +745,7 @@ private fun ConnectWifiConfigurationContent(
             content !is ConnectWifiSheetContent.Network ||
             formState.operation != ConnectWifiOperation.SAVE_ONLY
         ) {
+            if (routedSource != null) item(key = "routed-source") { routedSource() }
             if (routedAddress != null) item(key = "routed-address") { routedAddress() }
             item(
                 key = "total-timeout",

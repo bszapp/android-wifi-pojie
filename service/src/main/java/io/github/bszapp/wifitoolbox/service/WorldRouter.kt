@@ -13,22 +13,28 @@ import io.github.bszapp.wifitoolbox.contract.world.inputCount
 import io.github.bszapp.wifitoolbox.contract.world.outputCount
 import java.util.UUID
 
-internal data class MonitorSource(val converter: Long, val interfaceName: String)
-internal data class MonitorInput(val wire: Long, val index: Int, val source: MonitorSource) {
+internal data class ManagerInput(val name: String, val mode: Int)
+internal data class MonitorRoute(val endpoint: Long, val name: String)
+internal data class MonitorInput(val wire: Long, val index: Int, val route: MonitorRoute) {
     val label get() = "输入" + (index + 1)
 }
-internal enum class ManagedProvider { ANDROID, CARD_MANAGER }
-internal enum class ManagedCapability { WPS, LOCAL_MAC }
 internal data class ManagedRoute(
-    val provider: ManagedProvider,
     val endpoint: Long,
-    val sourceName: String? = null,
-    val capabilities: Set<ManagedCapability> = emptySet(),
-) {
-    val isSystem get() = provider == ManagedProvider.ANDROID
-}
+    val name: String,
+    val supportsWps: Boolean,
+)
+internal data class ManagedInput(val wire: Long, val index: Int, val route: ManagedRoute)
+internal data class ScanInput(val wire: Long, val index: Int, val scanner: Long)
 
 internal class WorldRouter {
+    private data class AutomaticManagedBranch(
+        val manager: Long,
+        val splitter: Long,
+    )
+    private data class AutomaticMonitorBranch(
+        val interfaceName: String,
+        val capture: Long,
+    )
     private data class Edge(val id: Long, val from: WorldPort, val to: WorldPort)
     private data class Binding(
         val source: WorldPort,
@@ -36,8 +42,10 @@ internal class WorldRouter {
         val backend: Long,
         val managedRoutes: List<ManagedRoute> = emptyList(),
         val sourceName: String? = null,
+        val managerMode: Int? = null,
+        val scanEndpoints: List<Long> = emptyList(),
+        val monitorRoute: MonitorRoute? = null,
     )
-    private data class Lock(val wireId: Long, val branches: Map<Long, Long>)
 
     val id: String = UUID.randomUUID().toString()
     private var nextId = 1L
@@ -45,26 +53,35 @@ internal class WorldRouter {
     private var closed = false
     private val modules = linkedMapOf<Long, WorldModule>()
     private val edges = linkedMapOf<Long, Edge>()
-    private val locks = linkedMapOf<Long, Lock>()
     private val interfaces = mutableMapOf<String, Long>()
     private var interfaceModes = emptyMap<String, Int>()
     private val androidMappings = linkedMapOf<String, Long>()
-    private val usableManagers = mutableMapOf<Long, String>()
+    private val usableManagers = mutableMapOf<Long, ManagerInput>()
     private val managerErrors = mutableMapOf<Long, String>()
     private var captureErrors = emptyMap<Long, String>()
     private val actionErrors = mutableMapOf<Long, String>()
     private val bindings = mutableMapOf<Long, Binding>()
+    private val automaticManagedBranches = linkedMapOf<String, AutomaticManagedBranch>()
+    private val automaticMonitorBranches = linkedMapOf<String, AutomaticMonitorBranch>()
+    private var bottomInterfaceAccess = false
+    private var androidSourceAvailable = false
 
-    private val androidId = addModule(ModuleKind.ANDROID, x = 0, y = 0)
-    private val managedId = addModule(ModuleKind.MANAGED, x = 270, y = 0)
+    private val androidId = addModule(ModuleKind.ANDROID, x = 0, y = 120)
     private val scanId = addModule(ModuleKind.SCANNER, x = 540, y = 0)
+    private val defaultSplitterId = addModule(ModuleKind.SPLITTER, x = 540, y = 250)
+    private val connectionId = addModule(ModuleKind.CONNECTION, x = 810, y = 0)
+    private val auditId = addModule(ModuleKind.AUDIT, x = 810, y = 430)
     private var scannerOutputs = emptySet<Long>()
     private var pendingScanFeedback = false
     private var currentSnapshot: WorldSnapshot
 
     init {
-        addEdge(WorldPort(androidId, 0), WorldPort(managedId, 0))
-        addEdge(WorldPort(managedId, 0), WorldPort(scanId, 0))
+        addEdge(WorldPort(androidId, 0), WorldPort(scanId, 0))
+        addEdge(WorldPort(androidId, 1), WorldPort(defaultSplitterId, 0))
+        addEdge(WorldPort(scanId, 0), WorldPort(connectionId, 0))
+        addEdge(WorldPort(defaultSplitterId, 0), WorldPort(connectionId, 1))
+        addEdge(WorldPort(scanId, 1), WorldPort(auditId, 0))
+        addEdge(WorldPort(defaultSplitterId, 1), WorldPort(auditId, 1))
         currentSnapshot = rebuild()
     }
 
@@ -79,8 +96,11 @@ internal class WorldRouter {
         ensureOpen()
         val mapped = (managedByAndroid ?: androidMappings.keys).intersect(observed.keys)
         val modes = observed.mapValues { it.value.mode }
+        val directAccess = observed.values.any { it.directAccess }
         if (modes == interfaceModes && androidMappings.keys == mapped &&
-            observed.all { (name, iface) -> modules[interfaces[name]]?.radio == iface.phy }) return
+            observed.all { (name, iface) -> modules[interfaces[name]]?.radio == iface.phy } &&
+            (!directAccess || bottomInterfaceAccess)) return
+        if (directAccess) bottomInterfaceAccess = true
         interfaceModes = modes
         androidMappings.keys.retainAll(mapped)
         (mapped - androidMappings.keys).sorted().forEach { androidMappings[it] = nextId++ }
@@ -101,7 +121,86 @@ internal class WorldRouter {
             modules[id] = modules.getValue(id).copy(radio = iface.phy)
             interfaces[name] = id
         }
+        synchronizeAutomaticHardwareRoutes(observed)
         changed()
+    }
+
+    private fun synchronizeAutomaticHardwareRoutes(
+        observed: Map<String, WirelessInterfaceNetlink.RadioInterface>,
+    ) {
+        val wlanNames = if (bottomInterfaceAccess) {
+            observed.keys.filter { it.startsWith("wlan") }.sorted()
+        } else {
+            emptyList()
+        }
+        (automaticManagedBranches.keys - wlanNames.toSet()).toList().forEach(::removeAutomaticManagedBranch)
+        wlanNames.forEachIndexed { index, name ->
+            val current = automaticManagedBranches[name]
+            if (current != null && automaticManagedBranchValid(name, current)) return@forEachIndexed
+            if (current != null) removeAutomaticManagedBranch(name)
+            val y = 560 + index * 180
+            val manager = addModule(ModuleKind.CARD_MANAGER, x = 0, y = y)
+            val splitter = addModule(ModuleKind.SPLITTER, x = 540, y = y)
+            automaticManagedBranches[name] = AutomaticManagedBranch(manager, splitter)
+            connectNext(requireNotNull(interfaces[name]), manager)
+            connectNext(manager, splitter)
+            connectNext(splitter, connectionId)
+            connectNext(splitter, auditId)
+        }
+
+        val firstWlanByPhy = wlanNames.mapNotNull { name ->
+            observed[name]?.phy?.let { phy -> phy to name }
+        }.groupBy({ it.first }, { it.second }).mapValues { (_, names) -> names.min() }
+        (automaticMonitorBranches.keys - firstWlanByPhy.keys).toList().forEach(::removeAutomaticMonitorBranch)
+        firstWlanByPhy.toSortedMap().entries.forEachIndexed { index, (phy, name) ->
+            val current = automaticMonitorBranches[phy]
+            if (current != null && current.interfaceName == name && automaticMonitorBranchValid(current)) {
+                return@forEachIndexed
+            }
+            if (current != null) removeAutomaticMonitorBranch(phy)
+            val y = 560 + wlanNames.size * 180 + index * 180
+            val capture = addModule(ModuleKind.CAPTURE, x = 540, y = y)
+            automaticMonitorBranches[phy] = AutomaticMonitorBranch(name, capture)
+            connectNext(requireNotNull(automaticManagedBranches[name]).manager, capture)
+        }
+    }
+
+    private fun automaticManagedBranchValid(name: String, branch: AutomaticManagedBranch): Boolean {
+        val source = interfaces[name] ?: return false
+        return modules[branch.manager]?.kind == ModuleKind.CARD_MANAGER &&
+            modules[branch.splitter]?.kind == ModuleKind.SPLITTER &&
+            hasEdge(source, branch.manager) && hasEdge(branch.manager, branch.splitter) &&
+            hasEdge(branch.splitter, connectionId) &&
+            hasEdge(branch.splitter, auditId)
+    }
+
+    private fun automaticMonitorBranchValid(branch: AutomaticMonitorBranch): Boolean {
+        val manager = automaticManagedBranches[branch.interfaceName]?.manager ?: return false
+        return modules[branch.capture]?.kind == ModuleKind.CAPTURE && hasEdge(manager, branch.capture)
+    }
+
+    private fun hasEdge(from: Long, to: Long): Boolean =
+        edges.values.any { it.from.moduleId == from && it.to.moduleId == to }
+
+    private fun connectNext(from: Long, to: Long) {
+        val output = generateSequence(0) { it + 1 }.first { index ->
+            edges.values.none { it.from == WorldPort(from, index) }
+        }
+        val input = generateSequence(0) { it + 1 }.first { index ->
+            edges.values.none { it.to == WorldPort(to, index) }
+        }
+        connect(WorldPort(from, output), WorldPort(to, input))
+    }
+
+    private fun removeAutomaticManagedBranch(name: String) {
+        val branch = automaticManagedBranches.remove(name) ?: return
+        removeModule(branch.manager)
+        removeModule(branch.splitter)
+    }
+
+    private fun removeAutomaticMonitorBranch(phy: String) {
+        val branch = automaticMonitorBranches.remove(phy) ?: return
+        removeModule(branch.capture)
     }
 
     @Synchronized
@@ -145,18 +244,19 @@ internal class WorldRouter {
     }
 
     @Synchronized
-    fun managerInputs(): Map<Long, String> {
+    fun managerInputs(): Map<Long, ManagerInput> {
         ensureOpen()
         return modules.values.filter { it.kind == ModuleKind.CARD_MANAGER }.mapNotNull { module ->
             val edge = edges.values.firstOrNull { it.to.moduleId == module.id } ?: return@mapNotNull null
             val binding = bindings[edge.id]?.takeIf { it.type == FlowType.INTERFACE } ?: return@mapNotNull null
             val name = modules.getValue(binding.backend).name
-            if (interfaceModes[name] == 2) module.id to name else null
+            val mode = interfaceModes[name] ?: return@mapNotNull null
+            if (mode == 2 || mode == 6) module.id to ManagerInput(name, mode) else null
         }.toMap()
     }
 
     @Synchronized
-    fun managerState(ready: Map<Long, String>, errors: Map<Long, String>) {
+    fun managerState(ready: Map<Long, ManagerInput>, errors: Map<Long, String>) {
         ensureOpen()
         if (usableManagers == ready && managerErrors == errors) return
         usableManagers.clear()
@@ -167,40 +267,49 @@ internal class WorldRouter {
     }
 
     @Synchronized
-    fun scanRoutes(worldId: String, moduleId: Long): List<ManagedRoute> {
-        ensureWorld(worldId)
-        val module = requireNotNull(modules[moduleId]) { "模块已移除" }
-        if (module.recipe == null) return emptyList()
-        val type = when (module.kind) {
-            ModuleKind.SCANNER -> FlowType.MANAGED
-            ModuleKind.CONNECTION, ModuleKind.AUDIT -> FlowType.SCAN
-            else -> return emptyList()
-        }
-        return incoming(moduleId).asSequence().map { it.second }
-            .filter { it.type == type }.flatMap { it.managedRoutes.asSequence() }.distinct().toList()
+    fun setAndroidSourceAvailable(available: Boolean) {
+        ensureOpen()
+        if (androidSourceAvailable == available) return
+        androidSourceAvailable = available
+        changed()
     }
 
     @Synchronized
-    fun connectionRouteIfPresent(worldId: String, moduleId: Long): ManagedRoute? {
+    fun scannerInputs(worldId: String, moduleId: Long): List<ManagedInput> {
         ensureWorld(worldId)
-        return connectionRoute(worldId, moduleId)
+        val module = requireNotNull(modules[moduleId]) { "模块已移除" }
+        if (module.kind != ModuleKind.SCANNER || module.recipe != WorldRecipe.SCAN) return emptyList()
+        return incoming(moduleId).mapNotNull { (edge, binding) ->
+            if (binding.type != FlowType.MANAGED) return@mapNotNull null
+            val route = binding.managedRoutes.singleOrNull() ?: return@mapNotNull null
+            ManagedInput(edge.id, edge.to.index, route)
+        }.sortedWith(compareBy<ManagedInput> { it.index }.thenBy { it.wire })
     }
 
     @Synchronized
-    fun connectionRoute(worldId: String, moduleId: Long): ManagedRoute? {
+    fun scanInputs(worldId: String, moduleId: Long): List<ScanInput> {
         ensureWorld(worldId)
-        val module = requireNotNull(modules[moduleId]) { "模块已移除" }
-        if (module.recipe != WorldRecipe.CONNECT) return null
-        return managedRoute(moduleId)
+        return incoming(moduleId).mapNotNull { (edge, binding) ->
+            if (binding.type != FlowType.SCAN) return@mapNotNull null
+            binding.scanEndpoints.singleOrNull()?.let { ScanInput(edge.id, edge.to.index, it) }
+        }.sortedWith(compareBy<ScanInput> { it.index }.thenBy { it.wire })
     }
 
     @Synchronized
-    fun wpsRoute(worldId: String, moduleId: Long): ManagedRoute? {
+    fun connectionInputs(worldId: String, moduleId: Long): List<ManagedInput> {
         ensureWorld(worldId)
         val module = requireNotNull(modules[moduleId]) { "模块已移除" }
-        if (module.kind != ModuleKind.CONNECTION || module.recipe != WorldRecipe.CONNECT) return null
-        return managedRoute(moduleId)
+        if (module.kind != ModuleKind.CONNECTION || module.recipe != WorldRecipe.CONNECT) return emptyList()
+        return incoming(moduleId).mapNotNull { (edge, binding) ->
+            if (binding.type != FlowType.MANAGED) return@mapNotNull null
+            val route = binding.managedRoutes.singleOrNull() ?: return@mapNotNull null
+            ManagedInput(edge.id, edge.to.index, route)
+        }.sortedWith(compareBy<ManagedInput> { it.index }.thenBy { it.wire })
     }
+
+    @Synchronized
+    fun connectionInput(worldId: String, moduleId: Long, inputId: Long): ManagedInput? =
+        connectionInputs(worldId, moduleId).firstOrNull { it.wire == inputId }
 
     @Synchronized
     fun wpsRouteDiagnostic(worldId: String, moduleId: Long): String {
@@ -213,21 +322,39 @@ internal class WorldRouter {
                 "backendName=${backend?.name},backendStatus=${backend?.status},backendRecipe=${backend?.recipe}"
         }
         return "module=$moduleId,kind=${module?.kind},recipe=${module?.recipe},status=${module?.status}," +
-            "incoming=$incoming,managedRoute=${managedRoute(moduleId)}"
+            "incoming=$incoming,managedInputs=${connectionInputs(worldId, moduleId)}"
     }
 
     @Synchronized
-    fun auditRoute(worldId: String, moduleId: Long): ManagedRoute? {
+    fun auditReady(worldId: String, moduleId: Long): Boolean {
         ensureWorld(worldId)
         val module = requireNotNull(modules[moduleId]) { "模块已移除" }
-        if (module.kind != ModuleKind.AUDIT || module.recipe != WorldRecipe.AUDIT) return null
-        return managedRoute(moduleId)
+        return module.kind == ModuleKind.AUDIT && module.recipe == WorldRecipe.AUDIT
     }
 
-    private fun managedRoute(moduleId: Long): ManagedRoute? {
-        return incoming(moduleId).firstOrNull { it.second.type == FlowType.MANAGED }
-            ?.second?.managedRoutes?.singleOrNull()
+    @Synchronized
+    fun auditRoutes(worldId: String, moduleId: Long): List<ManagedRoute> {
+        if (!auditReady(worldId, moduleId)) return emptyList()
+        return auditInputs(worldId, moduleId).map { it.route }
     }
+
+    /**
+     * 漏洞检测调度以接入模块的每条MANAGED线路为窗口。这里保留线路ID和输入口，
+     * 不按后端、来源名称或路由值合并；同一上游经不同线路接入时仍是不同输入。
+     */
+    @Synchronized
+    fun auditInputs(worldId: String, moduleId: Long): List<ManagedInput> {
+        if (!auditReady(worldId, moduleId)) return emptyList()
+        return incoming(moduleId).mapNotNull { (edge, binding) ->
+            if (binding.type != FlowType.MANAGED) return@mapNotNull null
+            val route = binding.managedRoutes.singleOrNull() ?: return@mapNotNull null
+            ManagedInput(edge.id, edge.to.index, route)
+        }.sortedWith(compareBy<ManagedInput> { it.index }.thenBy { it.wire })
+    }
+
+    @Synchronized
+    fun auditInput(worldId: String, moduleId: Long, inputId: Long): ManagedInput? =
+        auditInputs(worldId, moduleId).firstOrNull { it.wire == inputId }
 
     @Synchronized
     fun captureInputs(worldId: String, moduleId: Long): List<MonitorInput> {
@@ -236,19 +363,24 @@ internal class WorldRouter {
         if (modules[moduleId]?.recipe != WorldRecipe.CAPTURE) return emptyList()
         return incoming(moduleId).mapNotNull { (edge, binding) ->
             if (binding.type != FlowType.MONITOR) return@mapNotNull null
-            val source = MonitorSource(binding.source.moduleId, binding.sourceName ?: return@mapNotNull null)
-            MonitorInput(edge.id, edge.to.index, source)
+            val route = binding.monitorRoute ?: return@mapNotNull null
+            MonitorInput(edge.id, edge.to.index, route)
         }.sortedBy { it.index }
     }
 
     @Synchronized
-    fun validMonitorSource(source: MonitorSource): Boolean {
-        return edges.values.any { edge ->
-            edge.from.moduleId == source.converter && bindings[edge.id]?.let { binding ->
-                binding.type == FlowType.MONITOR && binding.sourceName == source.interfaceName
-            } == true
-        }
+    fun validMonitorRoute(route: MonitorRoute): Boolean =
+        modules[route.endpoint]?.kind == ModuleKind.CARD_MANAGER && usableManagers[route.endpoint]?.mode == 6
+
+    @Synchronized
+    fun validManagedRoute(route: ManagedRoute): Boolean = when {
+        route.endpoint == androidId -> androidSourceAvailable
+        modules[route.endpoint]?.kind == ModuleKind.CARD_MANAGER -> usableManagers[route.endpoint]?.mode == 2
+        else -> false
     }
+
+    @Synchronized
+    fun systemManagedEndpoint(endpoint: Long): Boolean = endpoint == androidId
 
     @Synchronized
     fun captureFailures(errors: Map<Long, String>) {
@@ -265,39 +397,9 @@ internal class WorldRouter {
     }
 
     @Synchronized
-    fun setLock(worldId: String, moduleId: Long, acquire: Boolean, input: Int? = null) {
-        ensureWorld(worldId)
-        val kind = requireNotNull(modules[moduleId]) { "模块已移除" }.kind
-        require(kind == ModuleKind.CONNECTION || kind == ModuleKind.AUDIT || kind == ModuleKind.CAPTURE) { "该模块不提供这个操作" }
-        if (!acquire) {
-            if (locks.values.removeAll { lock ->
-                edges[lock.wireId]?.to?.let { it.moduleId == moduleId && (input == null || it.index == input) } == true
-            }) changed()
-            return
-        }
-        if (modules[moduleId]?.recipe == null) return
-        val wires = incoming(moduleId).filter { (edge, binding) ->
-            (input == null || edge.to.index == input) && when (kind) {
-                ModuleKind.CONNECTION, ModuleKind.AUDIT -> binding.type == FlowType.MANAGED
-                else -> binding.type == FlowType.MONITOR
-            }
-        }.map { it.first.id }
-        if (input != null) check(wires.isNotEmpty()) { "请求锁的输入线路为空" }
-        for (id in wires) {
-            if (id in locks || id !in bindings) continue
-            val path = lockPath(edges.getValue(id))
-            if (path.isNotEmpty()) {
-                locks[id] = Lock(id, path)
-                changed()
-            }
-        }
-    }
-
-    @Synchronized
     fun close() {
         closed = true
         bindings.clear()
-        locks.clear()
     }
 
     private fun ensureOpen() = check(!closed) { "世界已关闭" }
@@ -335,17 +437,6 @@ internal class WorldRouter {
         addEdge(from, to)
     }
 
-    private fun lockPath(wire: Edge): Map<Long, Long> {
-        val branches = mutableMapOf<Long, Long>()
-        val inputs = edges.values.associateBy { it.to }
-        var edge = wire
-        while (modules[edge.from.moduleId]?.kind == ModuleKind.SPLITTER) {
-            if (branches.put(edge.from.moduleId, edge.id) != null) return emptyMap()
-            edge = inputs[WorldPort(edge.from.moduleId, 0)] ?: return emptyMap()
-        }
-        return branches
-    }
-
     private fun incoming(moduleId: Long): List<Pair<Edge, Binding>> =
         edges.values.filter { it.to.moduleId == moduleId }.mapNotNull { edge ->
             bindings[edge.id]?.let { edge to it }
@@ -363,11 +454,6 @@ internal class WorldRouter {
 
     private fun rebuild(): WorldSnapshot {
         bindings.clear()
-        locks.values.removeAll { lock ->
-            val edge = edges[lock.wireId]
-            edge == null || lockPath(edge) != lock.branches
-        }
-        val branches = locks.values.flatMap { it.branches.entries }.associate { it.key to it.value }
         val outgoing = edges.values.groupBy { it.from.moduleId }
         val queue = ArrayDeque<Pair<Edge, Binding>>()
 
@@ -377,14 +463,21 @@ internal class WorldRouter {
             backend: Long = moduleId,
             managedRoutes: List<ManagedRoute> = emptyList(),
             sourceName: String? = null,
+            managerMode: Int? = null,
+            scanEndpoints: List<Long> = emptyList(),
+            monitorRoute: MonitorRoute? = null,
         ) {
-            val binding = Binding(WorldPort(moduleId, 0), type, backend, managedRoutes, sourceName)
+            val binding = Binding(WorldPort(moduleId, 0), type, backend, managedRoutes, sourceName,
+                managerMode, scanEndpoints, monitorRoute)
             outgoing[moduleId].orEmpty().forEach { queue.add(it to binding) }
         }
 
         modules.forEach { (id, module) ->
             when (module.kind) {
-                ModuleKind.ANDROID -> publish(id, FlowType.ANDROID)
+                ModuleKind.ANDROID -> if (androidSourceAvailable) {
+                    val route = ManagedRoute(id, "系统API", false)
+                    publish(id, FlowType.MANAGED, id, listOf(route), route.name)
+                }
                 ModuleKind.INTERFACE -> publish(id, FlowType.INTERFACE, sourceName = module.name)
                 else -> Unit
             }
@@ -400,51 +493,39 @@ internal class WorldRouter {
             val sink = modules.getValue(edge.to.moduleId)
             // 多输入扫描控制器等到全部上游到达后再决定输出。
             if (sink.kind == ModuleKind.SCANNER || sink.kind.panel) continue
-            val mode = interfaceModes[modules[binding.backend]?.name]
+            val mode = binding.managerMode ?: interfaceModes[modules[binding.backend]?.name]
             val recipe = sink.kind.recipes.firstOrNull { it.matches(mapOf(binding.type to 1), mode) } ?: continue
             if (sink.kind == ModuleKind.SPLITTER) {
                 for (child in outgoing[sink.id].orEmpty()) {
-                    if (branches[sink.id] == null || branches[sink.id] == child.id) queue.add(child to binding)
+                    queue.add(child to binding)
                 }
             } else if (recipe.output != null && emitted.add(sink.id)) {
                 when (sink.kind) {
                     ModuleKind.CARD_MANAGER -> {
                         val name = binding.sourceName ?: continue
-                        if (usableManagers[sink.id] != name) continue
-                        publish(sink.id, requireNotNull(recipe.output), sink.id,
-                            listOf(ManagedRoute(
-                                ManagedProvider.CARD_MANAGER,
-                                sink.id,
-                                name,
-                                setOf(ManagedCapability.WPS, ManagedCapability.LOCAL_MAC),
-                            )), name)
-                    }
-                    ModuleKind.MANAGED -> {
-                        val routes = when (recipe) {
-                            WorldRecipe.SYSTEM_MANAGED -> listOf(ManagedRoute(ManagedProvider.ANDROID, binding.backend))
-                            WorldRecipe.CARD_MANAGED -> binding.managedRoutes
-                            else -> emptyList()
+                        val managerMode = interfaceModes[name] ?: continue
+                        when (recipe) {
+                            WorldRecipe.MANAGER -> {
+                                val route = ManagedRoute(sink.id, name, true)
+                                publish(sink.id, FlowType.MANAGED, sink.id, listOf(route), name, managerMode)
+                            }
+                            WorldRecipe.MONITOR_MANAGER -> {
+                                val route = MonitorRoute(sink.id, name)
+                                publish(sink.id, FlowType.MONITOR, sink.id,
+                                    sourceName = name, managerMode = managerMode, monitorRoute = route)
+                            }
+                            else -> Unit
                         }
-                        if (routes.isEmpty()) continue
-                        publish(sink.id, requireNotNull(recipe.output), routes.single().endpoint,
-                            routes, routes.single().sourceName)
                     }
-                    ModuleKind.MONITOR -> publish(sink.id, requireNotNull(recipe.output), binding.backend,
-                        sourceName = binding.sourceName)
                     else -> publish(sink.id, requireNotNull(recipe.output), sink.id)
                 }
             }
         }
         // 扫描流只可被功能页消费。直接送入另一个扫描控制器的输出在下一轮参与其配方。
-        val scannerRoutes = modules.values.filter { it.kind == ModuleKind.SCANNER }.associate { scanner ->
-            scanner.id to incoming(scanner.id).asSequence().map { it.second }
-                .filter { it.type == FlowType.MANAGED }
-                .flatMap { it.managedRoutes.asSequence() }.distinct().toList()
-        }
         fun deliverScans(sources: Set<Long>) {
             for (source in sources) for (edge in outgoing[source].orEmpty()) {
                 bindings[edge.id] = Binding(WorldPort(source, edge.from.index), FlowType.SCAN, source,
-                    scannerRoutes[source].orEmpty())
+                    scanEndpoints = listOf(source))
             }
         }
         val scanners = modules.values.filter { it.kind == ModuleKind.SCANNER }
@@ -452,21 +533,23 @@ internal class WorldRouter {
         deliverScans(previous)
         val scannerInputs = scanners.associate { it.id to inputCounts(it.id) }
         val matchedScanners = scannerInputs.filterValues { WorldRecipe.SCAN.matches(it, null) }.keys
-        val next = matchedScanners - actionErrors.keys
+        val next = matchedScanners
         for (source in previous) outgoing[source].orEmpty().forEach { bindings.remove(it.id) }
         scannerOutputs = next
         deliverScans(next)
         pendingScanFeedback = scanners.any { WorldRecipe.SCAN.matches(inputCounts(it.id), null) != (it.id in matchedScanners) }
 
-        if (locks.keys.removeAll { it !in bindings }) return rebuild()
         val errors = mutableMapOf<Long, String>()
         for ((id, module) in modules.toMap()) {
             val counts = scannerInputs[id] ?: inputCounts(id)
             val input = byModule[id]?.firstOrNull()?.let { bindings[it.id] }
             val mode = input?.let { interfaceModes[modules[it.backend]?.name] }
             val recipes = module.kind.recipes
-            val recipe = if (module.kind == ModuleKind.SCANNER) WorldRecipe.SCAN.takeIf { id in matchedScanners }
-                else recipes.firstOrNull { it.matches(counts, mode) }
+            val recipe = when (module.kind) {
+                ModuleKind.ANDROID -> WorldRecipe.SYSTEM.takeIf { androidSourceAvailable }
+                ModuleKind.SCANNER -> WorldRecipe.SCAN.takeIf { id in matchedScanners }
+                else -> recipes.firstOrNull { it.matches(counts, mode) }
+            }
             if (recipe == null) actionErrors.remove(id)
             val error = managerErrors[id] ?: captureErrors[id] ?: actionErrors[id]
             val status = when {
@@ -495,7 +578,7 @@ internal class WorldRouter {
         }
         return WorldSnapshot(
             id, revision, modules.values.toList(), userWires + mappedWires,
-            errors, locks.keys.mapNotNull { edges[it]?.to?.moduleId }.distinct(),
+            errors, emptyList(),
         )
     }
 }

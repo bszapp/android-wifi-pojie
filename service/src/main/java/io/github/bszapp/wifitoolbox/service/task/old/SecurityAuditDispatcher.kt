@@ -2,6 +2,8 @@ package io.github.bszapp.wifitoolbox.service.task.old
 
 import android.os.SystemClock
 import io.github.bszapp.wifitoolbox.contract.task.*
+import io.github.bszapp.wifitoolbox.service.ManagedAuditController
+import io.github.bszapp.wifitoolbox.service.ManagedAuditInput
 import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -12,9 +14,8 @@ import java.util.concurrent.TimeUnit
  * 调度线程只负责领号、开窗与收尾，[entries] 的读写也只发生在它身上；真正阻塞在连接上的
  * 工作交给工作线程，结果经 [outcomes] 回流。这样两种模式共用同一套状态机：
  *
- * - 系统API使用唯一的连接焦点名额。
- * - 网卡方式只使用选中的可用网卡，空闲窗口按最久未尝试
- *   优先领一个排队记录；一张网卡一次只跑一个密码，做完一次尝试（成功/错误/异常）就回到
+ * - 每条MANAGED输入线都是一个独立窗口，空闲窗口按最久未尝试
+ *   优先领一个排队记录；一条输入线一次只跑一个密码，做完一次尝试（成功/错误/异常）就回到
  *   队尾重新排号，窗口随即交还给下一个任务。
  *
  * 共享字典池按领取法运转：成员手头空了就向池子申领一个互不相同的候选并占住它，
@@ -22,14 +23,12 @@ import java.util.concurrent.TimeUnit
  */
 internal class SecurityAuditDispatcher(
     initialConfig: PskSecurityAuditConfig,
-    private val worker: PskSecurityAuditConnectWorker,
-    /** 可作为普通 Wi-Fi 客户端的网卡；多线程模式下作为可分配的窗口。 */
-    private val interfaces: () -> List<String> = { emptyList() },
+    private val managed: ManagedAuditController,
     initialPinConfig: WpsSecurityAuditConfig = WpsSecurityAuditConfig(),
     private val createPinAttempt: (WpsSecurityAuditTarget, WpsSecurityAuditConfig, TaskContext, () -> Unit) -> WpsSecurityAuditAttempt,
 ) {
     @Volatile private var config = initialConfig
-    @Volatile private var pinConfig = initialPinConfig
+    @Volatile private var pinConfig = initialPinConfig.withSharedAuditBehavior(initialConfig)
     private val updates = LinkedBlockingQueue<Command>()
     private val entries = mutableListOf<Entry>()
     private val pins = mutableListOf<WpsSecurityAuditAttempt>()
@@ -45,9 +44,6 @@ internal class SecurityAuditDispatcher(
     private var historyUpdatedAt = 0L
     @Volatile private var accepting = true
 
-    private var cachedInterfaces: List<String> = emptyList()
-    private var interfaceScannedAt = 0L
-
     fun isAccepting(): Boolean = synchronized(updates) { accepting }
 
     fun currentConfig(): PskSecurityAuditConfig = config
@@ -61,7 +57,7 @@ internal class SecurityAuditDispatcher(
 
     fun configurePins(value: WpsSecurityAuditConfig): Boolean = synchronized(updates) {
         if (!accepting) return false
-        updates.offer(Command.ConfigurePins(value))
+        updates.offer(Command.ConfigurePins(value.withSharedAuditBehavior(config)))
         true
     }
 
@@ -167,10 +163,8 @@ internal class SecurityAuditDispatcher(
             entries.forEach { it.attemptToken++ }
             pins.forEach { it.requestStop() }
             drainRunning()
-            auditContext()?.let { context ->
-                runCatching { worker.closeNetworkCardSession(context) }
-                    .onFailure { context.log("关闭持久网卡脚本会话失败：${it.message ?: it.javaClass.name}") }
-            }
+            auditContext()?.let { context -> runCatching { managed.closeUnused(emptySet(), context) }
+                .onFailure { context.log("关闭MANAGED连接会话失败：${it.message ?: it.javaClass.name}") } }
             entries.filter { it.record.active }.forEach {
                 it.record = it.record.copy(state = PskSecurityAuditNetworkState.STOPPED,
                     stage = null, nextAttemptAt = null, updatedAt = System.currentTimeMillis(),
@@ -186,63 +180,54 @@ internal class SecurityAuditDispatcher(
 
     // ------------------------------------------------------------------ 调度
 
-    /** 当前没被占用的窗口；系统 API 的窗口是连接焦点名额，网卡方式是接口名。 */
-    private fun freeWindows(): List<String> {
-        val cards = if (config.connectionMethod == PskSecurityAuditConnectionMethod.NETWORK_CARD || pins.any { it.active })
-            enumerateInterfaces().filter { it in config.selectedInterfaces } else emptyList()
-        val all = if (config.connectionMethod == PskSecurityAuditConnectionMethod.SYSTEM && entries.any { it.active })
-            listOf(SYSTEM_CONNECTION_FOCUS) + cards else cards
-        val used = running.values.mapTo(mutableSetOf()) { it.window }
-        return all.filterNot { it in used }
+    /** 每条接入模块的MANAGED线路都是独立窗口，不按来源名称或后端合并。 */
+    private fun availableInputs(): List<ManagedAuditInput> = managed.inputs()
+
+    private fun dictionaryInputs(): List<ManagedAuditInput> = availableInputs().filter {
+        it.source !in config.managedSourceBlacklist
     }
 
-    /**
-     * 枚举可作为普通 Wi-Fi 客户端的网卡：p2p*、没有 phy80211 的、以及非 managed
-     * 类型（如 monitor）的接口都会被 [WirelessInterfaceNetlink.managedInterfaceNames] 排除。
-     * 每隔一小段时间才重新探测，避免每个调度轮次都打一次 nl80211。
-     */
-    private fun enumerateInterfaces(): List<String> {
-        val now = SystemClock.elapsedRealtime()
-        if (cachedInterfaces.isEmpty() || now - interfaceScannedAt >= INTERFACE_SCAN_INTERVAL_MS) {
-            interfaceScannedAt = now
-            cachedInterfaces = interfaces().filter { it.matches(INTERFACE_NAME) }.distinct()
-        }
-        return cachedInterfaces
+    private fun wpsInputs(): List<ManagedAuditInput> = availableInputs().filter(ManagedAuditInput::supportsWps)
+
+    private fun allInputs(): List<ManagedAuditInput> =
+        (dictionaryInputs() + wpsInputs()).distinctBy(ManagedAuditInput::id)
+
+    private fun freeWindows(): List<ManagedAuditInput> {
+        val used = running.values.mapTo(mutableSetOf()) { it.input.id }
+        return allInputs().filterNot { it.id in used }
     }
 
     /** 把空闲窗口交给排队记录：最久未尝试的先上，领不到候选的（共享池被占满）跳过。 */
     private fun dispatch() {
-        if (running.values.any { it.window == SYSTEM_CONNECTION_FOCUS }) return
         val free = freeWindows()
         if (free.isEmpty()) return
         val waiting = (entries.filter { it.active }.map { it.lastAttemptAt to it.record.id } +
             pins.filter { it.active }.map { it.lastAttemptAt to it.record.id }).sortedBy { it.first }
-        val orderedWindows = free.sortedBy { window ->
-            val systemWindow = window == SYSTEM_CONNECTION_FOCUS
+        val dictionaryIds = dictionaryInputs().mapTo(hashSetOf(), ManagedAuditInput::id)
+        val wpsIds = wpsInputs().mapTo(hashSetOf(), ManagedAuditInput::id)
+        val orderedWindows = free.sortedBy { input ->
             waiting.firstOrNull { (_, id) ->
                 if (id in running) false
                 else entries.firstOrNull { it.record.id == id }?.let {
                     it.readyAt <= SystemClock.elapsedRealtime() &&
-                        systemWindow == (config.connectionMethod == PskSecurityAuditConnectionMethod.SYSTEM) &&
+                        input.id in dictionaryIds &&
                         (it.pool == null || it.heldIndex != null || it.pool?.claimable() == true)
                 } ?: pins.firstOrNull { it.record.id == id }?.let {
-                    !systemWindow && it.readyAt <= SystemClock.elapsedRealtime()
+                    input.id in wpsIds && it.readyAt <= SystemClock.elapsedRealtime()
                 } ?: false
             }?.first ?: Long.MAX_VALUE
         }
-        for (window in orderedWindows) {
-            if (running.values.any { it.window == SYSTEM_CONNECTION_FOCUS }) break
-            if (window == SYSTEM_CONNECTION_FOCUS && running.isNotEmpty()) continue
+        for (input in orderedWindows) {
             for ((_, id) in waiting) {
                 if (running.containsKey(id)) continue
                 val dictionary = entries.firstOrNull { it.record.id == id }
                 val pin = pins.firstOrNull { it.record.id == id }
-                val systemWindow = window == SYSTEM_CONNECTION_FOCUS
                 if (dictionary != null && dictionary.active &&
-                    systemWindow == (config.connectionMethod == PskSecurityAuditConnectionMethod.SYSTEM) &&
-                    dictionary.readyAt <= SystemClock.elapsedRealtime() && start(dictionary, window)) break
-                if (pin != null && pin.active && !systemWindow && pin.readyAt <= SystemClock.elapsedRealtime()) {
-                    startPin(pin, window)
+                    input.id in dictionaryIds &&
+                    dictionary.readyAt <= SystemClock.elapsedRealtime() && start(dictionary, input)) break
+                if (pin != null && pin.active && input.id in wpsIds &&
+                    pin.readyAt <= SystemClock.elapsedRealtime()) {
+                    startPin(pin, input)
                     break
                 }
             }
@@ -251,49 +236,46 @@ internal class SecurityAuditDispatcher(
 
     private fun auditContext(): TaskContext? = entries.firstOrNull()?.context ?: pins.firstOrNull()?.context
 
-    private fun startPin(pin: WpsSecurityAuditAttempt, window: String) {
+    private fun startPin(pin: WpsSecurityAuditAttempt, input: ManagedAuditInput) {
         val child = pin.context.forAttempt(pin.record.ssid, {}, {
             pin.ensureRunning()
-            if (window !in config.selectedInterfaces) throw AttemptChanged()
+            if (!managed.contains(input.id) || wpsInputs().none { it.id == input.id }) throw AttemptChanged()
         }, { config }, AuditRecordKind.WPS)
-        val selected = config.copy(connectionMethod = PskSecurityAuditConnectionMethod.NETWORK_CARD)
-        val job = Job(pin.record.id, window, pin.record.ssid, "", null, selected,
+        val job = Job(pin.record.id, input, pin.record.ssid, "", null, config,
             child, SystemClock.elapsedRealtime(), 0, pin)
         running[pin.record.id] = job
         pin.lastAttemptAt = job.startedAt
         try {
             Thread({
                 try {
-                    pin.runAttempt(window, worker, child)
-                    outcomes.offer(Outcome.PinFinished(job.recordId, window))
+                    pin.runAttempt(input, managed, child)
+                    outcomes.offer(Outcome.PinFinished(job.recordId, input.id))
                 } catch (error: ConnectionCleanupException) {
-                    outcomes.offer(Outcome.CleanupFailed(job.recordId, window, error))
+                    outcomes.offer(Outcome.CleanupFailed(job.recordId, input.id, error))
                 } catch (error: Throwable) {
                     pin.context.log("PIN尝试异常：${error.message ?: error.javaClass.name}")
-                    outcomes.offer(Outcome.PinFinished(job.recordId, window))
+                    outcomes.offer(Outcome.PinFinished(job.recordId, input.id))
                 }
-            }, "security-audit-pin-$window").apply { isDaemon = true; start() }
+            }, "security-audit-pin-${input.id}").apply { isDaemon = true; start() }
         } catch (error: Throwable) {
             running.remove(pin.record.id)
             throw error
         }
     }
 
-    /** 取消选择后先等本轮清理完毕，再关闭持久会话；wlan0会话关闭时恢复系统supplicant。 */
+    /** 取消选择后先等本轮清理完毕，再关闭持久会话。 */
     private fun closeUnusedNetworkCardSessions() {
         val context = auditContext() ?: return
-        val keep = if (config.connectionMethod == PskSecurityAuditConnectionMethod.NETWORK_CARD || pins.any { it.active })
-            config.selectedInterfaces.toMutableSet() else mutableSetOf<String>()
-        running.values.filter { it.config.connectionMethod == PskSecurityAuditConnectionMethod.NETWORK_CARD }
-            .forEach { keep.add(it.window) }
-        worker.closeUnusedNetworkCardSessions(keep, context)
+        val keep = allInputs().mapTo(mutableSetOf(), ManagedAuditInput::id)
+        running.values.forEach { keep.add(it.input.id) }
+        managed.closeUnused(keep, context)
     }
 
     /**
      * 让一个记录占用 [window] 跑一次密码尝试；返回 false 表示这次没跑起来（共享池领不到
      * 候选或字典已尽），调用方应把窗口让给下一个候选。
      */
-    private fun start(entry: Entry, window: String): Boolean {
+    private fun start(entry: Entry, input: ManagedAuditInput): Boolean {
         if (running.containsKey(entry.record.id)) return false
         val pool = entry.pool
         val position = if (pool == null) entry.record.completed
@@ -314,8 +296,11 @@ internal class SecurityAuditDispatcher(
         val child = entry.context.forAttempt(entry.record.input.ssid, { progress ->
             // 工作线程只投递数据，记录改写统一回到调度线程，避免并发写同一条记录。
             if (progress is TaskProgress.ConnectWifi) stages.offer(StageUpdate(entry.record.id, token, progress.stage))
-        }, { if (token != entry.attemptToken) throw AttemptChanged() }, { config })
-        val job = Job(entry.record.id, window, entry.record.input.ssid, password, mac,
+        }, {
+            if (token != entry.attemptToken || !managed.contains(input.id) ||
+                dictionaryInputs().none { it.id == input.id }) throw AttemptChanged()
+        }, { config })
+        val job = Job(entry.record.id, input, entry.record.input.ssid, password, mac,
             selectedConfig, child, started, position)
         running[entry.record.id] = job
         val previousAttemptIndex = entry.record.lastAttemptIndex
@@ -323,13 +308,13 @@ internal class SecurityAuditDispatcher(
             entry.record = entry.record.copy(state = PskSecurityAuditNetworkState.CONNECTING, config = selectedConfig,
                 attempts = entry.record.attempts + 1, nextAttemptAt = null,
                 updatedAt = System.currentTimeMillis(),
-                window = window, attemptPassword = password, lastAttemptIndex = position,
+                window = input.displayName, attemptPassword = password, lastAttemptIndex = position,
                 message = if (mac != null) "正在尝试：$password\nMAC：$mac" else "正在尝试：$password",
                 stage = ConnectWifiStage.ROUTER_COMMUNICATION)
             entry.context.log("[${entry.record.input.ssid}] 尝试字典第 ${position + 1}/${entry.passwords.size} 位" +
-                " 窗口=$window" + (mac?.let { " mac=$it" } ?: ""))
+                " 窗口=${input.displayName}" + (mac?.let { " mac=$it" } ?: ""))
             publish()
-            Thread({ runJob(job, entry) }, "psk-security-audit-$window").apply {
+            Thread({ runJob(job) }, "psk-security-audit-${input.id}").apply {
                 isDaemon = true
                 start()
             }
@@ -348,35 +333,27 @@ internal class SecurityAuditDispatcher(
     }
 
     /** 工作线程：只跑阻塞的连接与清理，全程不改写 [entries] 里的记录字段。 */
-    private fun runJob(job: Job, entry: Entry) {
-        var result = ConnectionAttemptResult.ERROR
+    private fun runJob(job: Job) {
         var duration = 0L
         try {
-            try {
-                result = worker.performTaskLogic(job.ssid, job.password, job.mac, job.config,
-                    job.window, job.child) {
-                    // 该标记是给调度线程的 forgetNetwork 用的，因此必须写回记录本身。
-                    entry.systemConfiguration = true
-                    entry.configurationCleanupAttempted = false
-                }
-            } finally {
-                // 旧版先记录连接耗时，再清理连接；清理不计入密码尝试耗时。
-                duration = SystemClock.elapsedRealtime() - job.startedAt
-                try { worker.cleanConnection(job.config.connectionMethod, job.window, job.child) }
-                catch (error: Exception) { throw ConnectionCleanupException(error) }
-            }
-            outcomes.offer(Outcome.Finished(job.recordId, job.window, result, duration))
+            val attempt = managed.runPsk(
+                job.input.id, job.ssid, job.password, job.mac, job.config, job.child,
+            )
+            duration = attempt.durationMillis
+            outcomes.offer(Outcome.Finished(job.recordId, job.input.id, attempt.result, duration,
+                rejectionDescription = attempt.rejectionDescription,
+                configurationPrepared = attempt.configurationPrepared))
         } catch (_: AttemptChanged) {
             Thread.interrupted()
-            outcomes.offer(Outcome.Aborted(job.recordId, job.window))
+            outcomes.offer(Outcome.Aborted(job.recordId, job.input.id))
         } catch (_: InterruptedException) {
             // 任务停止：交还窗口，收尾由调度线程统一处理。
-            outcomes.offer(Outcome.Aborted(job.recordId, job.window))
+            outcomes.offer(Outcome.Aborted(job.recordId, job.input.id))
         } catch (error: ConnectionCleanupException) {
-            outcomes.offer(Outcome.CleanupFailed(job.recordId, job.window, error))
+            outcomes.offer(Outcome.CleanupFailed(job.recordId, job.input.id, error))
         } catch (error: Exception) {
-            entry.context.log("[${job.ssid}] 执行异常：${error.message ?: error.javaClass.name}")
-            outcomes.offer(Outcome.Finished(job.recordId, job.window, ConnectionAttemptResult.ERROR, duration,
+            job.child.log("[${job.ssid}] 执行异常：${error.message ?: error.javaClass.name}")
+            outcomes.offer(Outcome.Finished(job.recordId, job.input.id, ConnectionAttemptResult.ERROR, duration,
                 error.message ?: error.javaClass.name))
         }
     }
@@ -468,25 +445,28 @@ internal class SecurityAuditDispatcher(
             is Outcome.PinFinished -> return
         }
         val ssid = job.ssid.replace("\r", "\\r").replace("\n", "\\n")
-        val interfacePrefix = if (job.config.connectionMethod == PskSecurityAuditConnectionMethod.NETWORK_CARD)
-            "${job.window}:" else ""
-        if (errorText != null) {
-            context.logAuditResult("[$interfacePrefix$ssid] E:${errorText.replace('\r', ' ').replace('\n', ' ')}")
-            return
-        }
-        val finished = outcome as Outcome.Finished
-        val result = when (finished.result) {
-            ConnectionAttemptResult.SUCCESS -> "成功"
-            ConnectionAttemptResult.FAILED -> "失败(${finished.duration}ms)"
-            ConnectionAttemptResult.TIMEOUT -> "超时"
-            ConnectionAttemptResult.REJECTED -> "路由器拒绝接入"
-            ConnectionAttemptResult.ERROR -> error("异常结果应输出异常日志")
-        }
+        val source = job.input.logSource
         val password = job.password.replace("\r", "\\r").replace("\n", "\\n")
-        context.logAuditResult("$interfacePrefix($ssid,$password):$result")
+        val result = if (errorText != null) {
+            "异常(${errorText.replace('\r', ' ').replace('\n', ' ')})"
+        } else {
+            val finished = outcome as Outcome.Finished
+            when (finished.result) {
+                ConnectionAttemptResult.SUCCESS -> "成功"
+                ConnectionAttemptResult.FAILED -> "失败(${finished.duration}ms)"
+                ConnectionAttemptResult.TIMEOUT -> "超时"
+                ConnectionAttemptResult.REJECTED -> "路由器拒绝接入"
+                ConnectionAttemptResult.ERROR -> error("异常结果应输出异常日志")
+            }
+        }
+        context.logAuditResult("$source:PSK($ssid,$password):$result")
     }
 
     private fun finishAttempt(entry: Entry, job: Job, outcome: Outcome.Finished, context: TaskContext) {
+        if (outcome.configurationPrepared) {
+            entry.configurationInputId = job.input.id
+            entry.configurationCleanupAttempted = false
+        }
         val result = outcome.result
         val duration = outcome.duration
         val position = job.position
@@ -535,7 +515,7 @@ internal class SecurityAuditDispatcher(
                     entry.readyAt = PskSecurityAuditQueue.readyAt(entry.lastAttemptAt, delay)
                     entry.record = entry.record.copy(retryCount = count,
                         state = if (delay > 0) PskSecurityAuditNetworkState.COOLDOWN else PskSecurityAuditNetworkState.QUEUED,
-                        message = "${if (result == ConnectionAttemptResult.TIMEOUT) "超时" else worker.rejectionDescription ?: "路由器拒绝接入"}，第 $count 次重试",
+                        message = "${if (result == ConnectionAttemptResult.TIMEOUT) "超时" else outcome.rejectionDescription ?: "路由器拒绝接入"}，第 $count 次重试",
                         nextAttemptAt = PskSecurityAuditQueue.displayTime(entry.readyAt))
                 }
             }
@@ -641,7 +621,7 @@ internal class SecurityAuditDispatcher(
                 pins += createPinAttempt(target, pinConfig, update.context) { updates.offer(Command.PinChanged) }
             }
             is Command.ConfigurePins -> {
-                pinConfig = update.config
+                pinConfig = update.config.withSharedAuditBehavior(config)
                 pins.filter { it.active }.forEach { it.configure(pinConfig) }
             }
             Command.PinChanged -> Unit
@@ -687,11 +667,11 @@ internal class SecurityAuditDispatcher(
             }
             is Command.Configure -> {
                 config = update.config
+                pinConfig = pinConfig.withSharedAuditBehavior(config)
+                pins.filter { it.active }.forEach { it.configure(pinConfig) }
+                val enabledInputIds = dictionaryInputs().mapTo(hashSetOf(), ManagedAuditInput::id)
                 running.values.filter { job ->
-                    job.pin == null && (
-                    job.config.connectionMethod != config.connectionMethod ||
-                        job.config.connectionMethod == PskSecurityAuditConnectionMethod.NETWORK_CARD &&
-                        job.window !in config.selectedInterfaces)
+                    job.pin == null && job.input.id !in enabledInputIds
                 }.forEach { job -> entries.firstOrNull { it.record.id == job.recordId }?.let { it.attemptToken++ } }
                 entries.filter { it.record.active }.forEach {
                     it.record = it.record.copy(config = config)
@@ -766,15 +746,13 @@ internal class SecurityAuditDispatcher(
             }
         }
         // 所有内部测试记录归属同一个顶层任务；窗口清单是该调度器的资源视图。
-        val windows = if (config.connectionMethod == PskSecurityAuditConnectionMethod.NETWORK_CARD || pins.any { it.active })
-            enumerateInterfaces().filter { it in config.selectedInterfaces } else emptyList()
-        val visibleWindows = if (running.values.any { it.window == SYSTEM_CONNECTION_FOCUS })
-            listOf(SYSTEM_CONNECTION_FOCUS) + windows else windows
+        val visibleWindows = allInputs().map(ManagedAuditInput::displayName)
         auditContext()?.publishAuditNetworks(config, entries.map { it.record } + pins.map { it.record }, visibleWindows, pinConfig)
     }
 
     private fun forgetNetwork(entry: Entry, context: TaskContext) {
-        if (!entry.systemConfiguration || entry.configurationCleanupAttempted) return
+        val inputId = entry.configurationInputId ?: return
+        if (entry.configurationCleanupAttempted) return
         entry.configurationCleanupAttempted = true
         try {
             val successful = entries.lastOrNull {
@@ -786,11 +764,9 @@ internal class SecurityAuditDispatcher(
                 if (password.isNullOrEmpty()) {
                     context.log("[${entry.record.input.ssid}] 已有成功记录但无可恢复的密码，保留网络配置")
                 } else {
-                    worker.retainSuccessfulNetwork(entry.record.input.ssid, password)
-                    context.log("[${entry.record.input.ssid}] 已恢复成功记录的网络配置")
+                    managed.restoreOrForget(inputId, entry.record.input.ssid, password, context)
                 }
-            } else if (worker.forgetNetwork(entry.record.input.ssid)) context.log("[${entry.record.input.ssid}] 已遗忘网络配置")
-            else context.log("[${entry.record.input.ssid}] 未找到可遗忘的网络配置")
+            } else managed.restoreOrForget(inputId, entry.record.input.ssid, null, context)
         } catch (error: Exception) {
             context.log("[${entry.record.input.ssid}] 遗忘网络失败：${error.message ?: error.javaClass.name}")
         }
@@ -804,10 +780,6 @@ internal class SecurityAuditDispatcher(
      * 每次更换等价于阈值 0，即每次尝试都换新。
      */
     private fun selectMac(entry: Entry, config: PskSecurityAuditConfig): String? {
-        if (config.connectionMethod != PskSecurityAuditConnectionMethod.NETWORK_CARD) {
-            entry.mac = null
-            return null
-        }
         return when (config.macMode) {
             PskSecurityAuditMacMode.DEVICE -> { entry.mac = null; null }
             PskSecurityAuditMacMode.EVERY_ATTEMPT -> randomMacAddress().also { entry.mac = it }
@@ -831,18 +803,19 @@ internal class SecurityAuditDispatcher(
         entry.record.input.ssid to (entry.record.groupId ?: entry.record.id)
 
     /** 一次占用某张网卡的尝试；只有调度线程会创建和销毁它。 */
-    private class Job(val recordId: String, val window: String, val ssid: String, val password: String,
+    private class Job(val recordId: String, val input: ManagedAuditInput, val ssid: String, val password: String,
         val mac: String?, val config: PskSecurityAuditConfig, val child: TaskContext,
         val startedAt: Long, val position: Int, val pin: WpsSecurityAuditAttempt? = null)
 
     private sealed interface Outcome {
         val recordId: String
-        val window: String
-        data class PinFinished(override val recordId: String, override val window: String) : Outcome
-        data class Finished(override val recordId: String, override val window: String,
-            val result: ConnectionAttemptResult, val duration: Long, val errorMessage: String? = null) : Outcome
-        data class Aborted(override val recordId: String, override val window: String) : Outcome
-        data class CleanupFailed(override val recordId: String, override val window: String,
+        val inputId: Long
+        data class PinFinished(override val recordId: String, override val inputId: Long) : Outcome
+        data class Finished(override val recordId: String, override val inputId: Long,
+            val result: ConnectionAttemptResult, val duration: Long, val errorMessage: String? = null,
+            val rejectionDescription: String? = null, val configurationPrepared: Boolean = false) : Outcome
+        data class Aborted(override val recordId: String, override val inputId: Long) : Outcome
+        data class CleanupFailed(override val recordId: String, override val inputId: Long,
             val cause: ConnectionCleanupException) : Outcome
     }
 
@@ -895,7 +868,7 @@ internal class SecurityAuditDispatcher(
         var mac: String? = null,
         // 排队中的记录尚未提交系统配置；停止它不能清理同 SSID 其他记录正在使用的配置。
         // 工作线程回写、调度线程读取，因此需要 volatile。
-        @field:Volatile var systemConfiguration: Boolean = false,
+        @field:Volatile var configurationInputId: Long? = null,
         @field:Volatile var configurationCleanupAttempted: Boolean = false,
         /** 共享池中当前占领的候选；重试冷却期间保持，独立记录恒为 null。 */
         var heldIndex: Int? = null,
@@ -922,9 +895,6 @@ internal class SecurityAuditDispatcher(
 
     private companion object {
         val SECURE_RANDOM = java.security.SecureRandom()
-        const val SYSTEM_CONNECTION_FOCUS = "系统连接名额"
-        val INTERFACE_NAME = Regex("[A-Za-z0-9_.-]{1,15}")
-        const val INTERFACE_SCAN_INTERVAL_MS = 1000L
         const val POLL_WITH_RUNNING_MS = 200L
         const val IDLE_POLL_MS = 200L
         const val WINDOW_DRAIN_POLL_MS = 200L

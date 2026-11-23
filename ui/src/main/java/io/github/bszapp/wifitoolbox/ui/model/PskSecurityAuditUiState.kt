@@ -73,7 +73,7 @@ class PskSecurityAuditUiState(
     private val tasks: ITaskController,
     private val scanResults: kotlinx.coroutines.flow.StateFlow<List<ScanResult>>,
     private val savedWifiList: kotlinx.coroutines.flow.StateFlow<io.github.bszapp.wifitoolbox.contract.wifilist.SavedWifiList?>,
-    val availableInterfaces: kotlinx.coroutines.flow.StateFlow<List<String>>,
+    val availableManagedSources: kotlinx.coroutines.flow.StateFlow<List<String>>,
     private val scope: CoroutineScope,
 ) {
     constructor(app: Application, controller: IAppController, scope: CoroutineScope) : this(
@@ -82,8 +82,13 @@ class PskSecurityAuditUiState(
         scanResults = controller.wifiList.state.map { it.scanResults }
             .stateIn(scope, SharingStarted.Eagerly, emptyList()),
         savedWifiList = controller.wifiList.savedWifiList,
-        availableInterfaces = controller.wifiList.modeState.map {
-            it?.smartInterfaces?.managedInterfaces.orEmpty()
+        availableManagedSources = controller.wifiList.modeState.map { state ->
+            buildList {
+                add("系统API")
+                state?.smartInterfaces?.managedInterfaces.orEmpty().forEach { name ->
+                    add(name)
+                }
+            }
         }.stateIn(scope, SharingStarted.Eagerly, emptyList()),
         scope = scope,
     )
@@ -104,6 +109,8 @@ class PskSecurityAuditUiState(
     init {
         scope.launch { config.collect { value -> _sheet.update { it.copy(config = value) } } }
         scope.launch { wpsConfig.collect { value -> _wpsForm.update { it.copy(config = value) } } }
+        val normalizedPin = currentWpsConfig().withSharedAuditBehavior(currentConfig())
+        if (normalizedPin != currentWpsConfig()) tasks.configureWpsSecurityAudit(normalizedPin)
     }
 
     // 任务 FAB 与任务详情 sheet 需要两类审计任务（字典/WPS）；
@@ -136,7 +143,10 @@ class PskSecurityAuditUiState(
     }
     fun changeConfig(config: PskSecurityAuditConfig) {
         tasks.configurePskSecurityAudit(config)
+        val pin = currentWpsConfig().withSharedAuditBehavior(config)
+        tasks.configureWpsSecurityAudit(pin)
         _sheet.update { it.copy(config = config) }
+        _wpsForm.update { it.copy(config = pin) }
     }
 
     fun manualNetwork() { _sheet.value = PskSecurityAuditSheetState(show = true,
@@ -342,10 +352,8 @@ class PskSecurityAuditUiState(
     }
     private fun runningWpsBatch() = wpsBatch.value?.takeIf { it.snapshot.state == TaskExecutionState.RUNNING }
 
-    fun setDetailedLogging(kind: AuditRecordKind, enabled: Boolean) {
-        if (kind == AuditRecordKind.WPS) changeWpsConfig(currentWpsConfig().copy(detailedLogging = enabled))
-        else changeConfig(currentConfig().copy(detailedLogging = enabled))
-    }
+    fun setDetailedLogging(enabled: Boolean) =
+        changeConfig(currentConfig().copy(detailedLogging = enabled))
 
     fun changeLogPanel(value: AuditLogPanelConfig) = tasks.configureLogPanel(value)
 
@@ -402,11 +410,11 @@ class PskSecurityAuditUiState(
         ssid = history.value.filterIsInstance<AuditHistoryRecord.Dictionary>().firstOrNull { it.id == recordId }?.ssid.orEmpty()) }
 
     // ── PIN漏洞检测 ────────────────────────────────────────────────────────
-    fun configureWps() { _wpsForm.value = WpsAuditSheetState(show = true,
-        page = WpsAuditSheetPage.CONFIGURATION, config = currentWpsConfig()) }
+    fun configureWps() = configure(NormalWifiSubmode.SECURITY_AUDIT)
     fun changeWpsConfig(config: WpsSecurityAuditConfig) {
-        tasks.configureWpsSecurityAudit(config)
-        _wpsForm.update { it.copy(config = config) }
+        val normalized = config.withSharedAuditBehavior(currentConfig())
+        tasks.configureWpsSecurityAudit(normalized)
+        _wpsForm.update { it.copy(config = normalized) }
     }
 
     fun openWpsNetwork(ssid: String, saved: Boolean, accessPoints: List<ScanResult>) {

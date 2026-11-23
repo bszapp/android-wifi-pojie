@@ -14,29 +14,41 @@ internal interface ServiceTask {
 internal enum class ConnectionAttemptResult { SUCCESS, FAILED, TIMEOUT, REJECTED, ERROR }
 internal class ConnectionCleanupException(cause: Throwable) : Exception(cause)
 
+/** MANAGED连接控制器向任务回传过程事件的纯Kotlin接口。 */
+internal interface ManagedConnectionSink {
+    val auditConfiguration: (() -> io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditConfig)?
+    val attemptError: String?
+    fun ensureRunning()
+    fun log(text: String)
+    fun logAuditResult(text: String)
+    fun recordAttemptError(text: String)
+    fun updateProgress(progress: TaskProgress)
+}
+
 internal class TaskContext(
     private val taskId: Long,
     private val manager: TaskManager,
     private val progressReceiver: ((TaskProgress) -> Unit)? = null,
     private val checkAttempt: (() -> Unit)? = null,
     private val logPrefix: String = "",
-    val auditConfiguration: (() -> io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditConfig)? = null,
+    override val auditConfiguration: (() -> io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditConfig)? = null,
     private val auditKind: io.github.bszapp.wifitoolbox.contract.task.AuditRecordKind? = null,
-) : WpsSessionContext {
+) : ManagedConnectionSink {
     fun recordCapturedNetwork(network: io.github.bszapp.wifitoolbox.contract.task.WpsCapturedNetwork) =
         manager.recordCapturedNetwork(taskId, network)
 
     override fun log(text: String) = manager.appendLog(taskId, logPrefix + text, auditKind = auditKind)
 
     /** 每次尝试的精简结果或异常，不受详细日志开关过滤。 */
-    override fun logAuditResult(text: String) = manager.appendLog(taskId, text, compactAuditEntry = true)
+    override fun logAuditResult(text: String) =
+        manager.appendLog(taskId, text, compactAuditEntry = true, auditKind = auditKind)
 
-    @Volatile var attemptError: String? = null
+    @Volatile override var attemptError: String? = null
         private set
 
-    fun recordAttemptError(text: String) { attemptError = text }
+    override fun recordAttemptError(text: String) { attemptError = text }
 
-    fun updateProgress(progress: TaskProgress) {
+    override fun updateProgress(progress: TaskProgress) {
         if (progressReceiver != null) progressReceiver.invoke(progress)
         else manager.updateProgress(taskId, progress)
     }

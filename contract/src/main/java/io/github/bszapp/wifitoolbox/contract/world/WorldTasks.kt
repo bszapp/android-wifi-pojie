@@ -16,6 +16,7 @@ data class WorldConnectionStart(
     val localMac: String = "",
     val config: ConnectWifiTaskConfig? = null,
     val replaceExisting: Boolean = false,
+    val managedInputId: Long = -1L,
 ) : Parcelable
 
 @Parcelize
@@ -28,12 +29,13 @@ data class WorldWpsStart(
     val continuousCapture: Boolean = false,
     val useIncompleteProtocol: Boolean = true,
     val ignoreRepeatedDevices: Boolean = true,
+    val managedInputId: Long = -1L,
 ) : Parcelable
 
 /** WPS-PBC 运行配置与结果，供旧版 WpsPbcTaskSheet 直接复用。 */
 @Parcelize
 data class WorldWpsState(
-    val sourceName: String = "",
+    val inputName: String = "",
     val ssid: String = "",
     val pin: String = "",
     val targetMac: String = "",

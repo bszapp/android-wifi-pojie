@@ -25,7 +25,11 @@ internal object WirelessInterfaceNetlink {
             else if (readInterfaceType(device.index) == 2) name else null
         }.sorted()
 
-    data class RadioInterface(val phy: String?, val mode: Int)
+    data class RadioInterface(
+        val phy: String?,
+        val mode: Int,
+        val directAccess: Boolean = true,
+    )
 
     fun worldInterfaces(): Map<String, RadioInterface> =
         NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().mapNotNull { device ->
@@ -35,7 +39,7 @@ internal object WirelessInterfaceNetlink {
             if (!link.exists()) return@mapNotNull null
             val phy = runCatching { link.canonicalFile.name }.getOrNull()?.takeUnless { it == link.name }
             // 保留实际观察到的接口。无法读取模式时，依赖该模式的配方不会匹配。
-            device.name to RadioInterface(phy, 0)
+            device.name to RadioInterface(phy, 0, directAccess = false)
         }.toMap()
 
     private fun readInterfaceType(index: Int): Int = readRadio(index).mode

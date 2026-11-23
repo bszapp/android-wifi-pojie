@@ -11,23 +11,17 @@ import io.github.bszapp.wifitoolbox.contract.task.ITaskController
 
 enum class FlowType(val label: String) {
     INTERFACE("网卡接口"),
-    ANDROID("系统网络API"),
-    MANAGER("网卡管理控制流"),
     MANAGED("managed控制流"),
     MONITOR("monitor控制流"),
     SCAN("扫描控制流"),
-    NETWORK_DATA("网络数据控制流"),
 }
 
 enum class ModuleKind(val label: String, val panel: Boolean = false, val external: Boolean = false) {
     ANDROID("Android网络管理", external = true),
     INTERFACE("网卡接口", external = true),
     CARD_MANAGER("网卡管理器"),
-    MANAGED("managed转换器"),
-    MONITOR("monitor转换器"),
     SPLITTER("分流器"),
     SCANNER("扫描控制器"),
-    NETWORK_DATA("系统网络数据转换器"),
     CONNECTION("网络连接", panel = true),
     AUDIT("漏洞检测", panel = true),
     CAPTURE("监听模式", panel = true),
@@ -35,8 +29,7 @@ enum class ModuleKind(val label: String, val panel: Boolean = false, val externa
 
 fun ModuleKind.inputCount(): Int = when (this) {
     ModuleKind.ANDROID, ModuleKind.INTERFACE -> 0
-    ModuleKind.CONNECTION -> 2
-    ModuleKind.AUDIT, ModuleKind.SCANNER, ModuleKind.CAPTURE -> Int.MAX_VALUE
+    ModuleKind.CONNECTION, ModuleKind.AUDIT, ModuleKind.SCANNER, ModuleKind.CAPTURE -> Int.MAX_VALUE
     else -> 1
 }
 
@@ -97,6 +90,25 @@ data class WorldLinkInfo(
     val hidden: Boolean? = null, val mldAddress: String? = null, val mloId: Int? = null,
 ) : Parcelable
 
+@Parcelize
+data class WorldManagedInputState(
+    val inputId: Long,
+    val inputIndex: Int,
+    val name: String,
+    val available: Boolean,
+    val connectedName: String? = null,
+    val connectedId: Int? = null,
+    val connectionState: String? = null,
+    val controls: Set<WorldAction> = emptySet(),
+    val wifiEnabled: Boolean? = null,
+    val pairingState: String? = null,
+    val failure: String? = null,
+    val ipv4Address: String? = null,
+    val link: WorldLinkInfo? = null,
+    val supportsWps: Boolean = false,
+    val localMacSupported: Boolean = false,
+) : Parcelable
+
 @Suppress("DEPRECATION")
 fun android.net.wifi.WifiInfo.toWorldLinkInfo(): WorldLinkInfo {
     val sdk = android.os.Build.VERSION.SDK_INT
@@ -130,8 +142,10 @@ data class WorldScan(
     val failure: String? = null,
     val ipv4Address: String? = null,
     val link: WorldLinkInfo? = null,
-    val wpsSourceName: String? = null,
+    val wpsInputName: String? = null,
     val localMacSupported: Boolean = false,
+    val managedInputs: List<WorldManagedInputState> = emptyList(),
+    val auditManagedSources: List<String> = emptyList(),
 ) : Parcelable
 
 @Parcelize

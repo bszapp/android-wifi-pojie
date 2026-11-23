@@ -65,7 +65,7 @@ import kotlinx.parcelize.Parcelize
  *
  * WPS-PBC 任务只允许在普通网卡模式且容器环境已配置时启动，与系统扫描或底层扫描来源无关。
  * 终端创建统一检查 Root 权限及容器安装情况。任务通过 Service 管理的
- * chroot 终端运行 `/wlantool` 工作目录中的 wps.py 双 FIFO 会话。run 命令指定 mode=pbc、
+ * 网卡控制器通过常驻managed_connect.py双FIFO会话提交通用WPS请求。run命令指定operation=wps、mode=pbc、
  * mac、localMac、excludeMacs、completeProtocol；终端使用输入中的interfaceName。FIFO log事件原样携带脚本每条非空输出，包括
  * E-Hash、AuthKey 等调试内容；控制台保留相同输出，Service 只把 FIFO 日志写入任务日志一次。
  * progress 事件携带 requestId、stage、packet、direction；阶段及 M1～M8 的发送/接收
@@ -80,18 +80,16 @@ import kotlinx.parcelize.Parcelize
  * 保存网络时只新增或更新 Android 网络配置，并明确关闭该配置的自动加入，不触发连接。捕获
  * 结果按每次获取顺序保留，不按 BSSID、SSID 或密码去重；其中 mac 表示目标接入点 BSSID。
  * 普通网卡模式只约束任务的启动时机。任务获得 ID 后独立运行，切换扫描来源不得停止任务；
- * 会话初始化时释放所选网卡的当前连接；仅wlan0挂起系统supplicant，整个任务保持挂起，退出前确认恢复。
- * 其他网卡不暂停系统控制。本机MAC在每轮结束或取消后恢复。
+ * 会话按所选MANAGED输入线路逐级转发到网卡控制器。本机MAC在每轮结束或取消后恢复。
  * 只有显式停止任务、任务自行结束或 Service 进程结束时才结束当前任务终端。
  *
  * ## WpsPinTask
  *
  * 仅使用用户输入的一个 PIN，不枚举或生成 PIN。普通模式的 Root 服务从当前扫描快照中
- * 选择同 SSID、带 WPS 广播的最强接入点，PIN 是否可用由实际握手返回。通过 chroot 中 wps.py 的双 FIFO 会话发送
- * run 请求（requestId、mac、pin、可选 localMac），接收 ready/log/progress/result/stopped。localMac 为本机
+ * 选择同 SSID、带 WPS 广播的最强接入点，PIN 是否可用由实际握手返回。通过MANAGED输入线路向网卡控制器的
+ * 常驻managed_connect.py双FIFO会话发送run请求（requestId、operation、mac、pin、可选localMac），接收ready、日志、进度、结果和停止事件。localMac为本机
  * MAC，留空使用该轮开始时网卡的 MAC；每轮结束或取消后恢复原 MAC 和网卡 flags。会话初始化时复用
- * managed_connect的当前连接释放逻辑。终端使用输入中的interfaceName，仅wlan0挂起系统supplicant，
- * 结束时恢复并确认后才结束任务；其他网卡不暂停系统控制。
+ * managed_connect的当前连接释放逻辑。下游模块不接触网卡名，也不暂停系统控制。
  * 脚本普通控制台输出原样进入任务日志；凭据通过 FIFO 结果进入现有 WPS 结果分页。
  * 获取后自动调用同一保存网络 API，不自动连接；保存失败通过错误广播报告并保留结果。
  * FINISHED 仍仅表示执行结束，具体成败写入日志。
