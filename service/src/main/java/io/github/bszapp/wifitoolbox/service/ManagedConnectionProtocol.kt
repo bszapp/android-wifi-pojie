@@ -25,6 +25,7 @@ internal data class ManagedConnectRequest(
     val savedNetworkId: Int = -1,
     val replaceExisting: Boolean = false,
     val localMac: String? = null,
+    val deviceName: String? = null,
     val timeoutMillis: Long,
     val handshakeTimeoutMillis: Long? = null,
     val maxHandshakeAttempts: Int? = null,
@@ -65,6 +66,8 @@ internal sealed interface ManagedResult {
         val connectionId: Int = -1,
         val configurationPrepared: Boolean = false,
         val rejectionDescription: String? = null,
+        val failureType: ManagedConnectionFailureType? = null,
+        val failureReason: String? = null,
     ) : ManagedResult
     data class Wps(
         val network: WpsCapturedNetwork?,
@@ -112,6 +115,10 @@ internal enum class ManagedConnectionFailureType {
     TOTAL_TIMEOUT,
     HANDSHAKE_TIMEOUT,
     HANDSHAKE_ATTEMPTS_EXCEEDED,
+    PASSWORD_ERROR,
+    ASSOCIATION_REJECTED,
+    DHCP_TIMEOUT,
+    CANCELLED,
     INTERFACE_DISABLED,
     BACKEND_FAILURE,
 }

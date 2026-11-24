@@ -186,7 +186,7 @@ internal class ManagedCardSession(
                     put("ssid", value.ssid)
                     put("passwords", JSONArray(listOf(value.credential)))
                     put("mac", value.localMac ?: JSONObject.NULL)
-                    put("hostname", deviceName())
+                    put("hostname", value.deviceName ?: deviceName())
                     put("hostnameEncoding", "gbk")
                     put("timeoutMillis", value.timeoutMillis)
                     put("handshakeTimeoutMillis", value.handshakeTimeoutMillis ?: JSONObject.NULL)
@@ -216,29 +216,71 @@ internal class ManagedCardSession(
         val text = value.optString("text")
         sink.userLog(text)
         val fields = value.optJSONObject("protocolFields") ?: JSONObject()
-        when (value.optString("protocolEvent")) {
-            "stage" -> when (fields.optString("stage")) {
-                "ROUTER_COMMUNICATION" -> sink.connectionState(state(ManagedConnectionStateType.ASSOCIATION_STARTED,
-                    ConnectWifiStage.ROUTER_COMMUNICATION))
-                "WPA_HANDSHAKE_1_OF_4" -> sink.connectionState(handshake(1, ConnectWifiStage.WPA_HANDSHAKE_1_OF_4))
-                "WPA_HANDSHAKE_2_OF_4" -> sink.connectionState(handshake(2, ConnectWifiStage.WPA_HANDSHAKE_2_OF_4))
-                "WPA_HANDSHAKE_3_OF_4" -> sink.connectionState(handshake(3, ConnectWifiStage.WPA_HANDSHAKE_3_OF_4))
-                "WPA_HANDSHAKE_4_OF_4" -> sink.connectionState(handshake(4, ConnectWifiStage.WPA_HANDSHAKE_4_OF_4))
-                "IP_NEGOTIATION" -> sink.connectionState(state(ManagedConnectionStateType.HANDSHAKE,
-                    ConnectWifiStage.IP_NEGOTIATION, 4))
+        return when (value.optString("protocolEvent")) {
+            "stage" -> {
+                when (fields.optString("stage")) {
+                    "ROUTER_COMMUNICATION" -> sink.connectionState(state(
+                        ManagedConnectionStateType.ASSOCIATION_STARTED, ConnectWifiStage.ROUTER_COMMUNICATION))
+                    "WPA_HANDSHAKE_1_OF_4" -> sink.connectionState(
+                        handshake(1, ConnectWifiStage.WPA_HANDSHAKE_1_OF_4))
+                    "WPA_HANDSHAKE_2_OF_4" -> sink.connectionState(
+                        handshake(2, ConnectWifiStage.WPA_HANDSHAKE_2_OF_4))
+                    "WPA_HANDSHAKE_3_OF_4" -> sink.connectionState(
+                        handshake(3, ConnectWifiStage.WPA_HANDSHAKE_3_OF_4))
+                    "WPA_HANDSHAKE_4_OF_4" -> sink.connectionState(
+                        handshake(4, ConnectWifiStage.WPA_HANDSHAKE_4_OF_4))
+                    "IP_NEGOTIATION" -> sink.connectionState(state(
+                        ManagedConnectionStateType.HANDSHAKE, ConnectWifiStage.IP_NEGOTIATION))
+                }
+                previous
             }
-            "target" -> sink.connectionState(state(ManagedConnectionStateType.ROUTER_ASSOCIATED,
-                ConnectWifiStage.ROUTER_COMMUNICATION, bssid = fields.optString("bssid")))
-            "completed", "handshakeOnlyCompleted" -> sink.connectionState(
-                state(ManagedConnectionStateType.SUCCEEDED, ConnectWifiStage.WPA_HANDSHAKE_4_OF_4, 4),
-            )
-        }
-        return when {
-            text == "[+] Diagnostic finished: success=true, cleanup completed=true" -> ManagedConnectionOutcome.SUCCESS
-            text.startsWith("[-] Association rejected") -> ManagedConnectionOutcome.REJECTED
-            text.startsWith("[-] Connectivity test failed:") && text.contains("TimeoutError") -> ManagedConnectionOutcome.TIMEOUT
-            text.startsWith("[-] Connectivity test failed:") -> ManagedConnectionOutcome.FAILED
-            text.startsWith("[-] Cleanup failed") -> ManagedConnectionOutcome.ERROR
+            "target" -> {
+                sink.connectionState(state(ManagedConnectionStateType.ROUTER_ASSOCIATED,
+                    ConnectWifiStage.ROUTER_COMMUNICATION, bssid = fields.optString("bssid")))
+                previous
+            }
+            "completed" -> {
+                sink.connectionState(state(ManagedConnectionStateType.SUCCEEDED,
+                    ConnectWifiStage.IP_NEGOTIATION))
+                ManagedConnectionOutcome.SUCCESS
+            }
+            "handshakeOnlyCompleted" -> {
+                sink.connectionState(state(ManagedConnectionStateType.SUCCEEDED,
+                    ConnectWifiStage.WPA_HANDSHAKE_4_OF_4, 4))
+                ManagedConnectionOutcome.SUCCESS
+            }
+            "passwordError" -> {
+                sink.connectionState(state(ManagedConnectionStateType.PASSWORD_ERROR,
+                    ConnectWifiStage.ROUTER_COMMUNICATION))
+                previous
+            }
+            "associationRejected" -> {
+                sink.connectionState(state(ManagedConnectionStateType.ASSOCIATION_REJECTED,
+                    ConnectWifiStage.ROUTER_COMMUNICATION,
+                    reason = fields.optionalNonBlankString("description")))
+                ManagedConnectionOutcome.REJECTED
+            }
+            "connectionResult" -> {
+                val failureType = fields.optionalNonBlankString("failureType")
+                    ?.let(ManagedConnectionFailureType::valueOf)
+                val reason = fields.optionalNonBlankString("reason")
+                when (failureType) {
+                    ManagedConnectionFailureType.PASSWORD_ERROR -> sink.connectionState(state(
+                        ManagedConnectionStateType.PASSWORD_ERROR,
+                        ConnectWifiStage.ROUTER_COMMUNICATION,
+                        reason = reason,
+                    ))
+                    ManagedConnectionFailureType.HANDSHAKE_TIMEOUT,
+                    ManagedConnectionFailureType.HANDSHAKE_ATTEMPTS_EXCEEDED -> sink.connectionState(state(
+                        ManagedConnectionStateType.HANDSHAKE_FAILED,
+                        ConnectWifiStage.WPA_HANDSHAKE_2_OF_4,
+                        reason = reason,
+                    ))
+                    else -> Unit
+                }
+                ManagedConnectionOutcome.valueOf(fields.getString("outcome"))
+            }
+            "failed", "cleanupError" -> ManagedConnectionOutcome.ERROR
             else -> previous
         }
     }
@@ -252,13 +294,21 @@ internal class ManagedCardSession(
         ManagedRequest.Scan, ManagedRequest.ReadState -> ManagedResult.State(readState(value))
         is ManagedRequest.Disconnect, is ManagedRequest.StoreCredential, is ManagedRequest.Forget,
         is ManagedRequest.WifiPower -> ManagedResult.Accepted
-        is ManagedRequest.Connect -> ManagedResult.Connection(
-            outcome = if (value.optBoolean("success")) ManagedConnectionOutcome.SUCCESS else observed,
-            ssid = request.value.ssid,
-            connectionId = value.optInt("connectionId", -1),
-            configurationPrepared = value.optBoolean("configurationPrepared"),
-            rejectionDescription = value.optString("rejectionDescription").takeIf(String::isNotBlank),
-        )
+        is ManagedRequest.Connect -> {
+            val failureType = value.optionalNonBlankString("failureType")
+                ?.let(ManagedConnectionFailureType::valueOf)
+            ManagedResult.Connection(
+                outcome = value.optionalNonBlankString("outcome")
+                    ?.let(ManagedConnectionOutcome::valueOf)
+                    ?: if (value.optBoolean("success")) ManagedConnectionOutcome.SUCCESS else observed,
+                ssid = request.value.ssid,
+                connectionId = value.optInt("connectionId", -1),
+                configurationPrepared = value.optBoolean("configurationPrepared"),
+                rejectionDescription = value.optionalNonBlankString("rejectionDescription"),
+                failureType = failureType,
+                failureReason = value.optionalNonBlankString("failureReason"),
+            )
+        }
         is ManagedRequest.Wps -> {
             val network = value.optJSONObject("network")?.let {
                 WpsCapturedNetwork(it.getString("ssid"), it.getString("mac"), it.getString("password"))
@@ -323,7 +373,8 @@ internal class ManagedCardSession(
         stage: ConnectWifiStage,
         step: Int? = null,
         bssid: String? = null,
-    ) = ManagedConnectionState(type, stage, step, bssid, null, SystemClock.elapsedRealtime())
+        reason: String? = null,
+    ) = ManagedConnectionState(type, stage, step, bssid, reason, SystemClock.elapsedRealtime())
 
     private fun handshake(step: Int, stage: ConnectWifiStage) =
         state(ManagedConnectionStateType.HANDSHAKE, stage, step)
@@ -378,3 +429,6 @@ internal class ManagedCardSession(
         input = null
     }
 }
+
+private fun JSONObject.optionalNonBlankString(name: String): String? =
+    if (!has(name) || isNull(name)) null else optString(name).takeIf(String::isNotBlank)

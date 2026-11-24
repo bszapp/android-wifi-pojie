@@ -31,10 +31,16 @@ HEADLINES = {
     'disconnectingThroughSupplicantSocket': ('*', 'Disconnecting {interface} through system supplicant socket (pid={pid}, fd={fd}, port ID={portId})'),
     'existingConnectionDisconnected': ('+', 'Previous interface connection disconnected'),
     'macSet': ('+', 'Station MAC set to {actual} (requested={requested}, original={original})'),
+    'supplicantStarted': ('*', 'Started wpa_supplicant for {interface} (pid={pid})'),
+    'supplicantConfiguration': ('i', 'wpa_supplicant accepted {field}={value}'),
+    'supplicantConnected': ('+', 'wpa_supplicant connected to {bssid} using {keyManagement}/{pairwiseCipher}'),
+    'passwordError': ('-', 'wpa_supplicant reported a password or authentication failure'),
+    'connectionResult': ('i', 'Connection ended: {outcome} ({failureType}): {reason}'),
+    'networkNotFound': ('!', "wpa_supplicant has not found SSID '{ssid}'"),
     'scanStarted': ('*', 'Scanning for the requested SSID'),
     'scanBusy': ('!', 'A scan is already running; waiting for results'),
     'unsupportedBss': ('!', 'Skipping unsupported WPA/RSN configuration at {bssid}'),
-    'target': ('*', 'Selected AP: {bssid} (frequency={frequency} MHz)'),
+    'target': ('*', 'Selected AP: {bssid}'),
     'eapolDropped': ('!', 'WPA: Dropping EAPOL packet: {reason}'),
     'otherEapol': ('i', 'WPA: Received a non-key EAPOL packet'),
     'tryingPsk': ('*', "Trying PSK '{password}'…"),
@@ -51,7 +57,7 @@ HEADLINES = {
     'dhcpTxSubmitted': ('*', 'DHCP: Sending {message} (xid={xid}, client={clientMac})'),
     'dhcpRx': ('*', 'DHCP: Received {dhcpType} (xid={xid}, offered address={offeredIp})'),
     'dhcpIgnored': ('!', 'DHCP: Ignoring packet: {reason}'),
-    'completed': ('+', 'Connectivity test passed: IP address {ip}/{prefix}; disconnecting immediately'),
+    'completed': ('+', 'Connectivity test passed: IP address {ip}/{prefix}'),
     'failed': ('-', 'Connectivity test failed: {error}'),
     'temporaryAddressRemoved': ('i', 'Removed temporary IPv4 address {ip}'),
     'disconnected': ('i', 'Test connection disconnected'),
@@ -106,6 +112,8 @@ def hexdump(label, value):
 
 def format_event(event, fields):
     display = DisplayFields({key: text(value) for key, value in fields.items()})
+    if event == 'supplicantLog':
+        return ['[wpa_supplicant] ' + text(fields.get('text', ''))]
     if event == 'stage':
         # These exact English lines are the stage contract consumed by Kotlin.
         return ['[*] Stage: ' + STAGE_MESSAGES[fields['stage']]]
@@ -122,7 +130,7 @@ def format_event(event, fields):
         level, template = HEADLINES.get(event, ('i', 'Diagnostic event: ' + text(event)))
         headline = '[%s] %s' % (level, template.format_map(display))
     lines = [headline]
-    if event == 'tryingPsk':
+    if event in ('tryingPsk', 'supplicantConfiguration'):
         return lines
     for key, value in fields.items():
         if key == 'trace':

@@ -103,6 +103,7 @@ internal class WorldConnectionTasks(
                 savedNetworkId = input.networkId,
                 replaceExisting = input.replaceExisting || input.action == WorldAction.CONNECT_REPLACE,
                 localMac = input.localMac.takeIf(String::isNotBlank),
+                deviceName = input.deviceName.trim().takeIf(String::isNotBlank),
                 timeoutMillis = config.timeoutMillis,
                 handshakeTimeoutMillis = config.failureFlags.handshakeTimeout?.handshakeStepTimeoutMillis,
                 maxHandshakeAttempts = config.failureFlags.handshakeAttemptsExceeded?.maxHandshakeAttempts,
@@ -115,8 +116,10 @@ internal class WorldConnectionTasks(
             when (result.outcome) {
                 ManagedConnectionOutcome.SUCCESS -> finish(task, WorldTaskPhase.SUCCEEDED,
                     if (input.action == WorldAction.TEST_CONNECTION) "测试连通性成功，连接已释放" else "连接成功")
-                ManagedConnectionOutcome.FAILED -> finish(task, WorldTaskPhase.FAILED, failureStage("连接失败", task))
-                ManagedConnectionOutcome.TIMEOUT -> finish(task, WorldTaskPhase.FAILED, failureStage("连接超时", task))
+                ManagedConnectionOutcome.FAILED -> finish(task, WorldTaskPhase.FAILED,
+                    result.failureReason ?: failureStage("连接失败", task))
+                ManagedConnectionOutcome.TIMEOUT -> finish(task, WorldTaskPhase.FAILED,
+                    result.failureReason ?: failureStage("连接超时", task))
                 ManagedConnectionOutcome.REJECTED -> finish(task, WorldTaskPhase.FAILED,
                     result.rejectionDescription ?: "路由器拒绝接入")
                 ManagedConnectionOutcome.ERROR -> finish(task, WorldTaskPhase.FAILED, "连接执行异常")

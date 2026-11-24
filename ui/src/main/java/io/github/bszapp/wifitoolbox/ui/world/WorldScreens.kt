@@ -478,6 +478,7 @@ private fun WorldFunctionPanel(
     val taskPanel = rememberModuleTasks(controller, world.worldId, module.id, active)
     var form by remember { mutableStateOf<ConnectWifiSheetContent?>(null) }
     var localMac by remember(form) { mutableStateOf("") }
+    var deviceName by remember(form) { mutableStateOf("") }
     val controls = scan?.controls.orEmpty()
     val managedInputs = scan?.managedInputs.orEmpty()
     val connectionInputs = managedInputs.filter {
@@ -812,24 +813,31 @@ private fun WorldFunctionPanel(
             routedSource = ({ ManagedInputSelector(connectionInputs, selectedConnectionInputId) {
                 selectedConnectionInputId = it
                 localMac = ""
+                deviceName = ""
             } }),
             routedAddress = if (selectedConnectionInput?.localMacSupported == true) ({
-                RoutedAddress(localMac) { localMac = it }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    RoutedAddress(localMac) { localMac = it }
+                    RoutedDeviceName(deviceName) { deviceName = it }
+                }
             }) else null,
             routedSavesOnConnect = selectedConnectionInput?.let { WorldAction.CONNECT_REPLACE in it.controls },
             onSubmit = { submission ->
                 val sourceId = selectedConnectionInputId
                 val mac = if (selectedConnectionInput?.localMacSupported == true) localMac.trim() else ""
+                val routedDeviceName = if (selectedConnectionInput?.localMacSupported == true) deviceName.trim() else ""
                 when (submission) {
                     is ConnectWifiSheetSubmission.UseSavedNetwork -> submit(WorldConnectionStart(WorldAction.CONNECT_SAVED,
                         name, networkId = (content as ConnectWifiSheetContent.Configuration).networkId,
-                        localMac = mac, config = submission.config,
+                        localMac = mac, deviceName = routedDeviceName, config = submission.config,
                         managedInputId = sourceId ?: error("请选择可用的MANAGED输入")))
                     is ConnectWifiSheetSubmission.TestConnectivity -> submit(WorldConnectionStart(WorldAction.TEST_CONNECTION,
-                        name, credential = submission.password, localMac = mac, config = submission.config,
+                        name, credential = submission.password, localMac = mac, deviceName = routedDeviceName,
+                        config = submission.config,
                         managedInputId = sourceId ?: error("请选择可用的MANAGED输入")))
                     is ConnectWifiSheetSubmission.SaveAndConnect -> submit(WorldConnectionStart(WorldAction.CONNECT,
-                        name, credential = submission.password, localMac = mac, config = submission.config,
+                        name, credential = submission.password, localMac = mac, deviceName = routedDeviceName,
+                        config = submission.config,
                         managedInputId = sourceId ?: error("请选择可用的MANAGED输入")))
                     is ConnectWifiSheetSubmission.SaveOnly -> commands.run {
                         controller.saveNetwork(name, submission.password, -1)
@@ -1203,6 +1211,12 @@ private fun WorldManagedInputState.displayName() =
 private fun RoutedAddress(value: String, change: (String) -> Unit) {
     TextField(value = value, onValueChange = change, label = "本机MAC（留空沿用当前地址）", singleLine = true,
         modifier = Modifier.fillMaxWidth(), trailingIcon = { RandomMacButton(change) })
+}
+
+@Composable
+private fun RoutedDeviceName(value: String, change: (String) -> Unit) {
+    TextField(value = value, onValueChange = change, label = "设备名称（留空使用设备默认名称）", singleLine = true,
+        modifier = Modifier.fillMaxWidth())
 }
 
 private class ModuleTaskPanel(val controller: IWorldController, val world: String, val module: Long) {

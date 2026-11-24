@@ -14,6 +14,7 @@ data class WorldConnectionStart(
     val bssid: String = "",
     val credential: String = "",
     val localMac: String = "",
+    val deviceName: String = "",
     val config: ConnectWifiTaskConfig? = null,
     val replaceExisting: Boolean = false,
     val managedInputId: Long = -1L,

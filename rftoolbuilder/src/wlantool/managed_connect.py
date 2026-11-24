@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Managed WPA2-PSK/CCMP diagnostic; one submitted password per valid M1.
+"""Managed Wi-Fi connection controller backed by wpa_supplicant.
 
 Supports a legacy one-shot JSON-lines stdin protocol and a persistent FIFO session.
-Uses nl80211/EAPOL/DHCP directly; never changes Android saved configurations.
-Detailed English text logs remain on stdout in both modes.
+Uses wpa_supplicant for Wi-Fi authentication/association and performs DHCP locally.
+Never changes Android saved configurations.
+Structured English event headlines remain on stdout in both modes.
 """
 import argparse
 import errno
 import fcntl
-import hashlib
-import hmac
 import json
 import os
 import select
@@ -35,14 +34,6 @@ from types import SimpleNamespace
 sys.path.insert(0, '/wlantool')
 import scan
 from managed_diagnostic_log import format_event
-from cryptography.hazmat.primitives.keywrap import aes_key_unwrap
-
-SSID = b''
-CCMP = 0x000fac04
-PSK = 0x000fac02
-RSN = bytes.fromhex('0100000fac040100000fac040100000fac020000')
-ASSOC_IE = bytes([48, len(RSN)]) + RSN
-
 
 def flags(interface, value=None):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -120,14 +111,13 @@ class Netlink(scan.Nl80211Scanner):
 
 
 log_file = None
-pcap_file = None
 overall_deadline = None
 handshake_deadline = None
 stop_requested = threading.Event()
 fifo_log_sink = None
-# Selected BSS metadata belongs to this script session, not to a password attempt.
-target_cache = {}
 retained_connection = None
+target_cache = {}
+scan_result_cache = {}
 
 # IEEE 802.11 status/reason values used by wpa_supplicant's ieee802_11_defs.h.
 STATUS_NAMES = {1: 'Unspecified rejection', 13: 'Unsupported authentication algorithm', 15: 'Authentication challenge failed',
@@ -135,69 +125,33 @@ STATUS_NAMES = {1: 'Unspecified rejection', 13: 'Unsupported authentication algo
                 30: 'AP temporarily rejected association', 31: 'Management frame protection policy not satisfied',
                 40: 'Invalid information element', 41: 'Group cipher mismatch', 42: 'Pairwise cipher mismatch',
                 43: 'Authentication/key management mismatch', 45: 'RSN capabilities mismatch', 46: 'Cipher policy rejected'}
-REASON_NAMES = {1: 'Unspecified reason', 2: 'Previous authentication invalid', 3: 'Station leaving',
-                4: 'Inactivity timeout', 5: 'AP busy', 6: 'Class 2 frame from an unauthenticated station',
-                7: 'Class 3 frame from an unassociated station', 8: 'Station has left', 13: 'Invalid information element',
-                14: 'MIC integrity failure', 15: 'Four-way handshake timed out (does not alone prove an incorrect password)',
-                16: 'Group key update timed out', 17: 'Handshake information elements mismatch', 18: 'Group cipher mismatch',
-                19: 'Pairwise cipher mismatch', 20: 'Authentication/key management mismatch', 23: '802.1X authentication failed',
-                24: 'Cipher policy rejected', 34: 'Too few acknowledgements', 39: 'Connection timed out'}
-
-
 def ensure_running():
     if stop_requested.is_set():
         raise InterruptedError('Stop requested')
-    now = time.monotonic()
-    if (handshake_deadline is not None and now >= handshake_deadline
-            and (overall_deadline is None or handshake_deadline <= overall_deadline)):
-        raise TimeoutError('Handshake timeout measured from the first M1')
-    if overall_deadline is not None and now >= overall_deadline:
-        raise TimeoutError('Overall task timeout; no explicit failure frame was received to establish an incorrect password')
-    if handshake_deadline is not None and now >= handshake_deadline:
-        raise TimeoutError('Handshake timeout measured from the first M1')
 
 
 def stage(value, message):
     report('stage', stage=value, message=message)
 
 
-class HandshakeRestart(Exception):
-    def __init__(self, packet):
-        super().__init__('Received a new valid M1; continuing with the next password line')
-        self.packet = packet
-
-
-class AssociationTerminated(RuntimeError):
-    def __init__(self, command, reason, by_ap):
-        super().__init__('Association terminated; command=%s reason=%s' % (command, reason))
-        self.reason = reason
-        self.by_ap = by_ap
-
-
 def report(event, **fields):
     global fifo_log_sink
-    for line in format_event(event, fields):
-        print(line, flush=True)
+    lines = format_event(event, fields)
+    headline = lines[0] if lines else ''
+    if headline:
+        print(headline, flush=True)
         if fifo_log_sink is not None:
             try:
-                fifo_log_sink(event, fields, line)
+                fifo_log_sink(event, fields, headline)
             except OSError:
                 # Keep interface cleanup possible even after losing the consumer.
                 fifo_log_sink = None
                 stop_requested.set()
+    for line in lines:
         if log_file:
             log_file.write(line + '\n')
     if log_file:
         log_file.flush()
-
-
-def record_frame(raw):
-    if pcap_file is None:
-        return
-    seconds, fraction = divmod(time.time(), 1)
-    pcap_file.write(struct.pack('<IIII', int(seconds), int(fraction * 1e6),
-                                len(raw), len(raw)) + raw)
-    pcap_file.flush()
 
 
 def read_events(nl, events):
@@ -215,154 +169,6 @@ def read_events(nl, events):
                attributes={str(k): [v.hex() for v in vals]
                            for k, vals in attrs.items()})
         result.append((command, attrs))
-    return result
-
-
-def check_events(nl, events):
-    for command, attrs in read_events(nl, events):
-        frame = scan.first_attr(attrs, 51)
-        if frame and len(frame) >= 24:
-            control = struct.unpack_from('<H', frame)[0]
-            subtype = (control >> 4) & 15
-            if control & 0x400f == 0:  # Unprotected IEEE 802.11 management frame.
-                if subtype in (1, 3, 11) and len(frame) >= 30:
-                    offset = 28 if subtype == 11 else 26
-                    status_code = struct.unpack_from('<H', frame, offset)[0]
-                    report('managementResponse', subtype=subtype, statusCode=status_code,
-                           description=STATUS_NAMES.get(status_code, 'Success' if status_code == 0 else 'Unmapped status code'),
-                           raw=frame.hex())
-                    if status_code:
-                        raise RuntimeError('Authentication/association response rejected access: status=%s %s' %
-                                           (status_code, STATUS_NAMES.get(status_code, 'Unmapped status code')))
-        if command == 46:
-            status = scan.first_attr(attrs, 72)
-            if status and struct.unpack('=H', status)[0]:
-                code = struct.unpack('=H', status)[0]
-                report('associationRejected', statusCode=code,
-                       description=STATUS_NAMES.get(code, 'Unmapped status code'))
-                raise RuntimeError('AP rejected association: status=%s %s' %
-                                   (code, STATUS_NAMES.get(code, 'Unmapped status code')))
-            if 65 in attrs:
-                raise RuntimeError('Driver reported association timeout')
-            report('routerAssociated', bssid=scan.first_attr(attrs, 6).hex(':')
-                   if scan.first_attr(attrs, 6) else None)
-        if command in (39, 40, 48):
-            reason = scan.first_attr(attrs, 54)
-            code = struct.unpack('=H', reason)[0] if reason else None
-            frame = scan.first_attr(attrs, 51)
-            # AUTH/ASSOC reject status and DEAUTH/DISASSOC reason in raw 802.11 frames.
-            if frame and len(frame) >= 26 and not struct.unpack_from('<H', frame)[0] & 0x4000:
-                subtype = (frame[0] >> 4) & 15
-                if subtype in (10, 12):
-                    code = struct.unpack_from('<H', frame, 24)[0]
-            report('connectionTerminated', command=command, reasonCode=code,
-                   description=REASON_NAMES.get(code, 'Unmapped reason code'),
-                   disconnectedByAp=71 in attrs, frame=frame.hex() if frame else None)
-            raise AssociationTerminated(command, code, 71 in attrs)
-
-
-def wait_eapol(nl, events, eth, ap, own, timeout):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        ensure_running()
-        wait_until = min([deadline] + [value for value in (overall_deadline, handshake_deadline) if value is not None])
-        readable, _, _ = select.select([events, eth], [], [], min(.25, max(0, wait_until-time.monotonic())))
-        if events in readable:
-            check_events(nl, events)
-        if eth not in readable:
-            continue
-        raw, address = eth.recvfrom(65536)
-        if len(raw) < 18 or raw[12:14] != b'\x88\x8e':
-            continue
-        # Ignore PACKET_OUTGOING and unrelated peers before logging/capture.
-        if address[2] == 4 or raw[6:12] != ap or raw[:6] != own:
-            continue
-        record_frame(raw)
-        length = struct.unpack_from('>H', raw, 16)[0]
-        if len(raw) < 18 + length:
-            report('eapolDropped', reason='Truncated EAPOL frame', raw=raw.hex())
-            continue
-        key = raw[14:18+length]
-        if key[1] != 3 or len(key) < 99:
-            report('otherEapol', raw=key.hex())
-            continue
-        info = struct.unpack_from('>H', key, 5)[0]
-        if key[4] != 2 or info & 7 != 2 or not info & 8 or not info & 0x80 or info & 0xc00:
-            report('eapolDropped', reason='Not a WPA2-PSK/CCMP pairwise ACK descriptor, or ERROR/REQUEST is set', raw=key.hex())
-            continue
-        if len(key) != 99 + struct.unpack_from('>H', key, 97)[0]:
-            report('eapolDropped', reason='Invalid EAPOL-Key Data length', raw=key.hex())
-            continue
-        stage = 'M3' if info & 0x100 and info & 0x80 else 'M1' if info & 0x80 else 'other'
-        report('rxEapol', stage=stage, keyInfo=hex(info),
-               bssid=ap.hex(':'), station=own.hex(':'),
-               replayCounter=int.from_bytes(key[9:17], 'big'),
-               nonce=key[17:49].hex(), mic=key[81:97].hex(), raw=key.hex(),
-               install=bool(info & 0x40), ack=bool(info & 0x80),
-               micPresent=bool(info & 0x100), secure=bool(info & 0x200),
-               encrypted=bool(info & 0x1000), keyData=key[99:].hex())
-        return key, info, stage
-    ensure_running()
-    raise TimeoutError('Timed out waiting for EAPOL from the target AP')
-
-
-def derive(pmk, ap, own, anonce, snonce):
-    context = min(ap, own) + max(ap, own) + min(anonce, snonce) + max(anonce, snonce)
-    return b''.join(hmac.new(pmk, b'Pairwise key expansion\0' + context + bytes([i]),
-                             hashlib.sha1).digest() for i in range(4))[:64]
-
-
-def response(key, info, nonce, data, kck):
-    body = key[4:5] + struct.pack('>HH', info, 0) + key[9:17] + nonce
-    body += bytes(16 + 8 + 8 + 16) + struct.pack('>H', len(data)) + data
-    frame = key[:1] + b'\x03' + struct.pack('>H', len(body)) + body
-    mic = hmac.new(kck, frame, hashlib.sha1).digest()[:16]
-    return frame[:81] + mic + frame[97:]
-
-
-def send_eapol(eth, ap, own, frame, stage, **fields):
-    raw = ap + own + b'\x88\x8e' + frame
-    size = eth.send(raw)
-    record_frame(raw)
-    # An outgoing PCAP record is local submission evidence, not a radio ACK.
-    report('txEapolSubmitted', stage=stage, bytes=size,
-           bssid=ap.hex(':'), station=own.hex(':'),
-           replayCounter=int.from_bytes(frame[9:17], 'big'),
-           nonce=frame[17:49].hex(), mic=frame[81:97].hex(), raw=frame.hex(), **fields)
-
-
-def install_key(nl, index, key, pairwise, ap, sequence):
-    attrs = scan.pack_attr(8, bytes([index])) + scan.pack_attr(7, key)
-    attrs += scan.pack_u32_attr(9, CCMP) + scan.pack_attr(10, sequence)
-    attrs += scan.pack_u32_attr(55, 1 if pairwise else 0)
-    if pairwise:
-        attrs += scan.pack_attr(6, ap)
-    nl.command(11, attrs, 'install PTK' if pairwise else 'install GTK')
-    report('keyInstalled', kind='PTK' if pairwise else 'GTK', index=index,
-           keyBytes=len(key), sequence=sequence.hex())
-
-
-def gtk_from_m3(key, ptk):
-    size = struct.unpack_from('>H', key, 97)[0]
-    if len(key) != 99 + size:
-        raise RuntimeError('M3 Key Data length mismatch')
-    info = struct.unpack_from('>H', key, 5)[0]
-    if not info & 0x1000:
-        raise RuntimeError('M3 GTK Key Data is not encrypted')
-    plain = aes_key_unwrap(ptk[16:32], key[99:])
-    report('m3KeyDataDecrypted', bytes=len(plain))
-    result = None
-    for eid, data in scan.parse_information_elements(plain):
-        if eid == 48:
-            report('m3Rsn', data=data.hex())
-            if len(data) < 8 or data[:2] != b'\x01\x00' or data[2:6] != bytes.fromhex('000fac04'):
-                raise RuntimeError('M3 RSN group cipher does not match negotiated CCMP')
-        if eid == 221 and data[:4] == bytes.fromhex('000fac01'):
-            if len(data) != 22:
-                raise RuntimeError('M3 GTK length does not match CCMP')
-            result = (data[4] & 3, data[6:])
-    if result is None:
-        raise RuntimeError('M3 is missing GTK KDE')
     return result
 
 
@@ -438,8 +244,7 @@ def parse_dhcp(raw, xid, own):
     return bootp[16:20], options
 
 
-def obtain_dhcp(interface, own, hostname=None, hostname_encoding='utf-8', nl=None, events=None,
-                eth=None, retransmission=None):
+def obtain_dhcp(interface, own, hostname=None, hostname_encoding='utf-8', task_deadline=None):
     xid = int.from_bytes(os.urandom(4), 'big')
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800)) as sock:
         sock.bind((interface, 0))
@@ -448,17 +253,14 @@ def obtain_dhcp(interface, own, hostname=None, hostname_encoding='utf-8', nl=Non
         message_type = 1
         next_send = 0
         deadline = time.monotonic() + 15
+        if task_deadline is not None:
+            deadline = min(deadline, task_deadline)
         while time.monotonic() < deadline:
             ensure_running()
-            if events is not None and select.select([events], [], [], 0)[0]:
-                check_events(nl, events)
-            if eth is not None and select.select([eth], [], [], 0)[0]:
-                retransmission()
             if time.monotonic() >= next_send:
                 raw = dhcp_packet(own, xid, message_type, offered, server, hostname,
                                   hostname_encoding)
                 submitted = sock.send(raw)
-                record_frame(raw)
                 report('dhcpTxSubmitted', message='DISCOVER' if message_type == 1 else 'REQUEST',
                        xid=xid, bytes=submitted, hostname=hostname,
                        hostnameEncoding=hostname_encoding,
@@ -474,7 +276,6 @@ def obtain_dhcp(interface, own, hostname=None, hostname_encoding='utf-8', nl=Non
             if result is None:
                 continue
             ip, options = result
-            record_frame(raw)
             kind = options.get(53, b'\0')[0]
             report('dhcpRx', type=kind, offeredIp=socket.inet_ntoa(ip), xid=xid,
                    options={str(k): v.hex() for k, v in options.items()}, raw=raw.hex())
@@ -497,7 +298,7 @@ def obtain_dhcp(interface, own, hostname=None, hostname_encoding='utf-8', nl=Non
                 return ip, prefix, options
             elif kind == 6 and message_type == 3:
                 raise RuntimeError('DHCP server rejected the address request (NAK)')
-        raise TimeoutError('DHCP did not obtain an IP address within 15 seconds')
+        return None
 
 
 def route_address(ifindex, ip, prefix, add):
@@ -542,40 +343,278 @@ def read_addresses(ifindex):
                             result.append((ip, prefix))
 
 
-def compatible_rsn(data):
-    """Require advertised PSK + pairwise/group CCMP; reject mandatory PMF."""
+def _supplicant_quote(value):
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('\r', '\\r').replace('\n', '\\n') + '"'
+
+
+class ManagedSupplicant:
+    def __init__(self, interface):
+        self.interface = interface
+        self.directory = tempfile.mkdtemp(prefix='managed-wpa-')
+        self.control_directory = os.path.join(self.directory, 'control')
+        self.control_path = os.path.join(self.control_directory, interface)
+        self.client_path = os.path.join(self.directory, 'client-%s' % os.getpid())
+        self.config_path = os.path.join(self.directory, 'wpa_supplicant.conf')
+        self.process = None
+        self.reader = None
+        self.output = queue.Queue()
+        self.capture_output = threading.Event()
+        self.control = None
+        os.mkdir(self.control_directory, 0o700)
+        with open(self.config_path, 'w', encoding='utf-8') as config:
+            config.write('ctrl_interface=%s\n' % self.control_directory)
+            config.write('ctrl_interface_group=root\n')
+            config.write('update_config=0\n')
+
+    def start(self):
+        if self.process is not None and self.process.poll() is None:
+            return
+        if self.process is not None:
+            raise RuntimeError('The owned wpa_supplicant process has already exited')
+        command = [
+            'wpa_supplicant', '-dd', '-t', '-Dnl80211,wext',
+            '-i' + self.interface, '-c' + self.config_path,
+        ]
+        self.process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding='utf-8', errors='replace', bufsize=1,
+        )
+        self.reader = threading.Thread(target=self._read_output, name='managed-wpa-output', daemon=True)
+        self.reader.start()
+        report('supplicantStarted', interface=self.interface, pid=self.process.pid)
+        while not os.path.exists(self.control_path):
+            ensure_running()
+            self.forward_available(.1)
+            if self.process.poll() is not None:
+                raise RuntimeError('wpa_supplicant exited before creating its control socket: %s' % self.process.returncode)
+        self.control = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.control.bind(self.client_path)
+        self.control.settimeout(2)
+
+    def _read_output(self):
+        try:
+            for line in self.process.stdout:
+                if self.capture_output.is_set():
+                    self.output.put(line.rstrip('\r\n'))
+        finally:
+            self.output.put(None)
+
+    def begin_request(self):
+        while True:
+            try:
+                self.output.get_nowait()
+            except queue.Empty:
+                break
+        self.capture_output.set()
+
+    def end_request(self):
+        self.capture_output.clear()
+        while True:
+            try:
+                self.output.get_nowait()
+            except queue.Empty:
+                break
+
+    def forward_available(self, timeout=0):
+        try:
+            line = self.output.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if line is None:
+            if self.process is not None and self.process.poll() is not None:
+                raise RuntimeError('wpa_supplicant exited unexpectedly: %s' % self.process.returncode)
+            return None
+        return line
+
+    def command(self, value, timeout=2):
+        if self.control is None:
+            raise RuntimeError('wpa_supplicant control socket is not ready')
+        self.control.settimeout(timeout)
+        self.control.sendto(value.encode('utf-8'), self.control_path)
+        return self.control.recv(65535).decode('utf-8', 'replace').strip()
+
+    def set_network(self, network_id, key, value):
+        response = self.command('SET_NETWORK %s %s %s' % (network_id, key, value))
+        if response != 'OK':
+            raise RuntimeError('wpa_supplicant rejected network field %s: %s' % (key, response))
+
+    def set_first_supported(self, network_id, key, values):
+        for value in values:
+            response = self.command('SET_NETWORK %s %s %s' % (network_id, key, value))
+            if response == 'OK':
+                report('supplicantConfiguration', field=key, value=value)
+                return value
+        raise RuntimeError('wpa_supplicant rejected every %s configuration: %s' % (key, ', '.join(values)))
+
+    def reset_network(self):
+        if self.process is None or self.control is None:
+            return
+        if self.process.poll() is not None:
+            raise RuntimeError('The owned wpa_supplicant process exited before cleanup: %s' % self.process.returncode)
+        for value in ('DISCONNECT', 'REMOVE_NETWORK all', 'PMKSA_FLUSH'):
+            response = self.command(value)
+            if response not in ('OK', 'FAIL'):
+                raise RuntimeError('wpa_supplicant rejected cleanup command %s: %s' % (value, response))
+
+    def configure(self, ssid, credential, target=None):
+        self.reset_network()
+        network_id = self.command('ADD_NETWORK')
+        if not network_id.isdigit():
+            raise RuntimeError('wpa_supplicant could not add a network: %s' % network_id)
+        self.set_network(network_id, 'ssid', ssid.encode('utf-8').hex())
+        self.set_network(network_id, 'scan_ssid', '1')
+        if target is not None:
+            self.set_network(network_id, 'bssid', target['bssid'])
+            if target.get('frequency'):
+                self.set_network(network_id, 'scan_freq', str(target['frequency']))
+            report('targetCache', bssid=target['bssid'], frequency=target.get('frequency'),
+                   signalDbm=target.get('level'), selectionSource='cache')
+        credential_bytes = credential.encode('utf-8')
+        if not credential:
+            self.set_first_supported(network_id, 'key_mgmt', ['NONE OWE', 'NONE'])
+            self.command('SET_NETWORK %s ieee80211w 1' % network_id)
+        elif len(credential) == 64 and all(character in '0123456789abcdefABCDEF' for character in credential):
+            self.set_first_supported(network_id, 'key_mgmt', [
+                'WPA-PSK WPA-PSK-SHA256 FT-PSK', 'WPA-PSK WPA-PSK-SHA256', 'WPA-PSK',
+            ])
+            self.set_network(network_id, 'psk', credential)
+        elif 8 <= len(credential_bytes) <= 63:
+            selected = self.set_first_supported(network_id, 'key_mgmt', [
+                'WPA-PSK WPA-PSK-SHA256 SAE FT-PSK FT-SAE',
+                'WPA-PSK WPA-PSK-SHA256 SAE', 'WPA-PSK SAE', 'WPA-PSK',
+            ])
+            self.set_network(network_id, 'psk', _supplicant_quote(credential))
+            if 'SAE' in selected:
+                self.command('SET_NETWORK %s ieee80211w 1' % network_id)
+        elif 1 <= len(credential_bytes) <= 63:
+            self.set_first_supported(network_id, 'key_mgmt', ['SAE FT-SAE', 'SAE'])
+            self.set_network(network_id, 'sae_password', _supplicant_quote(credential))
+            self.command('SET_NETWORK %s ieee80211w 2' % network_id)
+        else:
+            raise ValueError('Wi-Fi password must be empty, a 1-63 byte SAE password, or a 64 digit hexadecimal PSK')
+        self.set_network(network_id, 'disabled', '0')
+        if self.command('SELECT_NETWORK %s' % network_id) != 'OK':
+            raise RuntimeError('wpa_supplicant could not select the configured network')
+        return network_id
+
+    def status(self):
+        response = self.command('STATUS')
+        return dict(line.split('=', 1) for line in response.splitlines() if '=' in line)
+
+    def describe_bss(self, bssid):
+        response = self.command('BSS ' + bssid)
+        if response == 'FAIL':
+            return None
+        return dict(line.split('=', 1) for line in response.splitlines() if '=' in line)
+
+    def stop(self):
+        self.capture_output.clear()
+        if self.control is not None:
+            try:
+                self.command('DISCONNECT', .5)
+            except (OSError, socket.timeout, RuntimeError):
+                pass
+            try:
+                self.command('TERMINATE', .5)
+            except (OSError, socket.timeout, RuntimeError):
+                pass
+        if self.process is not None and self.process.poll() is None:
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=1)
+        if self.reader is not None and self.reader.is_alive():
+            self.reader.join(timeout=.5)
+        if self.control is not None:
+            self.control.close()
+            self.control = None
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+
+def _supplicant_bssid(line):
+    match = re.search(r'(?i)(?:with|bssid=)\s*([0-9a-f]{2}(?::[0-9a-f]{2}){5})', line)
+    return match.group(1).lower() if match else None
+
+
+def _credential_kind(credential):
+    return 'secured' if credential else 'open'
+
+
+def _target_key(interface, ssid, credential):
+    return interface, ssid, _credential_kind(credential)
+
+
+def _network_matches_credential(network, credential):
+    capabilities = network.get('capabilities', '').upper()
+    if credential:
+        return ('PSK' in capabilities or 'SAE' in capabilities or
+                ('WPA' in capabilities and 'OWE' not in capabilities))
+    secured = any(marker in capabilities for marker in ('WPA', 'RSN', 'PSK', 'SAE', 'WEP'))
+    return not secured or 'OWE' in capabilities
+
+
+def _remember_scan_results(interface, networks):
+    grouped = {}
+    for network in networks:
+        ssid = network.get('SSID')
+        bssid = network.get('BSSID')
+        frequency = network.get('frequency')
+        if not ssid or not bssid or not frequency:
+            continue
+        grouped.setdefault(ssid, []).append(network)
+    for ssid, candidates in grouped.items():
+        scan_result_cache[(interface, ssid)] = sorted(
+            candidates, key=lambda value: value.get('level', -100), reverse=True)
+
+
+def _cached_target(interface, ssid, credential):
+    remembered = target_cache.get(_target_key(interface, ssid, credential))
+    if remembered is not None:
+        return remembered
+    for network in scan_result_cache.get((interface, ssid), ()):
+        if not _network_matches_credential(network, credential):
+            continue
+        return dict(bssid=network['BSSID'].lower(), frequency=network.get('frequency'),
+                    level=network.get('level'))
+    return None
+
+
+def _remember_supplicant_target(supplicant, interface, ssid, credential, bssid):
+    details = supplicant.describe_bss(bssid) or {}
     try:
-        if len(data) < 8 or data[:2] != b'\x01\x00' or data[2:6] != bytes.fromhex('000fac04'):
-            return False
-        count = struct.unpack_from('<H', data, 6)[0]
-        offset = 8
-        pairwise = [data[offset+i*4:offset+(i+1)*4] for i in range(count)]
-        offset += count*4
-        akm_count = struct.unpack_from('<H', data, offset)[0]
-        offset += 2
-        akms = [data[offset+i*4:offset+(i+1)*4] for i in range(akm_count)]
-        offset += akm_count*4
-        if offset > len(data):
-            return False
-        capabilities = struct.unpack_from('<H', data, offset)[0] if len(data) >= offset+2 else 0
-        return bytes.fromhex('000fac04') in pairwise and bytes.fromhex('000fac02') in akms and not capabilities & 0x40
-    except (struct.error, IndexError):
-        return False
+        frequency = int(details.get('freq', '0')) or None
+    except ValueError:
+        frequency = None
+    level = None
+    for network in scan_result_cache.get((interface, ssid), ()):
+        if network.get('BSSID', '').lower() == bssid:
+            frequency = frequency or network.get('frequency')
+            level = network.get('level')
+            break
+    target = dict(bssid=bssid, frequency=frequency, level=level)
+    target_cache[_target_key(interface, ssid, credential)] = target
+    return target
 
 
-def run(args):
-    global log_file, pcap_file, SSID, overall_deadline, handshake_deadline, retained_connection
-    SSID = args.ssid.encode('utf-8')
-    if not 1 <= len(SSID) <= 32:
+def run(args, supplicant=None):
+    global log_file, overall_deadline, handshake_deadline, retained_connection
+    ssid_bytes = args.ssid.encode('utf-8')
+    if not 1 <= len(ssid_bytes) <= 32:
         raise ValueError('SSID must be 1-32 bytes')
-    if not args.passwords or any(not 8 <= len(p.encode('utf-8')) <= 63 for p in args.passwords):
-        raise ValueError('Each WPA2 password line must be 8-63 bytes')
+    if len(args.passwords) != 1:
+        raise ValueError('Exactly one Wi-Fi credential must be supplied')
+    credential = args.passwords[0]
     encoded_name = args.hostname.encode(args.hostname_encoding)
     if not 1 <= len(encoded_name) <= 255:
         raise ValueError('Hostname must encode to 1-255 bytes')
     requested_mac = bytes.fromhex(args.mac.replace(':', '')) if args.mac else None
     if requested_mac is not None and (len(requested_mac) != 6 or requested_mac[0] & 1 or requested_mac == bytes(6)):
-        raise ValueError('Test MAC must be a valid six-byte unicast address')
+        raise ValueError('Requested MAC must be a valid six-byte unicast address')
     if args.timeout_millis <= 0:
         raise ValueError('Overall timeout must be greater than zero')
     if args.max_attempts is not None and args.max_attempts <= 0:
@@ -586,72 +625,75 @@ def run(args):
         os.makedirs(args.output, exist_ok=True)
         os.umask(0o077)
         log_file = open(args.output + '/diagnostic.log', 'w', encoding='utf-8')
-        pcap_file = open(args.output + '/eapol.pcap', 'wb')
-        pcap_file.write(struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
-    overall_deadline = time.monotonic() + args.timeout_millis/1000
+    overall_deadline = time.monotonic() + args.timeout_millis / 1000
     handshake_deadline = None
     original_flags = None
     original_mac = None
-    nl = events = eth = None
-    connecting = success = restore_mac = False
+    nl = None
+    owns_supplicant = supplicant is None
+    if supplicant is None:
+        supplicant = ManagedSupplicant(args.interface)
+    success = restore_mac = False
     added_address = None
     cleanup_failed = False
-    attempts = 0
-    handshake_completed = False
+    own = None
+    connected_bssid = None
+    m2_transmissions = 0
+    outcome = None
+    failure_type = None
+    failure_reason = None
+    rejection_description = None
 
     def interrupted(signum, frame):
         raise InterruptedError('Received termination signal %s' % signum)
 
+    def finish_connection(result, kind, reason, rejection=None):
+        nonlocal outcome, failure_type, failure_reason, rejection_description
+        outcome = result
+        failure_type = kind
+        failure_reason = reason
+        rejection_description = rejection
+        report('connectionResult', outcome=result, failureType=kind, reason=reason,
+               rejectionDescription=rejection)
+
+    def expired_connection_condition():
+        now = time.monotonic()
+        if (handshake_deadline is not None and now >= handshake_deadline
+                and (overall_deadline is None or handshake_deadline <= overall_deadline)):
+            return ('FAILED', 'HANDSHAKE_TIMEOUT',
+                    'WPA handshake timed out after %s ms' % args.handshake_timeout)
+        if overall_deadline is not None and now >= overall_deadline:
+            return ('TIMEOUT', 'TOTAL_TIMEOUT',
+                    'Connection timed out after %s ms' % args.timeout_millis)
+        return None
+
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, interrupted)
+    supplicant.begin_request()
     try:
+        if retained_connection and retained_connection.get('interface') == args.interface:
+            _disconnect_request(args.interface, supplicant)
         original_flags = flags(args.interface)
-        report('begin', interface=args.interface, ssid=args.ssid, passwordCount=len(args.passwords),
-               timeoutMillis=args.timeout_millis, hostname=args.hostname, hostnameEncoding=args.hostname_encoding,
-               maxHandshakeAttempts=args.max_attempts, handshakeTimeoutMillis=args.handshake_timeout,
-               passwordErrorFlag=args.password_error)
+        report('begin', interface=args.interface, ssid=args.ssid, passwordCount=1,
+               timeoutMillis=args.timeout_millis, hostname=args.hostname,
+               hostnameEncoding=args.hostname_encoding, maxHandshakeAttempts=args.max_attempts,
+               handshakeTimeoutMillis=args.handshake_timeout, passwordErrorFlag=args.password_error)
         stage('ROUTER_COMMUNICATION', 'Communicating with router')
         nl = Netlink(args.interface)
         info = nl.command(5, name='read interface', reply=True)[0]
         mode = struct.unpack('=I', scan.first_attr(info, 5))[0]
         if mode != 2:
             raise RuntimeError('Interface is not managed: iftype=%s' % mode)
-        info = nl.command(5, name='read interface after controller preparation', reply=True)[0]
-        mode = struct.unpack('=I', scan.first_attr(info, 5))[0]
-        if mode != 2:
-            raise RuntimeError('Interface is no longer managed after controller preparation: iftype=%s' % mode)
         own = original_mac = scan.first_attr(info, 6)
         report('interface', interface=args.interface, mode=mode, mac=own.hex(':'))
         initial_addresses = read_addresses(nl.ifindex)
-        report('initialAddresses', addresses=[socket.inet_ntoa(ip)+'/'+str(prefix)
+        report('initialAddresses', addresses=[socket.inet_ntoa(ip) + '/' + str(prefix)
                                               for ip, prefix in initial_addresses])
-        events = nl.events_socket()
-        # A virtual interface can be DOWN between attempts while its BSS cache
-        # still marks the previous AP as associated. There is no live link to
-        # disconnect in that case.
-        associated = bool(flags(args.interface) & 1) and any(
-            scan.first_attr(scan.parse_attrs(bss), 9) == struct.pack('=I', 1)
-            for bss in nl.read_results())
-        if associated:
-            report('disconnectingExistingConnection', message='Disconnect the current interface connection without changing saved configurations')
-            try:
-                nl.disconnect_existing()
-            except OSError as error:
-                if error.errno != errno.ENETDOWN:
-                    raise
-                # The link went DOWN after the flag check. Continue with the
-                # existing bring-UP path instead of failing this password.
-                associated = False
-            if associated:
-                while any(scan.first_attr(scan.parse_attrs(bss), 9) == struct.pack('=I', 1)
-                          for bss in nl.read_results()):
-                    ensure_running()
-                    if select.select([events], [], [], .1)[0]:
-                        read_events(nl, events)
-                report('existingConnectionDisconnected')
-        # Consume only pre-test disconnect events before requesting a new association.
-        while select.select([events], [], [], 0)[0]:
-            read_events(nl, events)
+        try:
+            nl.disconnect_existing()
+        except OSError as error:
+            if error.errno not in (errno.ENOTCONN, errno.ENETDOWN):
+                raise
         if requested_mac is not None:
             restore_mac = True
             flags(args.interface, original_flags & ~1)
@@ -663,199 +705,102 @@ def run(args):
         flags(args.interface, original_flags | 1)
         if read_mac(nl) != own:
             raise RuntimeError('MAC changed after bringing the interface up')
-        ensure_running()
-        target_key = (args.interface, SSID)
-        cached_target = target_cache.get(target_key)
-        if cached_target is None:
-            while True:
-                ensure_running()
-                report('scanStarted', scope='scan only; association limited to submitted SSID')
-                scan_busy = False
-                try:
-                    nl._trigger_scan()
-                except scan.ScanTooFrequent:
-                    scan_busy = True
-                except OSError as error:
-                    if error.errno != errno.EBUSY:
-                        raise
-                    scan_busy = True
-                if scan_busy:
-                    report('scanBusy', message='Waiting for the existing scan and reading cached results')
-                else:
-                    scan_deadline = min(overall_deadline, time.monotonic()+3)
-                    while time.monotonic() < scan_deadline:
-                        ensure_running()
-                        if select.select([events], [], [], .1)[0]:
-                            if any(cmd in (34, 35) for cmd, _ in read_events(nl, events)):
-                                break
-                candidates = []
-                target_seen = False
-                for entry in nl.read_results():
-                    bss = scan.parse_attrs(entry)
-                    ies = scan.first_attr(bss, 6) or scan.first_attr(bss, 11) or b''
-                    elements = scan.parse_information_elements(ies)
-                    if not any(eid == 0 and data == SSID for eid, data in elements):
-                        continue
-                    target_seen = True
-                    target_rsn = next((data for eid, data in elements if eid == 48), None)
-                    if target_rsn is None or not compatible_rsn(target_rsn):
-                        report('unsupportedBss', bssid=scan.first_attr(bss, 1).hex(':'), rsn=target_rsn.hex() if target_rsn else None)
-                        continue
-                    signal_value = scan.first_attr(bss, 7)
-                    strength = struct.unpack('=i', signal_value)[0] if signal_value else -10000
-                    candidates.append((strength, bss, target_rsn))
-                if candidates:
-                    break
-                if target_seen:
-                    raise RuntimeError('Target does not support this WPA2-PSK/CCMP test without mandatory PMF')
-                ensure_running()
-                time.sleep(min(.2, max(0, overall_deadline-time.monotonic())))
-            strength, bss, target_rsn = max(candidates, key=lambda item: item[0])
-            ap = scan.first_attr(bss, 1)
-            frequency = struct.unpack('=I', scan.first_attr(bss, 2))[0]
-            target_cache[target_key] = (ap, frequency, strength, target_rsn)
-        else:
-            ap, frequency, strength, target_rsn = cached_target
-        report('target', bssid=ap.hex(':'), frequency=frequency,
-               signalDbm=strength / 100,
-               advertisedRsn=target_rsn.hex(), associationRsn=RSN.hex(),
-               selectionSource='cache' if cached_target is not None else 'scan')
-        pmks = []
-        for password in args.passwords:
-            ensure_running()
-            pmks.append(hashlib.pbkdf2_hmac('sha1', password.encode('utf-8'), SSID, 4096, 32))
-        eth = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x888e))
-        eth.bind((args.interface, 0))
-        eth.setblocking(False)
-        attrs = scan.pack_attr(6, ap) + scan.pack_u32_attr(38, frequency)
-        attrs += scan.pack_attr(52, SSID) + scan.pack_u32_attr(53, 0)
-        attrs += scan.pack_attr(42, ASSOC_IE) + scan.pack_attr(68, b'')
-        attrs += scan.pack_attr(70, b'') + scan.pack_u32_attr(73, CCMP)
-        attrs += scan.pack_u32_attr(74, CCMP) + scan.pack_u32_attr(75, 2)
-        attrs += scan.pack_u32_attr(76, PSK)
-        ensure_running()
-        # Interface MAC/UP changes may enqueue events for the previous link.
-        # Only events produced after submitting this CONNECT belong to this attempt.
-        while select.select([events], [], [], 0)[0]:
-            ensure_running()
-            read_events(nl, events)
-        connecting = True
-        nl.command(46, attrs, 'CONNECT WPA2-PSK without handshake offload')
-        last_m1_replay = None
-        ptk = anonce = None
-        snonce = os.urandom(32)
-        pending_packet = None
+        supplicant.start()
+        cached_target = _cached_target(args.interface, args.ssid, credential)
+        supplicant.configure(args.ssid, credential, cached_target)
         while True:
             ensure_running()
-            if pending_packet is not None:
-                key, info, message = pending_packet
-                pending_packet = None
-            else:
-                key, info, message = wait_eapol(nl, events, eth, ap, own, max(.01, overall_deadline-time.monotonic()))
-            replay = int.from_bytes(key[9:17], 'big')
-            if message == 'M1':
-                if info & 0x40 or info & 0x200 or key[17:49] == bytes(32):
-                    report('eapolDropped', reason='Invalid M1 INSTALL/SECURE flags or ANonce')
-                    continue
-                if last_m1_replay is not None and replay < last_m1_replay:
-                    report('eapolDropped', reason='M1 Replay Counter moved backwards', replayCounter=replay)
-                    continue
+            expired = expired_connection_condition()
+            if expired is not None:
+                finish_connection(*expired)
+                break
+            line = supplicant.forward_available(.1)
+            if not line:
+                continue
+            bssid = _supplicant_bssid(line)
+            if bssid and bssid != connected_bssid and any(marker in line for marker in (
+                    'Trying to authenticate with', 'Trying to associate with', 'Associated with', 'CTRL-EVENT-CONNECTED')):
+                connected_bssid = bssid
+                target = _remember_supplicant_target(
+                    supplicant, args.interface, args.ssid, credential, bssid)
+                report('target', bssid=bssid, frequency=target.get('frequency'),
+                       signalDbm=target.get('level'),
+                       selectionSource='cache' if cached_target and cached_target.get('bssid') == bssid
+                       else 'wpa_supplicant')
+            if 'RX message 1 of 4-Way Handshake' in line:
                 stage('WPA_HANDSHAKE_1_OF_4', 'WPA handshake M1 (1/4)')
                 if args.handshake_timeout is not None and handshake_deadline is None:
-                    handshake_deadline = time.monotonic()+args.handshake_timeout/1000
-                if args.max_attempts is not None and attempts >= args.max_attempts:
-                    raise RuntimeError('Handshake attempt limit exceeded: %s/%s; aborting immediately' %
-                                       (attempts+1, args.max_attempts))
-                if attempts >= len(pmks) and len(pmks) != 1:
-                    raise RuntimeError('Password lines exhausted: received valid M1 #%s with only %s password lines configured; aborting immediately' %
-                                       (attempts+1, len(pmks)))
-                password_index = 0 if len(pmks) == 1 else attempts
-                handshake_completed = False
-                anonce = key[17:49]
-                ptk = derive(pmks[password_index], ap, own, anonce, snonce)
-                last_m1_replay = replay
-                attempts += 1
+                    handshake_deadline = time.monotonic() + args.handshake_timeout / 1000
+                if args.max_attempts is not None and m2_transmissions >= args.max_attempts:
+                    finish_connection(
+                        'FAILED', 'HANDSHAKE_ATTEMPTS_EXCEEDED',
+                        'WPA handshake attempt limit exceeded: %s/%s' %
+                        (m2_transmissions + 1, args.max_attempts),
+                    )
+                    break
+            elif 'Sending EAPOL-Key 2/4' in line:
+                m2_transmissions += 1
                 stage('WPA_HANDSHAKE_2_OF_4', 'WPA handshake M2 (2/4)')
-                report('handshakeCount', count=attempts, maximum=args.max_attempts,
-                       message='%s/%s' % (attempts, args.max_attempts if args.max_attempts is not None else 'null'))
-                report('tryingPsk', password=args.passwords[password_index])
-                send_eapol(eth, ap, own, response(key, 0x010a, snonce, ASSOC_IE, ptk[:16]),
-                           'M2', passwordLine=password_index+1)
+                report('handshakeCount', count=m2_transmissions, maximum=args.max_attempts,
+                       message='%s/%s' % (m2_transmissions,
+                                          args.max_attempts if args.max_attempts is not None else 'null'))
+            elif 'RX message 3 of 4-Way Handshake' in line:
+                stage('WPA_HANDSHAKE_3_OF_4', 'WPA handshake M3 (3/4)')
+            elif 'Sending EAPOL-Key 4/4' in line:
+                stage('WPA_HANDSHAKE_4_OF_4', 'WPA handshake M4 (4/4)')
+                handshake_deadline = None
+            if 'CTRL-EVENT-ASSOC-REJECT' in line:
+                status_match = re.search(r'status_code=(\d+)', line)
+                status_code = int(status_match.group(1)) if status_match else 0
+                report('associationRejected', statusCode=status_code,
+                       description=STATUS_NAMES.get(status_code, 'wpa_supplicant association rejection'))
+                rejection_description = STATUS_NAMES.get(
+                    status_code, 'wpa_supplicant association rejection')
+                finish_connection(
+                    'REJECTED', 'ASSOCIATION_REJECTED',
+                    'Association rejected by access point: status=%s' % status_code,
+                    rejection_description,
+                )
+                break
+            wrong_key = ('WRONG_KEY' in line or 'pre-shared key may be incorrect' in line or
+                         '4-Way Handshake failed' in line or 'reason=AUTH_FAILED' in line)
+            if wrong_key:
+                report('passwordError', message=line)
+                if args.password_error:
+                    finish_connection(
+                        'FAILED', 'PASSWORD_ERROR',
+                        'Password or authentication failure reported by wpa_supplicant',
+                    )
+                    break
+            if 'CTRL-EVENT-NETWORK-NOT-FOUND' in line:
+                report('networkNotFound', ssid=args.ssid)
+            if 'CTRL-EVENT-CONNECTED' not in line:
                 continue
-            if message != 'M3' or ptk is None:
-                report('eapolDropped', reason='No matching M2 exists, or message type does not match')
-                continue
-            if key[17:49] != anonce or replay <= last_m1_replay:
-                report('eapolDropped', reason='M3 ANonce or Replay Counter does not match')
-                continue
-            expected = hmac.new(ptk[:16], key[:81]+bytes(16)+key[97:], hashlib.sha1).digest()[:16]
-            if not hmac.compare_digest(key[81:97], expected):
-                report('eapolDropped', reason='WPA: Invalid EAPOL-Key MIC - dropping packet')
-                continue
-            stage('WPA_HANDSHAKE_3_OF_4', 'WPA handshake M3 (3/4)')
-            report('m3Verified', passwordLine=password_index+1, install=bool(info & 0x40), secure=bool(info & 0x200))
-            index, gtk = gtk_from_m3(key, ptk)
-            if not info & 0x40 or not info & 0x200:
-                raise RuntimeError('M3 is missing INSTALL/SECURE flags')
-            stage('WPA_HANDSHAKE_4_OF_4', 'WPA handshake M4 (4/4)')
-            send_eapol(eth, ap, own, response(key, 0x030a, bytes(32), b'', ptk[:16]), 'M4')
-            install_key(nl, 0, ptk[32:48], True, ap, bytes(6))
-            install_key(nl, index, gtk, False, ap, key[65:71])
-            authorized = struct.pack('=II', 1 << 1, 1 << 1)
-            nl.command(18, scan.pack_attr(6, ap)+scan.pack_attr(67, authorized), 'authorize controlled port')
-            if not any(scan.first_attr(scan.parse_attrs(entry), 1) == ap and
-                       scan.first_attr(scan.parse_attrs(entry), 9) == struct.pack('=I', 1)
-                       for entry in nl.read_results()):
-                raise RuntimeError('Kernel does not report association with the target after key installation')
-            report('handshakeCompletedLocally', associationRetained=True, m3MicVerified=True,
-                   ptkInstalled=True, gtkInstalled=True, controlledPortAuthorized=True)
-            handshake_completed = True
-            handshake_deadline = None
-            if read_mac(nl) != own:
-                raise RuntimeError('MAC changed after handshake completion')
-            if getattr(args, 'handshake_only', False):
-                report('handshakeOnlyCompleted', message='Four-way handshake completed; IP acquisition is not required for this security audit')
+            status = supplicant.status()
+            connected_bssid = status.get('bssid', connected_bssid)
+            report('supplicantConnected', bssid=connected_bssid, keyManagement=status.get('key_mgmt'),
+                   pairwiseCipher=status.get('pairwise_cipher'), wpaState=status.get('wpa_state'))
+            if args.handshake_only:
+                report('handshakeOnlyCompleted', message='wpa_supplicant completed authentication and association')
                 success = True
+                outcome = 'SUCCESS'
                 break
             stage('IP_NEGOTIATION', 'DHCP address acquisition')
-            accepted_replay = replay
-
-            def handle_retransmission():
-                nonlocal accepted_replay
-                try:
-                    retry_key, retry_info, retry_message = wait_eapol(nl, events, eth, ap, own, .5)
-                except TimeoutError:
-                    ensure_running()
-                    return
-                retry_replay = int.from_bytes(retry_key[9:17], 'big')
-                if retry_message == 'M1':
-                    if retry_replay <= accepted_replay:
-                        report('eapolDropped', reason='M1 Replay Counter did not increase after key installation')
-                        return
-                    raise HandshakeRestart((retry_key, retry_info, retry_message))
-                if retry_message != 'M3':
-                    report('eapolDropped', reason='Unmatched EAPOL message received during DHCP')
-                    return
-                retry_mic = hmac.new(ptk[:16], retry_key[:81]+bytes(16)+retry_key[97:], hashlib.sha1).digest()[:16]
-                if retry_key[17:49] != anonce or retry_replay < accepted_replay or not hmac.compare_digest(retry_key[81:97], retry_mic):
-                    report('eapolDropped', reason='Retransmitted M3 failed ANonce/Replay/MIC checks during DHCP')
-                    return
-                if not retry_info & 0x40 or not retry_info & 0x200 or gtk_from_m3(retry_key, ptk) != (index, gtk):
-                    raise RuntimeError('M3 key material changed during DHCP')
-                # A lost M4 may cause retransmitted M3. Never reinstall keys/reset packet numbers.
-                report('m3Retransmission', message='Resending M4; preserving installed keys and packet numbers')
-                send_eapol(eth, ap, own, response(retry_key, 0x030a, bytes(32), b'', ptk[:16]), 'M4', retransmission=True)
-                accepted_replay = retry_replay
-
-            try:
-                ip, prefix, options = obtain_dhcp(args.interface, own, args.hostname,
-                                                  args.hostname_encoding, nl, events, eth, handle_retransmission)
-            except HandshakeRestart as restart:
-                pending_packet = restart.packet
-                snonce = os.urandom(32)
-                handshake_deadline = None
-                report('handshakeRestarted', message=str(restart), passwordsUsed=attempts)
-                continue
+            lease = obtain_dhcp(
+                args.interface, own, args.hostname, args.hostname_encoding, overall_deadline)
+            if lease is None:
+                if overall_deadline is not None and time.monotonic() >= overall_deadline:
+                    finish_connection(
+                        'TIMEOUT', 'TOTAL_TIMEOUT',
+                        'Connection timed out after %s ms' % args.timeout_millis,
+                    )
+                else:
+                    finish_connection(
+                        'FAILED', 'DHCP_TIMEOUT',
+                        'DHCP did not obtain an IP address within 15 seconds',
+                    )
+                break
+            ip, prefix, options = lease
             if (ip, prefix) not in initial_addresses:
                 route_address(nl.ifindex, ip, prefix, True)
                 added_address = (ip, prefix)
@@ -863,34 +808,44 @@ def run(args):
                 raise RuntimeError('DHCP address could not be confirmed by reading it back from the interface')
             if read_mac(nl) != own:
                 raise RuntimeError('Another interface controller changed the MAC after IP acquisition')
-            ensure_running()
             report('completed', ip=socket.inet_ntoa(ip), prefix=prefix,
                    server=socket.inet_ntoa(options[54]), mac=own.hex(':'),
                    hostname=args.hostname, hostnameEncoding=args.hostname_encoding,
-                   message='Connection completed: handshake completed and IP obtained')
+                   message='wpa_supplicant connection completed and DHCP address obtained')
             success = True
+            outcome = 'SUCCESS'
             break
+    except InterruptedError as error:
+        finish_connection('FAILED', 'CANCELLED', str(error))
     except Exception as error:
-        detail = repr(error)
-        if (args.password_error and attempts > 0 and not handshake_completed and isinstance(error, AssociationTerminated)
-                and error.by_ap and error.reason in (15, 23)):
-            detail = 'Password error: WPA four-way handshake failed; pre-shared key may be incorrect; reason=%s' % error.reason
-        report('failed', error=detail, trace=traceback.format_exc())
+        outcome = 'ERROR'
+        failure_type = 'BACKEND_FAILURE'
+        failure_reason = repr(error)
+        report('failed', error=repr(error), trace=traceback.format_exc())
     finally:
         keep_connection = success and args.retain_connection
         if keep_connection:
             retained_connection = dict(
-                interface=args.interface,
-                ssid=args.ssid,
-                bssid=ap.hex(':') if 'ap' in locals() else None,
-                mac=own.hex(':') if 'own' in locals() else None,
+                interface=args.interface, ssid=args.ssid, bssid=connected_bssid,
+                mac=own.hex(':') if own else None,
                 ip=socket.inet_ntoa(added_address[0]) if added_address else None,
-                prefix=added_address[1] if added_address else None,
-                addedAddress=added_address,
-                originalFlags=original_flags,
-                originalMac=original_mac,
-                changedMac=restore_mac,
+                prefix=added_address[1] if added_address else None, addedAddress=added_address,
+                originalFlags=original_flags, originalMac=original_mac, changedMac=restore_mac,
+                supplicant=supplicant,
             )
+        elif supplicant is not None:
+            try:
+                supplicant.reset_network()
+                report('disconnected')
+            except Exception as error:
+                cleanup_failed = True
+                report('cleanupError', operation='reset wpa_supplicant connection', error=repr(error))
+            if owns_supplicant:
+                try:
+                    supplicant.stop()
+                except Exception as error:
+                    cleanup_failed = True
+                    report('cleanupError', operation='stop wpa_supplicant process', error=repr(error))
         if added_address and nl and not keep_connection:
             try:
                 route_address(nl.ifindex, *added_address, False)
@@ -898,21 +853,11 @@ def run(args):
             except Exception as error:
                 cleanup_failed = True
                 report('cleanupError', operation='remove temporary IPv4', error=repr(error))
-        if connecting and nl and not keep_connection:
-            try:
-                nl.command(48, scan.pack_attr(54, struct.pack('=H', 3)), 'disconnect test connection')
-                report('disconnected')
-            except Exception as error:
-                cleanup_failed = True
-                report('cleanupError', operation='disconnect', error=repr(error))
-        for sock in (eth, events):
-            if sock:
-                sock.close()
         if restore_mac and original_mac and not keep_connection:
             try:
                 flags(args.interface, flags(args.interface) & ~1)
                 set_mac(args.interface, original_mac)
-                if read_mac(nl) != original_mac:
+                if nl and read_mac(nl) != original_mac:
                     raise RuntimeError('Original MAC could not be confirmed by reading it back')
                 report('macRestored', mac=original_mac.hex(':'))
             except Exception as error:
@@ -921,22 +866,29 @@ def run(args):
         if original_flags is not None and not keep_connection:
             try:
                 flags(args.interface, original_flags)
-                if nl and original_mac and read_mac(nl) != original_mac:
-                    raise RuntimeError('MAC changed after restoring interface flags')
                 report('flagsRestored', flags=hex(original_flags))
             except Exception as error:
                 cleanup_failed = True
                 report('cleanupError', operation='restore interface flags', error=repr(error))
         if nl:
             nl.close()
-        report('end', success=success, cleanupCompleted=not cleanup_failed)
-        if pcap_file:
-            pcap_file.close()
+        try:
+            if cleanup_failed:
+                outcome = 'ERROR'
+                failure_type = 'BACKEND_FAILURE'
+                failure_reason = failure_reason or 'Connection cleanup failed'
+            report('end', success=success, cleanupCompleted=not cleanup_failed,
+                   outcome=outcome, failureType=failure_type, failureReason=failure_reason)
+        finally:
+            supplicant.end_request()
         if log_file:
             log_file.close()
-    exit_code = 0 if success and not cleanup_failed else 1
+            log_file = None
+    exit_code = 0 if outcome != 'ERROR' and not cleanup_failed else 1
     return dict(exitCode=exit_code, success=success, cleanupCompleted=not cleanup_failed,
-                retained=bool(success and not cleanup_failed and args.retain_connection), ssid=args.ssid)
+                retained=bool(success and not cleanup_failed and args.retain_connection), ssid=args.ssid,
+                outcome=outcome or 'ERROR', failureType=failure_type,
+                failureReason=failure_reason, rejectionDescription=rejection_description)
 
 
 
@@ -1863,27 +1815,62 @@ def _scan_request(interface, trigger):
             finally:
                 events.close()
         networks = [parsed for payload in nl.read_results() if (parsed := scan.parse_bss(payload)) is not None]
-    connection = retained_connection if retained_connection and retained_connection.get('interface') == interface else None
+    _remember_scan_results(interface, networks)
+    current = retained_connection if retained_connection and retained_connection.get('interface') == interface else None
+    connection = ({key: current.get(key) for key in ('interface', 'ssid', 'bssid', 'mac', 'ip', 'prefix')}
+                  if current else None)
     return dict(networks=networks, scanning=False, connection=connection)
 
 
-def _disconnect_request(interface):
+def _disconnect_request(interface, supplicant=None, terminate_supplicant=False):
     global retained_connection
     current = retained_connection if retained_connection and retained_connection.get('interface') == interface else None
-    with close_resource(Netlink(interface)) as nl:
+    errors = []
+    active_supplicant = supplicant or (current.get('supplicant') if current else None)
+    if active_supplicant is not None:
+        try:
+            active_supplicant.reset_network()
+        except BaseException as error:
+            errors.append('reset wpa_supplicant: %r' % error)
+        if terminate_supplicant:
+            try:
+                active_supplicant.stop()
+            except BaseException as error:
+                errors.append('stop wpa_supplicant: %r' % error)
+    try:
+        nl = Netlink(interface)
+    except BaseException as error:
+        nl = None
+        errors.append('open netlink: %r' % error)
+    if nl is not None:
         try:
             nl.disconnect_existing()
         except OSError as error:
             if error.errno not in (errno.ENOTCONN, errno.ENETDOWN):
-                raise
+                errors.append('disconnect interface: %r' % error)
         if current and current.get('addedAddress'):
-            route_address(nl.ifindex, *current['addedAddress'], False)
+            try:
+                route_address(nl.ifindex, *current['addedAddress'], False)
+            except BaseException as error:
+                errors.append('remove IPv4 address: %r' % error)
     if current and current.get('changedMac') and current.get('originalMac') is not None:
-        flags(interface, flags(interface) & ~1)
-        set_mac(interface, current['originalMac'])
+        try:
+            flags(interface, flags(interface) & ~1)
+            set_mac(interface, current['originalMac'])
+            if nl is not None and read_mac(nl) != current['originalMac']:
+                raise RuntimeError('Original MAC could not be confirmed by reading it back')
+        except BaseException as error:
+            errors.append('restore MAC: %r' % error)
     if current and current.get('originalFlags') is not None:
-        flags(interface, current['originalFlags'])
+        try:
+            flags(interface, current['originalFlags'])
+        except BaseException as error:
+            errors.append('restore interface flags: %r' % error)
+    if nl is not None:
+        nl.close()
     retained_connection = None
+    if errors:
+        raise RuntimeError('; '.join(errors))
     return dict(disconnected=True)
 
 def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
@@ -1898,6 +1885,7 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
     event_writer = None
     request_id = None
     cleanup_completed = True
+    supplicant = None
     def forward_log(event, fields, line):
         nonlocal cleanup_completed
         if event == 'begin':
@@ -1956,6 +1944,9 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
                 operation = request.get('operation', 'connect')
                 if operation == 'wps':
                     cleanup_completed = False
+                    if supplicant is not None:
+                        _disconnect_request(interface, supplicant, terminate_supplicant=True)
+                        supplicant = None
                     pin_result = _run_wps_request(request, interface, event_writer)
                     cleanup_completed = pin_result.get('cleanupCompleted') is True
                     exit_code = 0 if pin_result.get('success') else 1
@@ -1963,14 +1954,17 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
                     pin_result = _scan_request(interface, operation == 'scan')
                     exit_code = 0
                 elif operation == 'disconnect':
-                    pin_result = _disconnect_request(interface)
+                    pin_result = _disconnect_request(interface, supplicant)
                     exit_code = 0
                 elif operation in ('storeCredential', 'forget'):
                     pin_result = dict(accepted=True)
                     exit_code = 0
                 elif operation == 'connect':
+                    if supplicant is None:
+                        supplicant = ManagedSupplicant(interface)
                     args = _arguments_from_request(request, interface)
-                    pin_result = run(args)
+                    pin_result = run(args, supplicant)
+                    cleanup_completed = pin_result.get('cleanupCompleted') is True
                     exit_code = pin_result.get('exitCode', 1)
                 else:
                     raise ValueError('Unknown managed operation: %s' % operation)
@@ -1999,9 +1993,16 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
         return 1
     finally:
         stop_requested.set()
+        shutdown_cleanup_completed = True
+        if supplicant is not None:
+            try:
+                _disconnect_request(interface, supplicant, terminate_supplicant=True)
+            except BaseException as error:
+                shutdown_cleanup_completed = False
+                report('cleanupError', operation='shutdown managed supplicant', error=repr(error))
         if event_writer is not None:
             try:
-                _write_fifo_event(event_writer, 'stopped', cleanupCompleted=True)
+                _write_fifo_event(event_writer, 'stopped', cleanupCompleted=shutdown_cleanup_completed)
             except (BrokenPipeError, OSError):
                 pass
             fifo_log_sink = None
