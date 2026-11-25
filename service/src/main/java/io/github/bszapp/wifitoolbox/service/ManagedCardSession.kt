@@ -53,6 +53,7 @@ internal class ManagedCardSession(
 
     private val execution = ReentrantLock(true)
     private val commandLock = Any()
+    private val activeLock = Any()
     private val events = LinkedBlockingQueue<Event>()
     private val sessionId = UUID.randomUUID().toString()
     private val commandFifoId = UUID.randomUUID().toString()
@@ -66,6 +67,7 @@ internal class ManagedCardSession(
     @Volatile private var exited = false
     @Volatile private var closing = false
     private var activeRequestId: String? = null
+    private var activeRequest: ManagedRequest? = null
 
     init {
         require(interfaceName.matches(Regex("[A-Za-z0-9_.-]{1,15}"))) { "非法网卡名：$interfaceName" }
@@ -102,10 +104,7 @@ internal class ManagedCardSession(
             when (val event = events.poll(100, TimeUnit.MILLISECONDS)) {
                 null -> Unit
                 is Event.Pipe -> when (event.value.optString("type")) {
-                    "ready" -> {
-                        check(event.value.optInt("protocol") == 4) { "请更新容器系统以支持统一MANAGED协议" }
-                        return
-                    }
+                    "ready" -> return
                     "error" -> error(event.value.optString("message"))
                 }
                 is Event.Exit -> error("网卡管理脚本初始化时退出：${event.code}")
@@ -118,12 +117,15 @@ internal class ManagedCardSession(
         start()
         sink.ensureRunning()
         val requestId = UUID.randomUUID().toString()
-        activeRequestId = requestId
-        send(encode(request, requestId))
         var outcome = ManagedConnectionOutcome.ERROR
         var timedOut = false
         var cancellation: Throwable? = null
         try {
+            synchronized(activeLock) {
+                activeRequestId = requestId
+                activeRequest = request
+                send(encode(request, requestId))
+            }
             while (true) {
                 if (cancellation == null) try {
                     sink.ensureRunning()
@@ -142,7 +144,7 @@ internal class ManagedCardSession(
                             "wpsLog" -> sink.userLog(value.optString("text"))
                             "wpsProgress" -> sink.wpsProgress(readWpsProgress(value))
                             "result" -> {
-                                activeRequestId = null
+                                clearActive(requestId)
                                 check(value.optBoolean("cleanupCompleted", true)) { "MANAGED请求未完成资源清理" }
                                 cancellation?.let { throw it }
                                 return@withLock decodeResult(request, value, outcome, timedOut)
@@ -156,9 +158,18 @@ internal class ManagedCardSession(
                 }
             }
         } finally {
-            activeRequestId = null
+            clearActive(requestId)
         }
         error("MANAGED请求循环意外结束")
+    }
+
+    fun tryReadState(sink: ManagedEventSink): ManagedResult.State? {
+        if (!execution.tryLock()) return null
+        return try {
+            execute(ManagedRequest.ReadState, sink) as ManagedResult.State
+        } finally {
+            execution.unlock()
+        }
     }
 
     private fun encode(request: ManagedRequest, requestId: String): JSONObject = JSONObject()
@@ -197,13 +208,7 @@ internal class ManagedCardSession(
                 }
                 is ManagedRequest.Wps -> request.value.let { value ->
                     put("operation", "wps")
-                    put("mode", value.mode.name.lowercase())
-                    put("mac", value.targetMac ?: JSONObject.NULL)
-                    put("pin", value.pin ?: JSONObject.NULL)
-                    put("localMac", value.localMac ?: JSONObject.NULL)
-                    put("completeProtocol", value.completeProtocol)
-                    put("excludeMacs", JSONArray(value.excludeMacs))
-                    put("timeoutMillis", value.timeoutMillis)
+                    putWps(value)
                 }
             }
         }
@@ -368,6 +373,21 @@ internal class ManagedCardSession(
         value.optString("direction").takeIf(String::isNotBlank)?.let(WpsPacketDirection::valueOf),
     )
 
+    fun cancelActiveWps(): Boolean {
+        val requestId = synchronized(activeLock) {
+            activeRequestId?.takeIf { activeRequest is ManagedRequest.Wps }
+        } ?: return false
+        send(JSONObject().put("type", "cancel").put("requestId", requestId))
+        return true
+    }
+
+    private fun clearActive(requestId: String) = synchronized(activeLock) {
+        if (activeRequestId == requestId) {
+            activeRequestId = null
+            activeRequest = null
+        }
+    }
+
     private fun state(
         type: ManagedConnectionStateType,
         stage: ConnectWifiStage,
@@ -387,6 +407,15 @@ internal class ManagedCardSession(
             flush()
         }
     }
+
+    private fun JSONObject.putWps(value: ManagedWpsRequest): JSONObject =
+        put("mode", value.mode.name.lowercase())
+            .put("mac", value.targetMac ?: JSONObject.NULL)
+            .put("pin", value.pin ?: JSONObject.NULL)
+            .put("localMac", value.localMac ?: JSONObject.NULL)
+            .put("completeProtocol", value.completeProtocol)
+            .put("excludeMacs", JSONArray(value.excludeMacs))
+            .put("timeoutMillis", value.timeoutMillis)
 
     private fun readEvents() {
         val source = requireNotNull(input)

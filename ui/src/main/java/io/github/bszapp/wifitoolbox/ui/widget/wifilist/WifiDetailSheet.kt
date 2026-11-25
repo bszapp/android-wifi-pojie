@@ -3,6 +3,7 @@
 package io.github.bszapp.wifitoolbox.ui.widget.wifilist
 
 import io.github.bszapp.wifitoolbox.contract.world.WorldLinkInfo
+import io.github.bszapp.wifitoolbox.contract.world.WorldManagedInputState
 import io.github.bszapp.wifitoolbox.contract.world.toWorldLinkInfo
 import android.net.wifi.ScanResult
 import android.net.wifi.WifiConfiguration
@@ -90,6 +91,7 @@ import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Surface
 import top.yukonga.miuix.kmp.basic.TabRow
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.LocalContentColor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
@@ -169,6 +171,9 @@ fun WifiDetailSheet(
     onDismissFinished: () -> Unit,
     capturedAccessPoints: List<MonitorAccessPoint> = emptyList(),
     deviceAssessments: Map<String, WifiDeviceAssessment> = emptyMap(),
+    managedConnections: List<WorldManagedInputState> = emptyList(),
+    openConnectionInfo: Boolean = false,
+    onDisconnectManagedConnection: ((Long) -> Unit)? = null,
     onOpenCommunication: ((String, String) -> Unit)? = null,
     deviceDetailContent: @Composable (MonitorAccessPoint, MonitorDevice) -> Unit = { _, _ -> },
 ) {
@@ -185,6 +190,10 @@ fun WifiDetailSheet(
     val networkPagerState = rememberPagerState(pageCount = { 2 })
     val accessPointGridState = rememberLazyGridState()
     val deviceListState = rememberLazyListState()
+
+    LaunchedEffect(show, openConnectionInfo) {
+        if (show) networkPagerState.scrollToPage(if (openConnectionInfo) 1 else 0)
+    }
 
     val mergedAccessPoints = remember(group, capturedAccessPoints) {
         mergeAccessPoints(group, capturedAccessPoints).sortedWith(
@@ -273,6 +282,8 @@ fun WifiDetailSheet(
                         group = group,
                         accessPoints = mergedAccessPoints,
                         deviceAssessments = deviceAssessments,
+                        managedConnections = managedConnections,
+                        onDisconnectManagedConnection = onDisconnectManagedConnection,
                         pagerState = networkPagerState,
                         gridState = accessPointGridState,
                         onAccessPointClick = { entry ->
@@ -319,6 +330,8 @@ private fun WifiNetworkDetailContent(
     group: MergedWifiGroup,
     accessPoints: List<MergedAccessPoint>,
     deviceAssessments: Map<String, WifiDeviceAssessment>,
+    managedConnections: List<WorldManagedInputState>,
+    onDisconnectManagedConnection: ((Long) -> Unit)?,
     pagerState: androidx.compose.foundation.pager.PagerState,
     gridState: androidx.compose.foundation.lazy.grid.LazyGridState,
     onAccessPointClick: (MergedAccessPoint) -> Unit,
@@ -350,8 +363,28 @@ private fun WifiNetworkDetailContent(
             }
         }
 
-        val connection = group.routedLink ?: group.connection?.toWorldLinkInfo()
-        if (connection != null) {
+        val connections = if (managedConnections.isNotEmpty()) {
+            managedConnections.map { input ->
+                WifiConnectionInfoItem(
+                    title = "输入" + (input.inputIndex + 1) + ":" + input.name,
+                    info = input.link ?: WorldLinkInfo(
+                        ssid = input.connectedName.orEmpty().removeSurrounding("\""),
+                        bssid = null,
+                        localMac = null,
+                        state = input.connectionState,
+                        frequency = null,
+                        ipv4 = input.ipv4Address,
+                    ),
+                    connectionState = input.connectionState,
+                    inputId = input.inputId,
+                )
+            }
+        } else {
+            listOfNotNull((group.routedLink ?: group.connection?.toWorldLinkInfo())?.let { info ->
+                WifiConnectionInfoItem(title = null, info = info, connectionState = info.state, inputId = null)
+            })
+        }
+        if (connections.isNotEmpty()) {
             val scope = rememberCoroutineScope()
             TabRow(
                 tabs = listOf("网络详情", "连接信息"),
@@ -368,7 +401,7 @@ private fun WifiNetworkDetailContent(
                         gridState = gridState,
                         onAccessPointClick = onAccessPointClick,
                     )
-                    else -> WifiConnectionInfoPage(connection)
+                    else -> WifiConnectionInfoPage(connections, onDisconnectManagedConnection)
                 }
             }
         } else {
@@ -679,33 +712,18 @@ private fun DeviceDetailContent(
 
 // ── 连接信息页 ────────────────────────────────────────────────────────────────
 
-@Composable
-private fun WifiConnectionInfoPage(info: WorldLinkInfo) {
-    val rows = buildList {
-        add("状态" to "已连接")
-        add("SSID" to info.ssid)
-        info.bssid?.let { add("BSSID" to it) }
-        info.savedId?.let { add("配置ID" to it.toString()) }
-        info.supplicantId?.let { add("会话网络ID" to it.toString()) }
-        info.localMac?.let { add("当前连接MAC" to it) }
-        info.signal?.let { add("信号强度" to "$it dBm") }
-        info.frequency?.let {
-            add("频率" to "$it MHz")
-            frequencyToChannel(it)?.let { channel -> add("信道" to channel.toString()) }
-            add("频段" to frequencyBand(it))
-        }
-        wifiSecurityType(info)?.let { add("安全类型" to it) }
-        info.state?.let { add("Supplicant状态" to it) }
-        info.standard?.let { add("Wi-Fi标准" to wifiStandardName(it)) }
-        info.speed?.let { add("当前链路速率" to "$it Mbps") }
-        info.txSpeed?.let { add("发送链路速率" to "$it Mbps") }
-        info.rxSpeed?.let { add("接收链路速率" to "$it Mbps") }
-        info.ipv4?.let { add("IPv4地址" to it) }
-        info.hidden?.let { add("隐藏网络" to if (it) "是" else "否") }
-        info.mldAddress?.let { add("AP MLD地址" to it) }
-        info.mloId?.let { add("MLO Link ID" to it.toString()) }
-    }
+private data class WifiConnectionInfoItem(
+    val title: String?,
+    val info: WorldLinkInfo,
+    val connectionState: String?,
+    val inputId: Long?,
+)
 
+@Composable
+private fun WifiConnectionInfoPage(
+    connections: List<WifiConnectionInfoItem>,
+    onDisconnectManagedConnection: ((Long) -> Unit)?,
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -713,25 +731,63 @@ private fun WifiConnectionInfoPage(info: WorldLinkInfo) {
             .padding(vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.defaultColors(
-                color = MiuixTheme.colorScheme.tertiaryContainer,
-                contentColor = MiuixTheme.colorScheme.onTertiaryContainer,
-            ),
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+        connections.forEach { connection ->
+            val info = connection.info
+            val rows = buildList {
+                add("状态" to (connection.connectionState ?: "已连接"))
+                add("SSID" to info.ssid)
+                info.bssid?.let { add("BSSID" to it) }
+                info.savedId?.let { add("配置ID" to it.toString()) }
+                info.supplicantId?.let { add("会话网络ID" to it.toString()) }
+                info.localMac?.let { add("当前连接MAC" to it) }
+                info.signal?.let { add("信号强度" to "$it dBm") }
+                info.frequency?.let {
+                    add("频率" to "$it MHz")
+                    frequencyToChannel(it)?.let { channel -> add("信道" to channel.toString()) }
+                    add("频段" to frequencyBand(it))
+                }
+                wifiSecurityType(info)?.let { add("安全类型" to it) }
+                info.state?.takeIf { it != connection.connectionState }?.let { add("Supplicant状态" to it) }
+                info.standard?.let { add("Wi-Fi标准" to wifiStandardName(it)) }
+                info.speed?.let { add("当前链路速率" to "$it Mbps") }
+                info.txSpeed?.let { add("发送链路速率" to "$it Mbps") }
+                info.rxSpeed?.let { add("接收链路速率" to "$it Mbps") }
+                info.ipv4?.let { add("IPv4地址" to it) }
+                info.hidden?.let { add("隐藏网络" to if (it) "是" else "否") }
+                info.mldAddress?.let { add("AP MLD地址" to it) }
+                info.mloId?.let { add("MLO Link ID" to it.toString()) }
+            }
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.defaultColors(
+                    color = MiuixTheme.colorScheme.tertiaryContainer,
+                    contentColor = MiuixTheme.colorScheme.onTertiaryContainer,
+                ),
             ) {
-                rows.forEachIndexed { index, (label, value) ->
-                    if (index > 0) {
-                        HorizontalDivider(
-                            thickness = 0.5.dp,
-                            color = MiuixTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.2f),
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    connection.title?.let {
+                        Text(text = it, style = MiuixTheme.textStyles.subtitle)
+                    }
+                    rows.forEachIndexed { index, (label, value) ->
+                        if (index > 0 || connection.title != null) {
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = MiuixTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.2f),
+                            )
+                        }
+                        ConnectionInfoRow(label, value)
+                    }
+                    val inputId = connection.inputId
+                    if (inputId != null && onDisconnectManagedConnection != null) {
+                        TextButton(
+                            text = "断开",
+                            onClick = { onDisconnectManagedConnection(inputId) },
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    ConnectionInfoRow(label, value)
                 }
             }
         }

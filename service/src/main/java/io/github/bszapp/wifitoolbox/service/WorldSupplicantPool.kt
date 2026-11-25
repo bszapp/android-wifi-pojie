@@ -1,7 +1,6 @@
 package io.github.bszapp.wifitoolbox.service
 
 import android.util.Log
-import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.WorldScan
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -19,9 +18,6 @@ internal class WorldSupplicantPool(
     internal data class MonitorState(
         val channels: List<io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChannel>,
         val frequency: Int?,
-        val hopping: Boolean,
-        val scanning: Boolean,
-        val networks: List<io.github.bszapp.wifitoolbox.contract.world.WorldNetwork>,
         val error: String?,
         val active: Boolean,
     )
@@ -34,8 +30,7 @@ internal class WorldSupplicantPool(
 
     private data class MonitorSession(
         val input: ManagerInput,
-        val radio: WorldMonitorRadio,
-        var stream: WorldMonitorStream? = null,
+        val source: WorldMonitorSource,
         val observers: LinkedHashSet<MonitorFrameSink> = linkedSetOf(),
     )
 
@@ -109,15 +104,15 @@ internal class WorldSupplicantPool(
                         errors[id] = error.message ?: "网卡管理会话启动失败"
                     }
                 } else if (input.mode == 6 && monitorSessions[id] == null) {
-                    monitorSessions[id] = MonitorSession(input, WorldMonitorRadio(terminals, input.name))
+                    monitorSessions[id] = MonitorSession(input, WorldMonitorSource(terminals, input.name))
                 }
             }
             refresh += managedSessions.map { it.key to it.value }
             publish()
         }
         refresh.forEach { (id, session) ->
-            runCatching { session.controller.execute(ManagedRequest.ReadState, silentSink) as ManagedResult.State }
-                .onSuccess { state -> synchronized(lock) {
+            runCatching { session.controller.tryReadState(silentSink) }
+                .onSuccess { state -> if (state != null) synchronized(lock) {
                     if (managedSessions[id] === session) {
                         session.state = state.value
                         errors.remove(id)
@@ -162,6 +157,10 @@ internal class WorldSupplicantPool(
         return result
     }
 
+    fun cancelWps(id: Long): Boolean = synchronized(lock) {
+        managedSessions[id]?.controller?.cancelActiveWps() == true
+    }
+
     fun validAddress(address: String) = address.matches(Regex("(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")) &&
         address != "00:00:00:00:00:00" && address.take(2).toInt(16) and 1 == 0
 
@@ -175,29 +174,22 @@ internal class WorldSupplicantPool(
 
     private fun disposeMonitor(id: Long) {
         val session = monitorSessions.remove(id) ?: return
-        runCatching { session.stream?.close() }
-        runCatching { session.radio.close() }
+        runCatching { session.source.close() }
     }
 
     private fun pumpMonitor() {
         val snapshot = synchronized(lock) {
-            monitorSessions.mapNotNull { (id, session) ->
-                session.stream?.let { Triple(id, it, session.observers.toList()) }
-            }
+            monitorSessions.map { (id, session) -> Triple(id, session.source, session.observers.toList()) }
         }
-        val alive = terminals.aliveSnapshot().terminalIds
-        for ((id, stream, observers) in snapshot) {
+        for ((id, source, observers) in snapshot) {
             try {
-                stream.drain { header, bytes, offset, length ->
+                source.drain { header, bytes, offset, length ->
                     observers.forEach { it.frame(header, bytes, offset, length) }
                 }
-                check(stream.terminal in alive) { "monitor采集进程已退出" }
             } catch (error: Throwable) {
                 synchronized(lock) {
                     val session = monitorSessions[id]
-                    if (session?.stream === stream) {
-                        runCatching { stream.close() }
-                        session.stream = null
+                    if (session?.source === source) {
                         errors[id] = error.message ?: "monitor数据流读取失败"
                         publish()
                     }
@@ -209,42 +201,47 @@ internal class WorldSupplicantPool(
     fun observeMonitor(id: Long, sink: MonitorFrameSink): AutoCloseable = synchronized(lock) {
         val session = requireNotNull(monitorSessions[id]) { "网卡控制器尚未进入monitor配方" }
         session.observers.add(sink)
-        if (session.stream == null) {
-            session.stream = WorldMonitorStream.open(terminals, session.input.name)
-            session.radio.setReceiving(true)
-            errors.remove(id)
+        if (session.observers.size == 1) {
+            try {
+                session.source.setReceiving(true)
+                errors.remove(id)
+            } catch (failure: Throwable) {
+                session.observers.remove(sink)
+                throw failure
+            }
         }
         AutoCloseable {
             synchronized(lock) {
                 val current = monitorSessions[id] ?: return@synchronized
-                current.observers.remove(sink)
-                if (current.observers.isEmpty()) {
-                    runCatching { current.stream?.close() }
-                    current.stream = null
-                    current.radio.setReceiving(false)
+                if (current.observers.size == 1 && sink in current.observers) {
+                    current.source.setReceiving(false)
+                    current.source.drain { header, bytes, offset, length ->
+                        current.observers.forEach { it.frame(header, bytes, offset, length) }
+                    }
                 }
+                current.observers.remove(sink)
             }
         }
     }
 
-    fun monitorCommand(id: Long, action: WorldAction, argument: String) = synchronized(lock) {
+    fun initializeMonitor(id: Long): MonitorState = synchronized(lock) {
         val session = requireNotNull(monitorSessions[id]) { "网卡控制器尚未进入monitor配方" }
-        when (action) {
-            WorldAction.MONITOR_CHANNELS -> session.radio.initialize()
-            WorldAction.MONITOR_SCAN -> session.radio.scan()
-            WorldAction.MONITOR_HOP -> session.radio.configure(
-                if (argument == "false") MonitorCapturePlan.Stopped else MonitorCapturePlan.Hopping,
-            )
-            WorldAction.MONITOR_FREQUENCY -> session.radio.configure(MonitorCapturePlan.Fixed(argument.toInt()))
-            else -> error("未知monitor控制操作")
-        }
+        session.source.initialize()
+        monitorState(id)
+    }
+
+    fun setMonitorFrequency(id: Long, frequency: Int, layout: ChannelLayout) = synchronized(lock) {
+        val session = requireNotNull(monitorSessions[id]) { "网卡控制器尚未进入monitor配方" }
+        require(layout.frequency == frequency) { "监听信道参数不一致" }
+        session.source.setFrequency(frequency, layout.width, layout.center0, layout.center1)
+        errors.remove(id)
     }
 
     fun monitorState(id: Long): MonitorState = synchronized(lock) {
         val session = requireNotNull(monitorSessions[id]) { "网卡控制器尚未进入monitor配方" }
+        val state = session.source.state()
         MonitorState(
-            session.radio.channels, session.radio.frequency, session.radio.hopping, session.radio.scanning,
-            session.radio.networks(), errors[id] ?: session.radio.error, session.stream != null,
+            state.channels, state.frequency, errors[id] ?: state.error, session.observers.isNotEmpty(),
         )
     }
 

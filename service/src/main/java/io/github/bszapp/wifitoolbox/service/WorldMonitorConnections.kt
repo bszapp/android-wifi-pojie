@@ -1,8 +1,6 @@
 package io.github.bszapp.wifitoolbox.service
 
-import io.github.bszapp.wifitoolbox.contract.world.WorldAction
-
-/** 网卡管理器的MONITOR输出只暴露控制请求、结构化状态和增量包体。 */
+/** 网卡管理器的MONITOR输出只暴露包源状态、调频和增量包体。 */
 internal class WorldMonitorConnections(
     private val router: WorldRouter,
     private val managers: WorldSupplicantPool,
@@ -25,9 +23,10 @@ internal class WorldMonitorConnections(
         },
     )
 
-    fun command(route: MonitorRoute, action: WorldAction, argument: String = "") {
-        managers.monitorCommand(manager(route), action, argument)
-    }
+    fun initialize(route: MonitorRoute) = managers.initializeMonitor(manager(route))
+
+    fun setFrequency(route: MonitorRoute, frequency: Int, layout: ChannelLayout) =
+        managers.setMonitorFrequency(manager(route), frequency, layout)
 
     fun state(route: MonitorRoute) = managers.monitorState(manager(route))
 }

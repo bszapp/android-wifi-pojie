@@ -11,10 +11,8 @@ import java.util.UUID
 
 /** 网卡控制器的monitor配方在有订阅者时持有一条采集流。PCAP记录头和帧在进程内直接交给各输入线。 */
 internal class WorldMonitorStream private constructor(
-    private val terminals: TerminalManager,
     private val pipe: File,
     private val reader: FileDescriptor,
-    val terminal: Long,
 ) : AutoCloseable {
     private val pending = ByteArray(128 * 1024)
     private val recordHeader = ByteArray(16)
@@ -60,35 +58,21 @@ internal class WorldMonitorStream private constructor(
 
     override fun close() {
         if (closed) return
-        try {
-            terminals.stopTerminalAndAwait(terminal, "结束监听转换器采集")
-        } finally {
-            closed = true
-            try { Os.close(reader) } finally { pipe.delete() }
-        }
+        closed = true
+        try { Os.close(reader) } finally { pipe.delete() }
     }
 
+    val containerPath: String get() = "/tmp/${pipe.name}"
+
     companion object {
-        fun open(terminals: TerminalManager, name: String): WorldMonitorStream {
-            require(name.matches(Regex("[a-zA-Z0-9_.-]{1,15}"))) { "无效的网卡名称" }
+        fun open(terminals: TerminalManager): WorldMonitorStream {
             val directory = File(terminals.rootfsPathForFifo(), "tmp")
+            check(directory.isDirectory || directory.mkdirs()) { "无法创建监听流目录" }
             val pipe = File(directory, "monitor-" + UUID.randomUUID())
             Os.mkfifo(pipe.absolutePath, 384)
             try {
                 val reader = Os.open(pipe.absolutePath, OsConstants.O_RDWR or OsConstants.O_NONBLOCK or OsConstants.O_CLOEXEC, 0)
-                try {
-                    val terminal = terminals.createChrootTerminal()
-                    try {
-                        terminals.writeInput(terminal, "exec tcpdump -U -n -s 65535 -i '$name' -y IEEE802_11_RADIO -w - > /tmp/${pipe.name}")
-                        return WorldMonitorStream(terminals, pipe, reader, terminal)
-                    } catch (error: Throwable) {
-                        terminals.stopTerminalAndAwait(terminal, "监听转换器启动失败")
-                        throw error
-                    }
-                } catch (error: Throwable) {
-                    Os.close(reader)
-                    throw error
-                }
+                return WorldMonitorStream(pipe, reader)
             } catch (error: Throwable) {
                 pipe.delete()
                 throw error

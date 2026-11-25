@@ -43,6 +43,7 @@ import io.github.bszapp.wifitoolbox.ui.world.WorldRoutesScreen
 import io.github.bszapp.wifitoolbox.ui.screen.LogScreen
 import io.github.bszapp.wifitoolbox.ui.screen.SettingsScreen
 import io.github.bszapp.wifitoolbox.ui.screen.ToolsScreen
+import io.github.bszapp.wifitoolbox.ui.screen.WifiModeScreen
 import io.github.bszapp.wifitoolbox.ui.dictionary.DictionaryScreen
 import io.github.bszapp.wifitoolbox.ui.dictionary.DictionaryEditorScreen
 import io.github.bszapp.wifitoolbox.ui.dictionary.DictionaryViewModel
@@ -154,6 +155,7 @@ fun DefaultUI(
                                     snackbarHostState = snackbarHostState,
                                 )
                             }
+                            entry<Route.WifiMode> { WifiModeScreen(viewModel) }
                             entry<Route.Capture> { route -> io.github.bszapp.wifitoolbox.ui.screen.CaptureScreen(route.bssid, route.deviceMac, route.world, route.module) }
                             entry<Route.CaptureDetail> { route -> io.github.bszapp.wifitoolbox.ui.screen.CaptureDetailScreen(route) }
                             entry<Route.WpaHashcat> { io.github.bszapp.wifitoolbox.ui.hashcat.HashcatScreen(snackbarHostState = snackbarHostState) }

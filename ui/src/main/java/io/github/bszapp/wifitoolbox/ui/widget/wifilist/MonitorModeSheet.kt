@@ -51,7 +51,7 @@ private val MONITOR_COMMAND_PRESETS = listOf(
     MonitorCommandPreset(
         id = "general",
         title = "一般命令",
-        testedDevices = listOf(MonitorTestedDevice("pearl", "Redmi Note 12T Pro")),
+        testedDevices = emptyList(),
         processorPattern = Regex("dimensity\\s*8200|\\bmt6896", RegexOption.IGNORE_CASE),
         command = """svc wifi disable
 setprop ctl.restart wificond
@@ -98,6 +98,27 @@ ifconfig wlan0 down
 /vendor/bin/iwpriv wlan0 driver "set_chip KeepFullPwr 0"
 ifconfig wlan0 up
 """,
+    ),
+    MonitorCommandPreset(
+        id = "mediatek2",
+        title = "天玑2",
+        testedDevices = listOf(MonitorTestedDevice("pearl", "Redmi Note 12T Pro")),
+        processorPattern = Regex("mediatek|dimensity|\\bmt\\d+", RegexOption.IGNORE_CASE),
+        command = """set -e
+svc wifi disable
+stop wpa_supplicant
+stop vendor.wifi_hal_legacy
+stop wificond
+setprop vendor.hardware.wlan.runtcpdump stop
+stop getgameserver
+pkill wpa_supplicant 2>/dev/null || true
+pkill tcpdump-vendor 2>/dev/null || true
+ip link set wlan0 down
+/vendor/bin/iwpriv wlan0 driver "set_chip KeepFullPwr 1"
+/vendor/bin/iw-vendor dev wlan0 set type monitor
+/vendor/bin/iwpriv wlan0 driver monitor=0-1-1-0-0-0-0-1-0
+/vendor/bin/iwpriv wlan0 driver "set_chip KeepFullPwr 0"
+ip link set wlan0 up""",
     ),
 )
 

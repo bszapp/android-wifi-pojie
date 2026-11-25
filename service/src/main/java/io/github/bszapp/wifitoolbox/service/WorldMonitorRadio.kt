@@ -28,8 +28,7 @@ internal class WorldMonitorRadio(terminals: TerminalManager, interfaceName: Stri
 
     fun initialize() { scanner.initialize().get(10, TimeUnit.SECONDS) }
 
-    private fun applyPlan(): CompletableFuture<Unit> =
-        scanner.resume(if (plan == MonitorCapturePlan.Hopping && !receiving) MonitorCapturePlan.Stopped else plan, results)
+    private fun applyPlan(): CompletableFuture<Unit> = scanner.resume(plan, results, receiving)
 
     fun configure(next: MonitorCapturePlan) {
         initialize()
@@ -42,14 +41,24 @@ internal class WorldMonitorRadio(terminals: TerminalManager, interfaceName: Stri
 
     fun setReceiving(active: Boolean) {
         if (receiving == active) return
+        initialize()
+        val previous = receiving
         receiving = active
-        if (hopping && !scanning) applyPlan().whenComplete { _, failure -> if (failure != null) error = failure.message }
+        try {
+            if (!scanning) applyPlan().get(8, TimeUnit.SECONDS)
+            error = null
+        } catch (failure: Exception) {
+            receiving = previous
+            error = failure.message
+            throw failure
+        }
     }
 
     fun scan() {
         if (scanning) return
         initialize()
         scanning = true
+        results = emptyList()
         error = null
         try {
             scanner.start(onMessage = { event ->
@@ -79,6 +88,8 @@ internal class WorldMonitorRadio(terminals: TerminalManager, interfaceName: Stri
             throw failure
         }
     }
+
+    fun drain(accept: (ByteArray, ByteArray, Int, Int) -> Unit) = scanner.drain(accept)
 
     override fun close() = scanner.stop()
 }

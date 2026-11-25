@@ -119,6 +119,7 @@ retained_connection = None
 target_cache = {}
 scan_result_cache = {}
 
+
 # IEEE 802.11 status/reason values used by wpa_supplicant's ieee802_11_defs.h.
 STATUS_NAMES = {1: 'Unspecified rejection', 13: 'Unsupported authentication algorithm', 15: 'Authentication challenge failed',
                 16: 'Authentication timed out', 17: 'AP cannot accept more stations', 18: 'Unsupported rates',
@@ -172,133 +173,119 @@ def read_events(nl, events):
     return result
 
 
-def checksum(data):
-    if len(data) % 2:
-        data += b'\0'
-    total = sum(struct.unpack('!%dH' % (len(data)//2), data))
-    while total >> 16:
-        total = (total & 65535) + (total >> 16)
-    return (~total) & 65535
-
-
-def dhcp_packet(own, xid, message_type, requested=None, server=None, hostname=None,
-                hostname_encoding='utf-8'):
-    bootp = struct.pack('!BBBBIHH4s4s4s4s16s64s128s', 1, 1, 6, 0, xid,
-                        0, 0x8000, bytes(4), bytes(4), bytes(4), bytes(4),
-                        own + bytes(10), bytes(64), bytes(128))
-    options = b'\x63\x82\x53\x63' + bytes([53, 1, message_type])
-    options += bytes([61, 7, 1]) + own
-    if hostname is not None:
-        encoded = hostname.encode(hostname_encoding)
-        if not 1 <= len(encoded) <= 255:
-            raise ValueError('DHCP hostname must encode to 1-255 bytes')
-        options += bytes([12, len(encoded)]) + encoded
-    options += bytes([55, 5, 1, 3, 6, 51, 54])
-    if requested is not None:
-        options += bytes([50, 4]) + requested
-    if server is not None:
-        options += bytes([54, 4]) + server
-    payload = bootp + options + b'\xff'
-    payload += bytes(max(0, 300-len(payload)))
-    udp = struct.pack('!HHHH', 68, 67, len(payload)+8, 0) + payload
-    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, len(udp)+20, xid & 65535,
-                     0, 64, 17, 0, bytes(4), b'\xff'*4)
-    ip = ip[:10] + struct.pack('!H', checksum(ip)) + ip[12:]
-    return b'\xff'*6 + own + b'\x08\x00' + ip + udp
-
-
-def parse_dhcp(raw, xid, own):
-    if len(raw) < 14+20+8+240 or raw[12:14] != b'\x08\x00':
-        return None
-    ip = raw[14:]
-    ihl = (ip[0] & 15)*4
-    if ip[0] >> 4 != 4 or ihl < 20 or ip[9] != 17:
-        return None
-    udp = ip[ihl:]
-    if len(udp) < 8 or struct.unpack_from('!HH', udp) != (67, 68):
-        return None
-    length = struct.unpack_from('!H', udp, 4)[0]
-    if len(udp) < length or length < 248:
-        return None
-    bootp = udp[8:length]
-    if bootp[0:3] != b'\x02\x01\x06' or struct.unpack_from('!I', bootp, 4)[0] != xid:
-        return None
-    if bootp[28:34] != own or bootp[236:240] != b'\x63\x82\x53\x63':
-        return None
-    options, pos = {}, 240
-    while pos < len(bootp):
-        code = bootp[pos]
-        pos += 1
-        if code == 255:
-            break
-        if code == 0:
-            continue
-        if pos >= len(bootp):
-            return None
-        size = bootp[pos]
-        pos += 1
-        if pos+size > len(bootp):
-            return None
-        options[code] = bootp[pos:pos+size]
-        pos += size
-    return bootp[16:20], options
-
-
 def obtain_dhcp(interface, own, hostname=None, hostname_encoding='utf-8', task_deadline=None):
-    xid = int.from_bytes(os.urandom(4), 'big')
-    with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800)) as sock:
-        sock.bind((interface, 0))
-        sock.setblocking(False)
-        offered = server = None
-        message_type = 1
-        next_send = 0
-        deadline = time.monotonic() + 15
-        if task_deadline is not None:
-            deadline = min(deadline, task_deadline)
-        while time.monotonic() < deadline:
-            ensure_running()
-            if time.monotonic() >= next_send:
-                raw = dhcp_packet(own, xid, message_type, offered, server, hostname,
-                                  hostname_encoding)
-                submitted = sock.send(raw)
-                report('dhcpTxSubmitted', message='DISCOVER' if message_type == 1 else 'REQUEST',
-                       xid=xid, bytes=submitted, hostname=hostname,
-                       hostnameEncoding=hostname_encoding,
-                       hostnameHex=hostname.encode(hostname_encoding).hex() if hostname else None,
-                       clientMac=own.hex(':'), raw=raw.hex())
-                next_send = time.monotonic()+3
-            if not select.select([sock], [], [], .2)[0]:
-                continue
-            raw, address = sock.recvfrom(65536)
-            if address[2] == 4:
-                continue
-            result = parse_dhcp(raw, xid, own)
-            if result is None:
-                continue
-            ip, options = result
-            kind = options.get(53, b'\0')[0]
-            report('dhcpRx', type=kind, offeredIp=socket.inet_ntoa(ip), xid=xid,
-                   options={str(k): v.hex() for k, v in options.items()}, raw=raw.hex())
-            if kind == 2 and message_type == 1:
-                if ip == bytes(4) or len(options.get(54, b'')) != 4:
-                    raise RuntimeError('DHCP OFFER is missing an address or server identifier')
-                offered, server = ip, options[54]
-                message_type, next_send = 3, 0
-            elif kind == 5 and message_type == 3:
-                if ip != offered or options.get(54) != server:
-                    report('dhcpIgnored', reason='ACK does not match the selected lease')
-                    continue
-                mask = options.get(1)
-                if mask is None or len(mask) != 4:
-                    raise RuntimeError('DHCP ACK is missing the subnet mask')
-                mask_number = int.from_bytes(mask, 'big')
-                prefix = bin(mask_number).count('1')
-                if mask_number != ((0xffffffff << (32-prefix)) & 0xffffffff):
-                    raise RuntimeError('DHCP subnet mask is not contiguous')
-                return ip, prefix, options
-            elif kind == 6 and message_type == 3:
-                raise RuntimeError('DHCP server rejected the address request (NAK)')
+    encoded_hostname = hostname.encode(hostname_encoding) if hostname else None
+    if encoded_hostname is not None and not 1 <= len(encoded_hostname) <= 255:
+        raise ValueError('DHCP hostname must encode to 1-255 bytes')
+    deadline = time.monotonic() + 15
+    if task_deadline is not None:
+        deadline = min(deadline, task_deadline)
+    remaining = max(0.0, deadline - time.monotonic())
+    if remaining <= 0:
         return None
+    client = shutil.which('udhcpc')
+    if client is None:
+        raise RuntimeError('BusyBox udhcpc is unavailable in the container')
+    directory = tempfile.mkdtemp(prefix='managed-dhcp-')
+    hook = os.path.join(directory, 'lease.py')
+    lease_file = os.path.join(directory, 'lease.json')
+    with open(hook, 'w', encoding='utf-8') as output:
+        output.write("""#!/usr/bin/env python3
+import json
+import os
+import sys
+
+event = sys.argv[1] if len(sys.argv) > 1 else ''
+if event in ('bound', 'renew', 'nak', 'leasefail'):
+    value = {'event': event}
+    for name in ('ip', 'subnet', 'mask', 'serverid', 'router', 'dns', 'lease'):
+        value[name] = os.environ.get(name)
+    with open(%r, 'w', encoding='utf-8') as target:
+        json.dump(value, target, ensure_ascii=False)
+""" % lease_file)
+    os.chmod(hook, 0o700)
+    attempts = max(1, int(remaining / 3) + 1)
+    command = [
+        client, '-f', '-n', '-q', '-i', interface, '-s', hook,
+        '-t', str(attempts), '-T', '3', '-A', '0',
+    ]
+    if encoded_hostname is not None:
+        command += ['-x', '0x0c:' + encoded_hostname.hex()]
+    report('dhcpClientStarted', interface=interface, clientMac=own.hex(':'),
+           hostname=hostname, hostnameEncoding=hostname_encoding,
+           hostnameHex=encoded_hostname.hex() if encoded_hostname else None)
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding='utf-8', errors='replace', bufsize=1,
+    )
+    output_lines = queue.Queue()
+
+    def read_output():
+        for line in process.stdout:
+            output_lines.put(line.rstrip('\r\n'))
+        output_lines.put(None)
+
+    reader = threading.Thread(target=read_output, name='managed-dhcp-output', daemon=True)
+    reader.start()
+    try:
+        while process.poll() is None:
+            ensure_running()
+            now = time.monotonic()
+            if now >= deadline:
+                process.terminate()
+                break
+            try:
+                line = output_lines.get(timeout=min(.2, deadline-now))
+            except queue.Empty:
+                continue
+            if line:
+                report('dhcpClientLog', message=line)
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=1)
+        while True:
+            try:
+                line = output_lines.get_nowait()
+            except queue.Empty:
+                break
+            if line:
+                report('dhcpClientLog', message=line)
+        if not os.path.exists(lease_file):
+            report('dhcpClientFinished', exitCode=process.returncode, leaseObtained=False)
+            return None
+        with open(lease_file, encoding='utf-8') as source:
+            lease = json.load(source)
+        if lease.get('event') not in ('bound', 'renew'):
+            report('dhcpClientFinished', exitCode=process.returncode, leaseObtained=False,
+                   reason=lease.get('event'))
+            return None
+        ip = socket.inet_aton(lease['ip'])
+        subnet = socket.inet_aton(lease['subnet'])
+        mask_number = int.from_bytes(subnet, 'big')
+        prefix = bin(mask_number).count('1')
+        if mask_number != ((0xffffffff << (32-prefix)) & 0xffffffff):
+            raise RuntimeError('DHCP subnet mask is not contiguous')
+        server_text = lease.get('serverid') or (lease.get('router') or '').split(' ')[0]
+        if not server_text:
+            raise RuntimeError('DHCP lease is missing the server identifier')
+        server = socket.inet_aton(server_text)
+        report('dhcpLease', ip=lease['ip'], prefix=prefix, server=server_text,
+               leaseSeconds=lease.get('lease'))
+        return ip, prefix, {1: subnet, 54: server}
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=1)
+        raise
+    finally:
+        reader.join(timeout=.5)
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 def route_address(ifindex, ip, prefix, add):
@@ -1616,11 +1603,20 @@ def _read_fifo_commands(command_pipe, requests, session_state):
                     if not isinstance(request_id, str) or not request_id:
                         requests.put(('invalid', 'Cancel command requires a non-empty requestId'))
                         continue
+                    companion = None
+                    with session_state['lock']:
+                        if session_state['activeRequestId'] == request_id:
+                            companion = session_state['wpsCompanion']
+                        elif request_id in session_state['pending']:
+                            session_state['cancelled'].add(request_id)
+                    if companion is not None:
+                        try:
+                            companion.sendOnly('WPS_CANCEL')
+                        except BaseException:
+                            pass
                     with session_state['lock']:
                         if session_state['activeRequestId'] == request_id:
                             stop_requested.set()
-                        elif request_id in session_state['pending']:
-                            session_state['cancelled'].add(request_id)
                     continue
                 if request.get('type') != 'run':
                     requests.put(('invalid', 'Command type must be run, cancel or shutdown'))
@@ -1639,7 +1635,7 @@ def _read_fifo_commands(command_pipe, requests, session_state):
 
 
 
-def _run_wps_request(request, interface, event_writer):
+def _run_wps_request(request, interface, event_writer, session_state):
     global overall_deadline
     request_id = request['requestId']
     emit_lock = threading.RLock()
@@ -1703,6 +1699,7 @@ def _run_wps_request(request, interface, event_writer):
     network = None
     message = ''
     timed_out = False
+    cancelled = False
     cleanup_completed = True
     sys.stdout = FifoConsole(original_stdout)
     sys.stderr = FifoConsole(original_stderr)
@@ -1746,8 +1743,13 @@ def _run_wps_request(request, interface, event_writer):
         if read_mac(request_nl) != actual_mac:
             raise RuntimeError('Local MAC changed after bringing the interface up')
         emit('wpsAttemptStarted', requestId=request_id)
+
         companion = Companion(interface, bssid=bssid, exclude_macs=[mac.upper() for mac in excluded],
                               complete_protocol=request.get('completeProtocol', True), check_running=ensure_running)
+        with session_state['lock']:
+            if session_state['activeRequestId'] == request_id:
+                session_state['wpsCompanion'] = companion
+        ensure_running()
         state = companion.connection_status
         success = companion.single_connection(bssid=bssid, pin=pin, pbc_mode=mode == 'pbc')
         state = companion.connection_status
@@ -1755,6 +1757,9 @@ def _run_wps_request(request, interface, event_writer):
         if state.wpa_psk and state.essid and valid_mac(final_mac):
             network = dict(ssid=state.essid, mac=final_mac, password=state.wpa_psk)
         message = state.status
+    except InterruptedError as error:
+        message = str(error)
+        cancelled = True
     except BaseException as error:
         message = str(error)
         timed_out = isinstance(error, TimeoutError)
@@ -1762,6 +1767,9 @@ def _run_wps_request(request, interface, event_writer):
             state.fail('EXCEPTION', message)
         print('[-] WPS request failed: %s' % message, flush=True)
     finally:
+        with session_state['lock']:
+            if session_state['wpsCompanion'] is companion:
+                session_state['wpsCompanion'] = None
         if companion is not None:
             try:
                 companion.cleanup()
@@ -1789,6 +1797,7 @@ def _run_wps_request(request, interface, event_writer):
         sys.stdout, sys.stderr = original_stdout, original_stderr
     return dict(success=bool(success), network=network, message=message, cleanupCompleted=cleanup_completed,
                 timedOut=timed_out,
+                cancelled=cancelled,
                 localMac=actual_mac.hex(':') if actual_mac is not None else None,
                 firstHalfValid=bool(state.isFirstHalfValid()) if state is not None else False,
                 maxMMessage=state.max_m_message if state is not None else 0,
@@ -1877,7 +1886,7 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
     global fifo_log_sink, overall_deadline, handshake_deadline
     requests = queue.Queue()
     session_state = dict(lock=threading.Lock(), active=threading.Event(), closing=threading.Event(),
-                         activeRequestId=None, cancelled=set(), pending=set())
+                         activeRequestId=None, cancelled=set(), pending=set(), wpsCompanion=None)
     reader = threading.Thread(
         target=_read_fifo_commands, args=(command_pipe, requests, session_state),
         name='managed-connect-command-fifo', daemon=True,
@@ -1903,8 +1912,8 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
         event_writer = open(event_pipe, 'w', encoding='utf-8', buffering=1)
         fifo_log_sink = forward_log
         reader.start()
-        report('ready', protocol=4)
-        _write_fifo_event(event_writer, 'ready', protocol=4)
+        report('ready')
+        _write_fifo_event(event_writer, 'ready')
         while True:
             try:
                 kind, payload = requests.get(timeout=.25)
@@ -1931,6 +1940,7 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
                 if session_state['closing'].is_set():
                     break
                 stop_requested.clear()
+                session_state['wpsCompanion'] = None
                 session_state['active'].set()
                 session_state['activeRequestId'] = request_id
                 session_state['pending'].discard(request_id)
@@ -1947,7 +1957,7 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
                     if supplicant is not None:
                         _disconnect_request(interface, supplicant, terminate_supplicant=True)
                         supplicant = None
-                    pin_result = _run_wps_request(request, interface, event_writer)
+                    pin_result = _run_wps_request(request, interface, event_writer, session_state)
                     cleanup_completed = pin_result.get('cleanupCompleted') is True
                     exit_code = 0 if pin_result.get('success') else 1
                 elif operation in ('scan', 'state'):
@@ -1975,6 +1985,7 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
                 with session_state['lock']:
                     session_state['active'].clear()
                     session_state['activeRequestId'] = None
+                    session_state['wpsCompanion'] = None
                 overall_deadline = handshake_deadline = None
             fields = {key: value for key, value in (pin_result or {}).items()
                       if key not in ('type', 'requestId', 'exitCode', 'cleanupCompleted')}
@@ -2025,7 +2036,7 @@ def main():
     if options.command_pipe:
         return persistent_fifo_main(options.command_pipe, options.event_pipe, interface)
 
-    report('ready', protocol=1)
+    report('ready')
     line = sys.stdin.readline()
     if not line:
         raise InterruptedError('No configuration JSON received; input channel closed')

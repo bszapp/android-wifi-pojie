@@ -22,6 +22,7 @@ internal class WorldCapturePool(
     private val scans = mutableSetOf<Long>()
     private var lastRevision = -1L
     private val streams = mutableMapOf<MonitorRoute, AutoCloseable>()
+    private val monitorControls = mutableMapOf<MonitorRoute, WorldMonitorCaptureControl>()
     private val sourceErrors = mutableMapOf<MonitorRoute, String>()
     private val retryAt = mutableMapOf<MonitorRoute, Long>()
     private val fileErrors = mutableMapOf<Long, String>()
@@ -40,6 +41,8 @@ internal class WorldCapturePool(
             scans.clear()
             pump()
             streams.keys.toList().forEach(::closeStream)
+            monitorControls.values.forEach { runCatching { it.close() } }
+            monitorControls.clear()
             recorders.keys.toList().forEach { id ->
                 dispose(id)
             }
@@ -62,12 +65,12 @@ internal class WorldCapturePool(
             putAll(fileErrors)
             for ((module, recorder) in recorders) recorder.analysisError?.let { put(module, it) }
             for ((source, targets) in subscriptions) {
-                val message = sourceErrors[source] ?: runCatching { monitors.state(source).error }.getOrNull() ?: continue
+                val message = sourceErrors[source] ?: runCatching { control(source).state().error }.getOrNull() ?: continue
                 targets.forEach { putIfAbsent(it.module, it.input.label + "，" + message) }
             }
             for (module in scans) {
                 router.captureInputs(router.id, module).forEach { input ->
-                    runCatching { monitors.state(input.route).error }.getOrNull()?.let { putIfAbsent(module, it) }
+                    runCatching { control(input.route).state().error }.getOrNull()?.let { putIfAbsent(module, it) }
                 }
             }
         }
@@ -80,7 +83,7 @@ internal class WorldCapturePool(
         val world = router.snapshot()
         for (module in scans.toList()) {
             val inputs = runCatching { router.captureInputs(world.worldId, module) }.getOrElse { emptyList() }
-            if (inputs.none { runCatching { monitors.state(it.route).scanning }.getOrDefault(false) }) scans.remove(module)
+            if (inputs.none { runCatching { control(it.route).state().scanning }.getOrDefault(false) }) scans.remove(module)
         }
         val ids = world.modules.filter { it.recipe == WorldRecipe.CAPTURE }.mapTo(hashSetOf()) { it.id }
         // 交付已收到的旧路径数据，再整体替换订阅。下一批帧只经过新的线路。
@@ -132,6 +135,16 @@ internal class WorldCapturePool(
     }
 
     private fun pump() {
+        if (available) {
+            for ((route, control) in monitorControls) {
+                try {
+                    control.tick()
+                    sourceErrors.remove(route)
+                } catch (error: Exception) {
+                    sourceErrors[route] = error.message ?: "监听信道调度失败"
+                }
+            }
+        }
         for ((module, recorder) in recorders) {
             try { recorder.flush() } catch (error: Exception) { writeFailed(module, error) }
         }
@@ -170,14 +183,15 @@ internal class WorldCapturePool(
             scans.add(module)
             var failure: Exception? = null
             for (input in inputs) {
-                try { monitors.command(input.route, WorldAction.MONITOR_SCAN) } catch (error: Exception) { failure = error }
+                try { control(input.route).startScan() } catch (error: Exception) { failure = error }
             }
             failure?.let { throw it }
         } else {
             val route = inputs.firstOrNull { it.label == label }?.route ?: error("该监听输入已失效")
             when (action) {
-                WorldAction.MONITOR_CHANNELS, WorldAction.MONITOR_HOP, WorldAction.MONITOR_FREQUENCY ->
-                    monitors.command(route, action, argument)
+                WorldAction.MONITOR_CHANNELS -> control(route).initialize()
+                WorldAction.MONITOR_HOP -> control(route).setHopping(argument != "false")
+                WorldAction.MONITOR_FREQUENCY -> control(route).setFixedFrequency(argument.toInt())
                 else -> error("未知信道操作")
             }
         }
@@ -188,6 +202,9 @@ internal class WorldCapturePool(
     fun clearProgress(module: Long) = synchronized(lock) { recorders[module]?.clearProgress() }
 
     fun scanning(module: Long): Boolean = synchronized(lock) { module in scans }
+
+    private fun control(route: MonitorRoute): WorldMonitorCaptureControl =
+        monitorControls.getOrPut(route) { WorldMonitorCaptureControl(route, monitors) }
 
     fun state(worldId: String, id: Long): WorldCaptureState = synchronized(lock) {
         val names = router.captureInputs(worldId, id)
@@ -202,17 +219,17 @@ internal class WorldCapturePool(
             errors = buildMap {
                 fileErrors[id]?.let { put("录制", it) }
                 recorder?.analysisError?.let { put("解析", it) }
-                for (input in names) (sourceErrors[input.route] ?: runCatching { monitors.state(input.route).error }.getOrNull())
+                for (input in names) (sourceErrors[input.route] ?: runCatching { control(input.route).state().error }.getOrNull())
                     ?.let { put(input.label, it) }
             },
             communicationSession = range?.sessionGeneration ?: 0L,
             latestCommunicationId = range?.latestId ?: 0L,
-            accessPoints = emptyList(),
-            channels = names.associate { it.label to runCatching { monitors.state(it.route).channels }.getOrDefault(emptyList()) },
-            frequencies = names.mapNotNull { i -> runCatching { monitors.state(i.route).frequency }.getOrNull()?.let { i.label to it } }.toMap(),
-            hopping = names.filter { runCatching { monitors.state(it.route).hopping }.getOrDefault(false) }.map { it.label },
-            scanning = names.any { runCatching { monitors.state(it.route).scanning }.getOrDefault(false) },
-            networks = names.flatMap { runCatching { monitors.state(it.route).networks }.getOrDefault(emptyList()) }
+            accessPoints = recorder?.accessPoints().orEmpty(),
+            channels = names.associate { it.label to runCatching { control(it.route).state().channels }.getOrDefault(emptyList()) },
+            frequencies = names.mapNotNull { i -> runCatching { control(i.route).state().frequency }.getOrNull()?.let { i.label to it } }.toMap(),
+            hopping = names.filter { runCatching { control(it.route).state().hopping }.getOrDefault(false) }.map { it.label },
+            scanning = names.any { runCatching { control(it.route).state().scanning }.getOrDefault(false) },
+            networks = names.flatMap { runCatching { control(it.route).state().networks }.getOrDefault(emptyList()) }
                 .groupBy { it.bssid to it.frequency }.values.map { rows -> rows.maxBy { it.level } },
         )
     }
@@ -253,8 +270,11 @@ internal class WorldCapturePool(
     override fun close() {
         executor.shutdownNow()
         synchronized(lock) {
+            available = false
             pump()
             streams.keys.toList().forEach(::closeStream)
+            monitorControls.values.forEach { runCatching { it.close() } }
+            monitorControls.clear()
             recorders.keys.toList().forEach(::dispose)
         }
         try { finalizers.submit {}.get() } finally { finalizers.shutdown() }

@@ -243,9 +243,10 @@ class ToolboxApp : Application(), IAppController {
                     remoteDetails = null,
                 )
             },
-            onServiceConnected = { service, _ ->
+            onServiceConnected = { service, client ->
                 worldController.connect(service)
                 wifiQrCameraController.connect(service)
+                wifiListController.connect(service, client)
                 serviceLogController.connect(service)
                 terminalController.connect(service)
                 taskController.connect(service)

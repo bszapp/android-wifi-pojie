@@ -104,6 +104,14 @@ open class MainService(
         },
     )
 
+    private val wifiModeCommands = WifiModeCommandManager(
+        terminals = terminalManager,
+        publish = communication::broadcastWifiModeState,
+        reportError = { operation, error ->
+            communication.broadcastServiceError("Service.WifiMode", operation, error)
+        },
+    )
+
     private val containerSystemManager: ContainerSystemManager = ContainerSystemManager(
         trustedUid = { initializer.requireStartupInfo().trustedUid },
         terminalBinaryProvider = terminalManager::resolveTerminalBinaryForContainerManager,
@@ -341,15 +349,23 @@ open class MainService(
         requireNotNull(initializer.androidApi).saveWifiNetwork(ssid, password)
     }
     override fun startWifiScan(): Boolean = archived()
-    override fun setWifiMode(source: Int): Unit = archived()
+    override fun setWifiMode(source: Int): Unit = communication.callFromApp {
+        wifiModeCommands.setMode(
+            io.github.bszapp.wifitoolbox.contract.wifilist.WifiMode.fromWireValue(source),
+        )
+    }
     override fun setWifiListDataSource(source: Int): Unit = archived()
     override fun toggleSmartInterfaces(): Unit = archived()
     override fun setMonitorCapture(enabled: Boolean, frequencyMhz: Int, hopping: Boolean): Unit = archived()
     override fun setMonitorFrequency(frequencyMhz: Int, hopping: Boolean): Unit = archived()
     override fun clearMonitorCapture(handshakesOnly: Boolean): Unit = archived()
-    override fun interruptWifiModeSwitch(operationId: Long): Unit = archived()
+    override fun interruptWifiModeSwitch(operationId: Long): Unit = communication.callFromApp {
+        wifiModeCommands.interrupt(operationId)
+    }
     override fun interruptMonitorClear(operationId: Long): Unit = archived()
-    override fun enterMonitorMode(command: String): Unit = archived()
+    override fun enterMonitorMode(command: String): Unit = communication.callFromApp {
+        wifiModeCommands.enterMonitor(command)
+    }
     override fun getMonitorChanges(sessionGeneration: Long, afterRevision: Long): ParcelFileDescriptor = archived()
     override fun getMonitorCommunicationRange(): ParcelFileDescriptor = archived()
     override fun getMonitorCommunicationRecords(sessionGeneration: Long, ranges: LongArray, keyword: String): ParcelFileDescriptor = archived()
@@ -729,6 +745,7 @@ open class MainService(
         world.close()
         worldLogs.close()
         serviceNotifications.close()
+        wifiModeCommands.close()
         terminalManager.close()
         containerSystemManager.close()
         initializer.close()
@@ -741,6 +758,7 @@ open class MainService(
 
     override fun registerCallback(cb: IMainServiceCallback) {
         communication.registerCallback(cb)
+        communication.pushWifiModeState(cb, wifiModeCommands.getState())
     }
 
     override fun unregisterCallback(cb: IMainServiceCallback) {

@@ -12,7 +12,6 @@ import io.github.bszapp.wifitoolbox.contract.world.WorldWpsState
 import io.github.bszapp.wifitoolbox.contract.world.WorldNetwork
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal interface WorldWpsSink {
@@ -37,7 +36,6 @@ internal data class WorldWpsFailure(val code: String, val detail: String, val ma
 internal data class WorldWpsResult(
     val network: WpsCapturedNetwork?,
     val success: Boolean,
-    val settingsChanged: Boolean,
     val firstHalfValid: Boolean,
     val maxMMessage: Int,
     val failure: WorldWpsFailure?,
@@ -59,11 +57,11 @@ internal interface WorldWpsProvider {
 
 internal interface WorldWpsSession : AutoCloseable {
     fun start()
-    fun run(
-        request: WorldWpsRequest,
-        changed: () -> Boolean = { false },
-    ): WorldWpsResult
+    fun run(request: WorldWpsRequest, restartRequested: () -> Boolean = { false }): WorldWpsResult
+    fun cancel(): Boolean
 }
+
+internal class WpsSettingsChangedException : RuntimeException("WPS运行配置已更新")
 
 internal class WorldWpsTasks(
     private val androidApi: () -> AndroidApi,
@@ -109,7 +107,8 @@ internal class WorldWpsTasks(
         var autoSaveToDevice = input.autoSaveToDevice
         var useIncompleteProtocol = input.useIncompleteProtocol
         var ignoreRepeatedDevices = input.ignoreRepeatedDevices
-        var scriptSettingsRevision = 0L
+        var settingsRevision = 0L
+        @Volatile var session: WorldWpsSession? = null
         @Volatile var thread: Thread? = null
 
         fun state(): WorldWpsState = synchronized(values) {
@@ -179,15 +178,20 @@ internal class WorldWpsTasks(
     }
 
     fun stop(module: Long, taskId: Long): Boolean {
-        val task = synchronized(lock) { active[module]?.takeIf { it.taskId == taskId } } ?: return false
+        val task = synchronized(lock) {
+            active[module]?.takeIf { it.taskId == taskId }?.also { active.remove(module, it) }
+        } ?: return false
         task.stop.set(true)
-        task.thread?.interrupt()
+        runCatching { task.session?.cancel() }
+        task.store.append(WorldTaskSlot.WPS, "任务已停止")
+        task.store.finish(WorldTaskSlot.WPS, WorldTaskPhase.STOPPED, "任务已停止")
         return true
     }
 
     fun update(module: Long, action: WorldAction, enabled: Boolean): Boolean {
         val task = synchronized(lock) { active[module] } ?: return false
         if (task.input.action != WorldAction.WPS_PBC) return false
+        var restart = false
         val message = synchronized(task.values) {
             when (action) {
                 WorldAction.WPS_CAPTURE_CONTINUOUS -> {
@@ -199,17 +203,15 @@ internal class WorldWpsTasks(
                     "自动保存已更新为 $enabled"
                 }
                 WorldAction.WPS_INCOMPLETE_PROTOCOL -> {
-                    if (task.useIncompleteProtocol != enabled) {
-                        task.useIncompleteProtocol = enabled
-                        task.scriptSettingsRevision++
-                    }
+                    restart = task.useIncompleteProtocol != enabled
+                    task.useIncompleteProtocol = enabled
+                    if (restart) task.settingsRevision++
                     "不使用完整协议已更新为 $enabled"
                 }
                 WorldAction.WPS_IGNORE_REPEATED -> {
-                    if (task.ignoreRepeatedDevices != enabled) {
-                        task.ignoreRepeatedDevices = enabled
-                        task.scriptSettingsRevision++
-                    }
+                    restart = task.ignoreRepeatedDevices != enabled
+                    task.ignoreRepeatedDevices = enabled
+                    if (restart) task.settingsRevision++
                     "忽略重复握手设备已更新为 $enabled"
                 }
                 else -> return false
@@ -217,16 +219,18 @@ internal class WorldWpsTasks(
         }
         task.store.append(WorldTaskSlot.WPS, message)
         task.store.updateWps(WorldTaskSlot.WPS, task.state())
+        if (restart) task.session?.cancel()
         return true
     }
 
     fun stopAll() {
         val tasks = synchronized(lock) { active.values.toList() }
-        tasks.forEach { it.stop.set(true); it.thread?.interrupt() }
-        tasks.forEach { it.done.await(20, TimeUnit.SECONDS) }
+        tasks.forEach { stop(it.module, it.taskId) }
     }
 
     fun activeModules(): List<Long> = synchronized(lock) { active.keys.sorted() }
+
+    private fun owns(task: Active): Boolean = synchronized(lock) { active[task.module] === task }
 
     private fun execute(task: Active, provider: WorldWpsProvider) {
         task.thread = Thread.currentThread()
@@ -236,29 +240,40 @@ internal class WorldWpsTasks(
                 check(routeValid(task.module, task.inputId, task.route)) { "WPS控制输入已变更" }
             }
 
-            override fun log(text: String) = task.store.append(WorldTaskSlot.WPS, text)
+            override fun log(text: String) {
+                if (owns(task)) task.store.append(WorldTaskSlot.WPS, text)
+            }
             override fun logAuditResult(text: String) = log(text)
         }
         try {
-            provider.open(task.route, context) { progress ->
+            provider.open(task.route, context) progress@{ progress ->
+                if (!owns(task)) return@progress
                 synchronized(task.values) { task.handshake = progress }
                 task.store.updateWps(WorldTaskSlot.WPS, task.state())
             }.use { session ->
+                task.session = session
                 session.start()
                 if (task.input.action == WorldAction.WPS_PIN) runPin(task, session, context)
                 else runPbc(task, session, context)
             }
-            task.store.finish(WorldTaskSlot.WPS, WorldTaskPhase.SUCCEEDED)
+            if (synchronized(lock) { active[task.module] === task }) {
+                task.store.finish(WorldTaskSlot.WPS, WorldTaskPhase.SUCCEEDED)
+            }
         } catch (_: InterruptedException) {
-            task.store.append(WorldTaskSlot.WPS, "任务已停止")
-            task.store.finish(WorldTaskSlot.WPS, WorldTaskPhase.STOPPED, "任务已停止")
+            if (synchronized(lock) { active[task.module] === task }) {
+                task.store.append(WorldTaskSlot.WPS, "任务已停止")
+                task.store.finish(WorldTaskSlot.WPS, WorldTaskPhase.STOPPED, "任务已停止")
+            }
             Thread.interrupted()
         } catch (error: Throwable) {
-            val message = "任务失败：${error.message ?: error.javaClass.name}"
-            task.store.append(WorldTaskSlot.WPS, message)
-            task.store.finish(WorldTaskSlot.WPS, WorldTaskPhase.FAILED, message)
-            reportError("WPS任务", error)
+            if (synchronized(lock) { active[task.module] === task }) {
+                val message = "任务失败：${error.message ?: error.javaClass.name}"
+                task.store.append(WorldTaskSlot.WPS, message)
+                task.store.finish(WorldTaskSlot.WPS, WorldTaskPhase.FAILED, message)
+                reportError("WPS任务", error)
+            }
         } finally {
+            task.session = null
             synchronized(lock) { active.remove(task.module, task) }
             task.done.countDown()
         }
@@ -273,6 +288,7 @@ internal class WorldWpsTasks(
             localMac = task.input.localMac.takeIf(String::isNotBlank),
             completeProtocol = true,
         ))
+        if (!owns(task)) return
         val network = result.network
         if (network != null) {
             synchronized(task.values) {
@@ -287,25 +303,22 @@ internal class WorldWpsTasks(
     }
 
     private fun runPbc(task: Active, session: WorldWpsSession, context: WorldWpsSink) {
-        var attempt = 0L
+        var attempt = 0
         while (true) {
             context.ensureRunning()
-            val revision: Long
-            val command: WorldWpsRequest
-            synchronized(task.values) {
-                revision = task.scriptSettingsRevision
-                command = WorldWpsRequest(
-                    mode = WorldWpsMode.PBC,
-                    localMac = task.input.localMac.takeIf(String::isNotBlank),
-                    completeProtocol = !task.useIncompleteProtocol,
-                    excludeMacs = if (task.ignoreRepeatedDevices) {
-                        task.networks.map { it.mac.lowercase() }.distinct()
-                    } else emptyList(),
-                )
+            val (revision, request) = task.pbcAttempt()
+            attempt++
+            context.log("开始第${attempt}次WPS-PBC捕获")
+            val result = try {
+                session.run(request) { synchronized(task.values) { task.settingsRevision != revision } }
+            } catch (_: WpsSettingsChangedException) {
+                context.log("WPS运行配置已更新，使用最新参数重新创建PBC任务")
+                continue
             }
-            context.log("开始第 ${++attempt} 次 WPS-PBC 捕获")
-            val result = session.run(command) {
-                synchronized(task.values) { task.scriptSettingsRevision != revision }
+            context.ensureRunning()
+            if (synchronized(task.values) { task.settingsRevision != revision }) {
+                context.log("WPS运行配置已更新，使用最新参数重新创建PBC任务")
+                continue
             }
             result.network?.let { network ->
                 synchronized(task.values) { task.networks += network }
@@ -313,13 +326,18 @@ internal class WorldWpsTasks(
                 task.store.updateWps(WorldTaskSlot.WPS, task.state())
                 if (synchronized(task.values) { task.autoSaveToDevice }) save(network, context)
             }
-            if (result.settingsChanged) {
-                context.log("脚本选项已更新，使用最新参数重新执行")
-                continue
-            }
             if (!synchronized(task.values) { task.continuousCapture }) return
-            context.log("持续捕获已开启，提交下一轮 PBC 命令")
+            context.log("持续捕获已开启，创建下一次WPS-PBC任务")
         }
+    }
+
+    private fun Active.pbcAttempt(): Pair<Long, WorldWpsRequest> = synchronized(values) {
+        settingsRevision to WorldWpsRequest(
+            mode = WorldWpsMode.PBC,
+            localMac = input.localMac.takeIf(String::isNotBlank),
+            completeProtocol = !useIncompleteProtocol,
+            excludeMacs = if (ignoreRepeatedDevices) networks.map { it.mac.lowercase() }.distinct() else emptyList(),
+        )
     }
 
     private fun save(network: WpsCapturedNetwork, context: WorldWpsSink) {

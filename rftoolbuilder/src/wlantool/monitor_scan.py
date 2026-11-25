@@ -130,103 +130,7 @@ def set_frequency(scanner, frequency, channel_state, capture=False):
     if capture:
         diagnostic("captureChannelAck", frequencyMhz=frequency, channelWidth=width,
                    centerFreq0=center0, centerFreq1=center1)
-        emit({"action": "channel_changed", "frequencyMhz": frequency})
-
-
-def try_hopping_frequency(scanner, frequency, channel_state):
-    try:
-        set_frequency(scanner, frequency, channel_state, capture=True)
-        return True
-    except Exception as error:
-        # 单次调频失败只跳过本信道，保留录制和调频连接供后续信道使用。
-        diagnostic("captureChannelRejected", frequencyMhz=frequency,
-                   lastAcknowledgedFrequencyMhz=channel_state.frequency_mhz,
-                   errorType=type(error).__name__, errno=getattr(error, "errno", None),
-                   error=str(error))
-        return False
-
-
-def run(interface, duration, channel_state, request_id=None):
-    frequencies, reported_frequency = supported_frequencies(interface)
-    # 现场频率和最后一次 ACK 仅用于诊断。恢复目标由服务在采集结束后下发。
-    diagnostic("scanInterfaceBefore", reportedFrequencyMhz=reported_frequency,
-               lastAcknowledgedFrequencyMhz=channel_state.frequency_mhz, requestId=request_id,
-               requestedDurationSeconds=duration, interfaceState=interface_snapshot(interface))
-    scanner = managed.Nl80211Scanner(interface)
-    receiver = None
-    found = {}
-    received_packets = 0
-    last_received_frequency = None
-    try:
-        receiver = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
-        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
-        receiver.bind((interface, 0))
-        receiver.setblocking(False)
-        emit({"action": "start_scan_callback", "requestId": request_id, "ok": True})
-        started = time.monotonic()
-        deadline = started + duration
-        next_update = started
-        dwell = duration / len(frequencies)
-        visited = 0
-        for index, frequency in enumerate(frequencies):
-            if time.monotonic() >= deadline:
-                break
-            try:
-                channel_started = time.monotonic()
-                set_frequency(scanner, frequency, channel_state)
-                diagnostic("scanFrequencyAck", frequencyMhz=frequency,
-                           elapsedMillis=int((time.monotonic() - channel_started) * 1000))
-            except OSError as error:
-                diagnostic("scanFrequencyRejected", frequencyMhz=frequency, error=str(error))
-                continue
-            visited += 1
-            channel_packets = 0
-            channel_deadline = min(deadline, started + (index + 1) * dwell)
-            while time.monotonic() < channel_deadline:
-                remaining = channel_deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                ready = select.select([receiver], [], [], min(remaining, max(0, next_update - time.monotonic())))[0]
-                result = None
-                if ready:
-                    raw = receiver.recv(65536)
-                    received_packets += 1
-                    channel_packets += 1
-                    last_received_frequency = frequency
-                    try:
-                        result = decode_result(raw, frequency)
-                    except (ValueError, IndexError, struct.error):
-                        continue
-                if result:
-                    channel_state.observe(result)
-                    previous = found.get(result["BSSID"])
-                    if previous and not result["SSID"]:
-                        result["SSID"] = previous["SSID"]
-                    found[result["BSSID"]] = result
-                now = time.monotonic()
-                if now >= next_update:
-                    publish(found, True)
-                    next_update = now + 0.1
-            diagnostic("scanChannelFinished", frequencyMhz=frequency,
-                       receivedPackets=channel_packets, networks=len(found))
-        if not visited:
-            raise RuntimeError("驱动拒绝所有 monitor 扫描信道")
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            time.sleep(remaining)
-        publish(found, True)
-    finally:
-        diagnostic("scanSocketCloseBegin", requestId=request_id,
-                   lastReceivedFrequencyMhz=last_received_frequency,
-                   receivedPackets=received_packets, networks=len(found),
-                   interfaceState=interface_snapshot(interface))
-        try:
-            if receiver is not None:
-                receiver.close()
-        finally:
-            scanner.close()
-            diagnostic("scanSocketCloseEnd", requestId=request_id,
-                       interfaceState=interface_snapshot(interface))
+    emit({"action": "channel_changed", "frequencyMhz": frequency})
 
 
 def publish(found, scanning):
@@ -234,127 +138,294 @@ def publish(found, scanning):
         "type": "enabled", "scanning": scanning, "wifilist": list(found.values())}})
 
 
+class PcapOutput:
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        self.pending = bytearray(struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 127))
+        self.flush()
+
+    def write(self, raw):
+        if len(self.pending) > 8 * 1024 * 1024:
+            return
+        timestamp = time.time()
+        seconds = int(timestamp)
+        micros = int((timestamp - seconds) * 1000000)
+        self.pending += struct.pack("<IIII", seconds, micros, len(raw), len(raw))
+        self.pending += raw
+        self.flush()
+
+    def flush(self):
+        while self.pending:
+            try:
+                count = os.write(self.fd, self.pending)
+            except BlockingIOError:
+                return
+            if count <= 0:
+                return
+            del self.pending[:count]
+
+    def close(self):
+        os.close(self.fd)
+
+
+class MonitorRuntime:
+    def __init__(self, interface, duration, capture_pipe):
+        self.interface = interface
+        self.duration = duration
+        self.channels, original = supported_channels(interface)
+        self.frequencies = [channel["frequencyMhz"] for channel in self.channels]
+        self.channel_state = ChannelState()
+        self.channel_state.frequency_mhz = original
+        self.scanner = managed.Nl80211Scanner(interface)
+        self.receiver = None
+        self.output = PcapOutput(capture_pipe)
+        self.input_buffer = b""
+        self.receiving = False
+        self.plan = {"type": "stopped"}
+        self.hopping = False
+        self.hop_index = 0
+        self.hop_dwells = {}
+        self.next_hop = 0.0
+        self.scan = None
+        self.awaiting_resume = False
+
+    def open_receiver(self):
+        if self.receiver is not None:
+            return
+        receiver = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        receiver.bind((self.interface, 0))
+        receiver.setblocking(False)
+        self.receiver = receiver
+
+    def close_receiver(self):
+        receiver, self.receiver = self.receiver, None
+        if receiver is not None:
+            receiver.close()
+
+    def change_frequency(self, frequency, receive_after, capture):
+        was_receiving = self.receiver is not None
+        self.close_receiver()
+        try:
+            started = time.monotonic()
+            set_frequency(self.scanner, frequency, self.channel_state, capture=capture)
+            diagnostic("frequencyAck", frequencyMhz=frequency,
+                       elapsedMillis=int((time.monotonic() - started) * 1000), capture=capture)
+        except Exception:
+            if was_receiving:
+                self.open_receiver()
+            raise
+        if receive_after:
+            self.open_receiver()
+
+    def begin_scan(self, request_id):
+        if self.scan is not None or self.awaiting_resume:
+            emit({"action": "start_scan_callback", "requestId": request_id,
+                  "ok": False, "message": "上次扫描尚未恢复"})
+            return
+        started = time.monotonic()
+        diagnostic("scanInterfaceBefore", reportedFrequencyMhz=self.channel_state.frequency_mhz,
+                   lastAcknowledgedFrequencyMhz=self.channel_state.frequency_mhz, requestId=request_id,
+                   requestedDurationSeconds=self.duration, interfaceState=interface_snapshot(self.interface))
+        self.hopping = False
+        self.scan = dict(request_id=request_id, started=started, deadline=started + self.duration,
+                         dwell=self.duration / len(self.frequencies), index=0, visited=0,
+                         channel_deadline=started, found={}, received=0, channel_packets=0,
+                         next_update=started)
+        self.awaiting_resume = True
+        emit({"action": "start_scan_callback", "requestId": request_id, "ok": True})
+        self.advance_scan_channel(started)
+
+    def advance_scan_channel(self, now):
+        current = self.scan
+        if current is None:
+            return
+        if current["visited"]:
+            diagnostic("scanChannelFinished", frequencyMhz=self.channel_state.frequency_mhz,
+                       receivedPackets=current["channel_packets"], networks=len(current["found"]))
+        current["channel_packets"] = 0
+        while current["index"] < len(self.frequencies) and now < current["deadline"]:
+            index = current["index"]
+            frequency = self.frequencies[index]
+            current["index"] += 1
+            try:
+                self.change_frequency(frequency, True, False)
+                current["visited"] += 1
+                current["channel_deadline"] = min(current["deadline"], current["started"] + (index + 1) * current["dwell"])
+                return
+            except Exception as error:
+                diagnostic("scanFrequencyRejected", frequencyMhz=frequency,
+                           errorType=type(error).__name__, errno=getattr(error, "errno", None), error=str(error))
+        if current["index"] >= len(self.frequencies):
+            current["channel_deadline"] = current["deadline"]
+
+    def finish_scan(self):
+        current, self.scan = self.scan, None
+        if current is None:
+            return
+        self.close_receiver()
+        code = 0 if current["visited"] else 1
+        if code:
+            emit({"action": "update_wifi_state", "state": {
+                "type": "error", "message": "驱动拒绝所有 monitor 扫描信道"}})
+        else:
+            publish(current["found"], True)
+        diagnostic("scanFinished", requestId=current["request_id"], code=code,
+                   receivedPackets=current["received"], networks=len(current["found"]),
+                   interfaceState=interface_snapshot(self.interface))
+        emit({"action": "scan_completed", "requestId": current["request_id"], "code": code})
+
+    def receive_packets(self):
+        for _ in range(64):
+            try:
+                raw = self.receiver.recv(65536)
+            except BlockingIOError:
+                return
+            self.output.write(raw)
+            current = self.scan
+            if current is None:
+                continue
+            current["received"] += 1
+            current["channel_packets"] += 1
+            try:
+                result = decode_result(raw, self.channel_state.frequency_mhz or 0)
+            except (ValueError, IndexError, struct.error):
+                continue
+            if result:
+                self.channel_state.observe(result)
+                previous = current["found"].get(result["BSSID"])
+                if previous and not result["SSID"]:
+                    result["SSID"] = previous["SSID"]
+                current["found"][result["BSSID"]] = result
+
+    def apply_resume(self, command):
+        request_id = command.get("requestId")
+        try:
+            plan = command["capturePlan"]
+            kind = plan["type"]
+            if kind not in ("stopped", "fixed", "hopping"):
+                raise ValueError("未知恢复计划")
+            receiving = bool(command.get("receiving"))
+            diagnostic("resumeBegin", requestId=request_id, capturePlan=plan, receiving=receiving)
+            self.hopping = False
+            self.receiving = receiving
+            self.plan = plan
+            if kind == "fixed":
+                frequency = plan["frequencyMhz"]
+                if frequency not in self.frequencies:
+                    raise ValueError("所选频率不可用")
+                self.change_frequency(frequency, receiving, True)
+            elif kind == "hopping":
+                entries = plan["channelDwells"]
+                dwells = {entry["frequencyMhz"]: float(entry["dwellMillis"]) / 1000 for entry in entries}
+                if (len(entries) != len(self.frequencies) or set(dwells) != set(self.frequencies)
+                        or any(not math.isfinite(value) or value < 0.1 for value in dwells.values())):
+                    raise ValueError("跳频停留时间表无效")
+                self.hop_dwells = dwells
+                self.close_receiver()
+                if receiving:
+                    self.hopping = True
+                    self.hop_once()
+            else:
+                self.close_receiver()
+                if receiving:
+                    self.open_receiver()
+            self.awaiting_resume = False
+            diagnostic("resumeAck", requestId=request_id, capturePlan=plan, receiving=receiving,
+                       lastAcknowledgedFrequencyMhz=self.channel_state.frequency_mhz,
+                       interfaceState=interface_snapshot(self.interface))
+            emit({"action": "resume_completed", "requestId": request_id, "ok": True})
+        except Exception as error:
+            self.hopping = False
+            self.close_receiver()
+            self.awaiting_resume = False
+            diagnostic("resumeFailed", requestId=request_id,
+                       errorType=type(error).__name__, error=str(error))
+            emit({"action": "resume_completed", "requestId": request_id,
+                  "ok": False, "message": str(error)})
+
+    def hop_once(self):
+        for _ in self.frequencies:
+            frequency = self.frequencies[self.hop_index]
+            self.hop_index = (self.hop_index + 1) % len(self.frequencies)
+            try:
+                self.change_frequency(frequency, True, True)
+                self.next_hop = time.monotonic() + self.hop_dwells[frequency]
+                return
+            except Exception as error:
+                diagnostic("captureChannelRejected", frequencyMhz=frequency,
+                           lastAcknowledgedFrequencyMhz=self.channel_state.frequency_mhz,
+                           errorType=type(error).__name__, errno=getattr(error, "errno", None), error=str(error))
+        self.hopping = False
+        self.close_receiver()
+        emit({"action": "hopping_failed", "message": "驱动拒绝所有跳频录制信道"})
+
+    def command(self, value):
+        action = value.get("action")
+        if action == "scan":
+            self.begin_scan(value.get("requestId"))
+        elif action == "resume":
+            self.apply_resume(value)
+
+    def run(self):
+        emit({"action": "ready", "channels": self.channels,
+              "frequencyMhz": self.channel_state.frequency_mhz or 0})
+        while True:
+            now = time.monotonic()
+            deadlines = []
+            if self.scan is not None:
+                deadlines.extend((self.scan["channel_deadline"], self.scan["deadline"], self.scan["next_update"]))
+            if self.hopping:
+                deadlines.append(self.next_hop)
+            timeout = max(0, min(deadlines) - now) if deadlines else None
+            readers = [sys.stdin]
+            if self.receiver is not None:
+                readers.append(self.receiver)
+            ready = select.select(readers, [], [], timeout)[0]
+            if sys.stdin in ready:
+                data = os.read(sys.stdin.fileno(), 4096)
+                if not data:
+                    break
+                self.input_buffer += data
+                while b"\n" in self.input_buffer:
+                    line, self.input_buffer = self.input_buffer.split(b"\n", 1)
+                    try:
+                        self.command(json.loads(line))
+                    except ValueError:
+                        continue
+            if self.receiver is not None and self.receiver in ready:
+                self.receive_packets()
+            now = time.monotonic()
+            current = self.scan
+            if current is not None and now >= current["next_update"]:
+                publish(current["found"], True)
+                current["next_update"] = now + 0.1
+            current = self.scan
+            if current is not None and now >= current["deadline"]:
+                self.finish_scan()
+            elif current is not None and now >= current["channel_deadline"]:
+                self.advance_scan_channel(now)
+            if self.hopping and time.monotonic() >= self.next_hop:
+                self.hop_once()
+            self.output.flush()
+
+    def close(self):
+        self.close_receiver()
+        self.scanner.close()
+        self.output.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("-i", "--interface", default="wlan0")
     parser.add_argument("--duration", type=float, default=3.0)
     parser.add_argument("--listen", action="store_true")
+    parser.add_argument("--capture-pipe", required=True)
     args = parser.parse_args()
-    channel_state = ChannelState()
-
-    def execute_scan(request_id=None):
-        try:
-            run(args.interface, args.duration, channel_state, request_id)
-            return 0
-        except Exception as error:
-            emit({"action": "update_wifi_state", "state": {"type": "error", "message": str(error)}})
-            return 1
-
-    if args.listen:
-        channels, original = supported_channels(args.interface)
-        channel_state.frequency_mhz = original
-        frequencies = [channel["frequencyMhz"] for channel in channels]
-        emit({"action": "ready", "channels": channels, "frequencyMhz": original or 0})
-        hopping = False
-        hop_scanner = None
-        hop_index = 0
-        hop_dwells = {}
-        next_hop = 0.0
-        awaiting_resume = False
-        input_buffer = b""
-        try:
-            while True:
-                timeout = max(0, next_hop - time.monotonic()) if hopping else None
-                if select.select([sys.stdin], [], [], timeout)[0]:
-                    data = os.read(sys.stdin.fileno(), 4096)
-                    if not data:
-                        break
-                    input_buffer += data
-                    while b"\n" in input_buffer:
-                        line, input_buffer = input_buffer.split(b"\n", 1)
-                        try:
-                            command = json.loads(line)
-                        except ValueError:
-                            continue
-                        action = command.get("action")
-                        if action == "scan":
-                            request_id = command.get("requestId")
-                            if awaiting_resume:
-                                emit({"action": "start_scan_callback", "requestId": request_id,
-                                      "ok": False, "message": "上次扫描尚未恢复"})
-                                continue
-                            # 同一个线程执行全部信道操作；保留跳频游标和 tcpdump，
-                            # 暂停周期跳频，采集结束后等待服务的最新恢复计划。
-                            hopping = False
-                            awaiting_resume = True
-                            code = execute_scan(request_id)
-                            emit({"action": "scan_completed", "requestId": request_id, "code": code})
-                        elif action == "resume":
-                            scanner = None
-                            request_id = command.get("requestId")
-                            try:
-                                plan = command["capturePlan"]
-                                kind = plan["type"]
-                                if kind not in ("stopped", "fixed", "hopping"):
-                                    raise ValueError("未知恢复计划")
-                                diagnostic("resumeBegin", requestId=request_id, capturePlan=plan)
-                                hopping = False
-                                if kind != "hopping" and hop_scanner is not None:
-                                    hop_scanner.close()
-                                    hop_scanner = None
-                                    hop_index = 0
-                                if kind == "fixed":
-                                    frequency = plan["frequencyMhz"]
-                                    if frequency not in frequencies:
-                                        raise ValueError("所选频率不可用")
-                                    scanner = managed.Nl80211Scanner(args.interface)
-                                    set_frequency(scanner, frequency, channel_state, capture=True)
-                                elif kind == "hopping":
-                                    # 权重由服务根据上次扫描快照计算；此处只执行时间表。
-                                    entries = plan["channelDwells"]
-                                    updated_dwells = {entry["frequencyMhz"]: float(entry["dwellMillis"]) / 1000
-                                                      for entry in entries}
-                                    if (len(entries) != len(frequencies) or set(updated_dwells) != set(frequencies)
-                                            or any(not math.isfinite(value) or value < 0.1
-                                                   for value in updated_dwells.values())):
-                                        raise ValueError("跳频停留时间表无效")
-                                    hop_dwells = updated_dwells
-                                    if hop_scanner is None:
-                                        hop_scanner = managed.Nl80211Scanner(args.interface)
-                                    # 某个信道成功后才确认恢复，单个失败信道继续跳过。
-                                    for _ in frequencies:
-                                        frequency = frequencies[hop_index]
-                                        hop_index = (hop_index + 1) % len(frequencies)
-                                        if try_hopping_frequency(hop_scanner, frequency, channel_state):
-                                            next_hop = time.monotonic() + hop_dwells[frequency]
-                                            break
-                                    else:
-                                        raise RuntimeError("驱动拒绝所有跳频录制信道")
-                                    hopping = True
-                                awaiting_resume = False
-                                diagnostic("resumeAck", requestId=request_id, capturePlan=plan,
-                                           lastAcknowledgedFrequencyMhz=channel_state.frequency_mhz,
-                                           interfaceState=interface_snapshot(args.interface))
-                                emit({"action": "resume_completed", "requestId": request_id, "ok": True})
-                            except Exception as error:
-                                hopping = False
-                                if hop_scanner is not None:
-                                    hop_scanner.close()
-                                    hop_scanner = None
-                                diagnostic("resumeFailed", requestId=request_id,
-                                           errorType=type(error).__name__, error=str(error))
-                                emit({"action": "resume_completed", "requestId": request_id,
-                                      "ok": False, "message": str(error)})
-                            finally:
-                                if scanner is not None:
-                                    scanner.close()
-                if hopping and time.monotonic() >= next_hop:
-                    frequency = frequencies[hop_index]
-                    try_hopping_frequency(hop_scanner, frequency, channel_state)
-                    hop_index = (hop_index + 1) % len(frequencies)
-                    next_hop = time.monotonic() + hop_dwells[frequency]
-        finally:
-            if hop_scanner is not None:
-                hop_scanner.close()
-    else:
-        raise SystemExit(execute_scan())
+    if not args.listen:
+        raise SystemExit("monitor_scan.py只支持监听控制模式")
+    runtime = MonitorRuntime(args.interface, args.duration, args.capture_pipe)
+    try:
+        runtime.run()
+    finally:
+        runtime.close()

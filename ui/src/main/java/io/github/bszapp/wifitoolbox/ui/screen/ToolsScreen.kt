@@ -17,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.rounded.SettingsInputAntenna
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -77,6 +78,19 @@ fun ToolsScreen(bottomInnerPadding: Dp = 0.dp) {
                             .padding(horizontal = 12.dp, vertical = 12.dp)
                             .fillMaxWidth(),
                     ) {
+                        ArrowPreference(
+                            title = "网卡模式",
+                            summary = "切换到monitor模式或恢复普通模式",
+                            startAction = {
+                                Icon(
+                                    imageVector = Icons.Rounded.SettingsInputAntenna,
+                                    modifier = Modifier.padding(end = 6.dp),
+                                    contentDescription = "网卡模式",
+                                    tint = colorScheme.onBackground,
+                                )
+                            },
+                            onClick = { navigator.push(Route.WifiMode) },
+                        )
                         ArrowPreference(
                             title = "日志",
                             summary = "查看日志与终端",

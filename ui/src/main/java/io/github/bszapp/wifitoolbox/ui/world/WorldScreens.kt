@@ -549,7 +549,7 @@ private fun WorldFunctionPanel(
         controller.action(world.worldId, module.id, command, arg, value)
         scan = controller.scanState(world.worldId, module.id)
     }
-    fun wpsOption(command: WorldAction, enabled: Boolean) = commands.run {
+    fun wpsOption(command: WorldAction, enabled: Boolean) = commands.runTaskCommand {
         controller.action(world.worldId, module.id, command, "", enabled.toString())
         taskPanel.refresh()
         scan = controller.scanState(world.worldId, module.id)
@@ -664,6 +664,7 @@ private fun WorldFunctionPanel(
     }
     var detail by remember { mutableStateOf<MergedWifiGroup?>(null) }
     var detailOpen by remember { mutableStateOf(false) }
+    var detailConnectionInfo by remember { mutableStateOf(false) }
     var connectionDetails by remember { mutableStateOf(false) }
     val refresh: () -> Unit = {
         if (hasScan && !commands.busy) {
@@ -711,11 +712,22 @@ private fun WorldFunctionPanel(
             scanError?.let { reason -> item { BasicComponent(title = "读取失败", summary = reason) } }
             if (groups.isEmpty()) item { WorldEmptyContent(Modifier.fillParentMaxSize()) }
             items(groups, key = { it.ssid }) { group ->
+                val groupConnections = connectedInputs.filter {
+                    it.connectedName?.removeSurrounding("\"") == group.ssid
+                }
                 WifiGroupCard(
                     group = group, assessments = group.networks.mapNotNull { assessments[it.BSSID.lowercase()] },
                     handshakeDeviceCount = 0, discoveredHiddenNameCount = 0,
                     monitorMode = !canConnect || group.ssid.isEmpty(),
-                    onDisconnect = { action(WorldAction.DISCONNECT, group.ssid) },
+                    onDisconnect = {
+                        if (groupConnections.size == 1) {
+                            action(WorldAction.DISCONNECT, value = groupConnections.single().inputId.toString())
+                        } else {
+                            detail = group
+                            detailConnectionInfo = true
+                            detailOpen = true
+                        }
+                    },
                     onAppendConnection = connectionInputs.firstOrNull {
                         it.connectedName?.removeSurrounding("\"") != group.ssid
                     }?.takeIf { group.ssid in connectedNames && taskPanel.rows.isEmpty() }?.let {
@@ -739,7 +751,11 @@ private fun WorldFunctionPanel(
                         selectedWpsInputId = wpsInputs.firstOrNull()?.inputId
                         pinTarget = results.filter { row -> row.ssid == group.ssid && row.acceptsPin() }.maxByOrNull { it.level }
                     },
-                    onClick = { detail = group; detailOpen = true },
+                    onClick = {
+                        detail = group
+                        detailConnectionInfo = false
+                        detailOpen = true
+                    },
                     onConnect = {
                         if (canConnect && !commands.busy) {
                             chooseConnectionInput(group.ssid)
@@ -774,8 +790,25 @@ private fun WorldFunctionPanel(
         }
     }
     detail?.let { group ->
-        WifiDetailSheet(show = detailOpen, group = groups.find { it.ssid == group.ssid } ?: group,
-            deviceAssessments = assessments, onDismiss = { detailOpen = false }, onDismissFinished = { detail = null })
+        val currentGroup = groups.find { it.ssid == group.ssid } ?: group
+        val groupConnections = connectedInputs.filter {
+            it.connectedName?.removeSurrounding("\"") == currentGroup.ssid
+        }
+        WifiDetailSheet(
+            show = detailOpen,
+            group = currentGroup,
+            deviceAssessments = assessments,
+            managedConnections = groupConnections,
+            openConnectionInfo = detailConnectionInfo,
+            onDisconnectManagedConnection = { inputId ->
+                action(WorldAction.DISCONNECT, value = inputId.toString())
+            },
+            onDismiss = { detailOpen = false },
+            onDismissFinished = {
+                detail = null
+                detailConnectionInfo = false
+            },
+        )
     }
     if (manual) {
         var ssid by remember { mutableStateOf("") }
@@ -887,7 +920,7 @@ private fun WorldFunctionPanel(
             onAutoSaveToDeviceChange = { wpsOption(WorldAction.WPS_AUTO_SAVE, it) },
             onUseIncompleteProtocolChange = { wpsOption(WorldAction.WPS_INCOMPLETE_PROTOCOL, it) },
             onIgnoreRepeatedDevicesChange = { wpsOption(WorldAction.WPS_IGNORE_REPEATED, it) },
-            onStop = { commands.run {
+            onStop = { commands.runTaskCommand {
                 controller.stopModuleTask(world.worldId, module.id, wpsTask.id)
                 taskPanel.refresh()
             } },
@@ -895,7 +928,7 @@ private fun WorldFunctionPanel(
     }
     if (wpsTask?.action == WorldAction.WPS_PIN) {
         WpsPinTaskSheet(task = wpsTask.asWpsTrackedTask(),
-            onStop = { commands.run {
+            onStop = { commands.runTaskCommand {
                 controller.stopModuleTask(world.worldId, module.id, wpsTask.id)
                 taskPanel.refresh()
             } },
@@ -1280,8 +1313,10 @@ private class ModuleTaskPanel(val controller: IWorldController, val world: Strin
                     }
                 }
                 if (task.phase == WorldTaskPhase.RUNNING) {
-                    TextButton("停止", { commands.run { controller.stopModuleTask(world, module, task.id); refresh() } },
-                        Modifier.fillMaxWidth(), enabled = !commands.busy)
+                    TextButton("停止", { commands.runTaskCommand {
+                        controller.stopModuleTask(world, module, task.id)
+                        refresh()
+                    } }, Modifier.fillMaxWidth())
                 }
             }
         }
@@ -1328,6 +1363,18 @@ private class WorldCommands(private val scope: kotlinx.coroutines.CoroutineScope
                 message = failure.message ?: "操作未完成"
             } finally {
                 busy = false
+            }
+        }
+    }
+
+    fun runTaskCommand(work: suspend () -> Unit) {
+        scope.launch {
+            try {
+                work()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                message = failure.message ?: "操作未完成"
             }
         }
     }

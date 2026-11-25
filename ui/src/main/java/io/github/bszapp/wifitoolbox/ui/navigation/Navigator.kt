@@ -25,6 +25,9 @@ sealed interface Route : NavKey, Parcelable {
     data object Log : Route
 
     @Parcelize
+    data object WifiMode : Route
+
+    @Parcelize
     data object WifiQrScanner : Route
 
     @Parcelize

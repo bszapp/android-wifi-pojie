@@ -76,7 +76,7 @@ internal class WorldManagedConnections(
         ): WorldWpsSession = object : WorldWpsSession {
             override fun start() = Unit
 
-            override fun run(request: WorldWpsRequest, changed: () -> Boolean): WorldWpsResult {
+            override fun run(request: WorldWpsRequest, restartRequested: () -> Boolean): WorldWpsResult {
                 val result = execute(route, ManagedRequest.Wps(ManagedWpsRequest(
                     mode = if (request.mode == WorldWpsMode.PIN) ManagedWpsMode.PIN else ManagedWpsMode.PBC,
                     targetMac = request.targetMac,
@@ -87,17 +87,19 @@ internal class WorldManagedConnections(
                 )), object : ManagedEventSink {
                     override fun ensureRunning() {
                         sink.ensureRunning()
-                        if (changed()) throw InterruptedException("WPS运行设置已更新")
+                        if (restartRequested()) throw WpsSettingsChangedException()
                     }
                     override fun userLog(text: String, time: Long) = sink.log(text)
                     override fun wpsProgress(value: WpsHandshakeProgress) = onProgress(value)
                 }) as ManagedResult.Wps
                 return WorldWpsResult(
-                    result.network, result.success, false, result.firstHalfValid, result.maxMMessage,
+                    result.network, result.success, result.firstHalfValid, result.maxMMessage,
                     result.failure?.let { WorldWpsFailure(it.code, it.detail, it.maxMMessage) },
                     result.handshake, result.status, result.timedOut,
                 )
             }
+
+            override fun cancel(): Boolean = managers.cancelWps(route.endpoint)
 
             override fun close() = Unit
         }

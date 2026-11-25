@@ -7,7 +7,7 @@ import java.util.concurrent.CompletableFuture
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** monitor 扫描专用进程；空闲只等待命令，结果仍由 Wi-Fi 控制器发布。 */
+/** 单个monitor进程统一执行调频、收包、扫描解析和PCAP帧输出。 */
 internal class MonitorWifiScanner(
     private val terminals: TerminalManager,
     private val onHoppingFailed: (Throwable) -> Unit,
@@ -22,6 +22,7 @@ internal class MonitorWifiScanner(
     private var hopping = false
     private var channels: List<MonitorChannel> = emptyList()
     private var currentFrequencyMhz = 0
+    private var stream: WorldMonitorStream? = null
 
     @Synchronized
     fun availableChannels(): List<MonitorChannel> = channels
@@ -35,6 +36,8 @@ internal class MonitorWifiScanner(
         require(interfaceName.matches(Regex("[a-zA-Z0-9_.-]{1,15}"))) { "无效的网卡名称" }
         val boot = CompletableFuture<Unit>()
         ready = boot
+        val capture = WorldMonitorStream.open(terminals)
+        stream = capture
         val id = terminals.createChrootTerminal(
             onOutputLines = output@{ sourceId, lines ->
                 if (synchronized(this) { terminalId != sourceId }) return@output
@@ -105,6 +108,10 @@ internal class MonitorWifiScanner(
                     if (terminalId == exited) { terminalId = null; ready = null; true } else false
                 }
                 if (current) {
+                    synchronized(this) {
+                        stream?.close()
+                        stream = null
+                    }
                     boot.completeExceptionally(IllegalStateException("monitor 扫描进程已退出，退出码 $code"))
                     val request = synchronized(this) {
                         channels = emptyList()
@@ -123,10 +130,15 @@ internal class MonitorWifiScanner(
         )
         terminalId = id
         try {
-            terminals.writeInput(id, "exec python3 /wlantool/monitor_scan.py -i '$interfaceName' --duration 3 --listen")
+            terminals.writeInput(
+                id,
+                "exec python3 /wlantool/monitor_scan.py -i '$interfaceName' --duration 3 --listen --capture-pipe '${capture.containerPath}'",
+            )
         } catch (error: Throwable) {
             terminalId = null
             ready = null
+            stream = null
+            capture.close()
             boot.completeExceptionally(error)
             terminals.stopTerminal(id, reason = "monitor 扫描进程初始化失败")
             throw error
@@ -156,7 +168,11 @@ internal class MonitorWifiScanner(
     }
 
     @Synchronized
-    fun resume(plan: MonitorCapturePlan, scanResults: List<ScanResult>): CompletableFuture<Unit> {
+    fun resume(
+        plan: MonitorCapturePlan,
+        scanResults: List<ScanResult>,
+        receiving: Boolean = false,
+    ): CompletableFuture<Unit> {
         check((pending == null || pending?.scanCode != null) && resumeRequest == null) { "monitor 操作正在执行" }
         if (plan is MonitorCapturePlan.Fixed) {
             require(channels.any { it.frequencyMhz == plan.frequencyMhz }) { "所选信道不可用" }
@@ -176,6 +192,7 @@ internal class MonitorWifiScanner(
             }
             terminals.writeInput(requireNotNull(terminalId), JSONObject()
                 .put("action", "resume").put("requestId", request.id)
+                .put("receiving", receiving)
                 .put("capturePlan", capturePlan).toString())
         } catch (error: Throwable) {
             resumeRequest = null
@@ -196,9 +213,15 @@ internal class MonitorWifiScanner(
     }
 
     fun stop() {
-        val (id, futures, scan) = synchronized(this) {
-            Triple(terminalId, listOfNotNull(ready, resumeRequest?.completion), pending).also {
+        val (id, capture, futures, scan) = synchronized(this) {
+            StopState(
+                id = terminalId,
+                stream = stream,
+                futures = listOfNotNull(ready, resumeRequest?.completion),
+                scan = pending,
+            ).also {
                 terminalId = null
+                stream = null
                 ready = null
                 resumeRequest = null
                 pending = null
@@ -213,7 +236,15 @@ internal class MonitorWifiScanner(
             it.confirmation.completeExceptionally(error)
             it.onFinished(it.scanCode ?: 1, error)
         }
-        if (id != null) terminals.stopTerminal(id, reason = "退出 monitor 模式，停止扫描进程")
+        try {
+            if (id != null) terminals.stopTerminalAndAwait(id, reason = "退出 monitor 模式，停止监听进程")
+        } finally {
+            capture?.close()
+        }
+    }
+
+    fun drain(accept: (ByteArray, ByteArray, Int, Int) -> Unit) {
+        synchronized(this) { stream }?.drain(accept)
     }
 
     private data class Scan(
@@ -229,5 +260,12 @@ internal class MonitorWifiScanner(
         val id: Long,
         val plan: MonitorCapturePlan,
         val completion: CompletableFuture<Unit>,
+    )
+
+    private data class StopState(
+        val id: Long?,
+        val stream: WorldMonitorStream?,
+        val futures: List<CompletableFuture<Unit>>,
+        val scan: Scan?,
     )
 }
