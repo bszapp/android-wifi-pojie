@@ -1,5 +1,7 @@
 package io.github.bszapp.wifitoolbox.service
 
+import android.os.SystemClock
+import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditConfig
 import io.github.bszapp.wifitoolbox.contract.task.TaskProgress
 import io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeProgress
@@ -9,9 +11,11 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import org.json.JSONObject
+import io.github.bszapp.wifitoolbox.contract.world.FlowType
+import kotlinx.coroutines.runBlocking
 
 internal data class ManagedAuditInput(
-    val id: Long,
+    val id: String,
     val index: Int,
     val source: String,
     val displayName: String,
@@ -33,86 +37,113 @@ internal data class ManagedPinAttemptResult(
 
 internal interface ManagedAuditController : AutoCloseable {
     fun inputs(): List<ManagedAuditInput>
-    fun contains(inputId: Long): Boolean
+    fun contains(inputId: String): Boolean
     fun validatePasswordEnvironment()
     fun validateWpsEnvironment()
-    fun runPsk(inputId: Long, ssid: String, password: String, mac: String?, config: PskSecurityAuditConfig,
+    fun runPsk(inputId: String, ssid: String, password: String, mac: String?, config: PskSecurityAuditConfig,
         sink: ManagedConnectionSink): ManagedPskAttemptResult
-    fun runPin(inputId: Long, request: JSONObject, timeoutMillis: Long, sink: ManagedConnectionSink,
+    fun runPin(inputId: String, request: JSONObject, timeoutMillis: Long, sink: ManagedConnectionSink,
         onProgress: (WpsHandshakeProgress) -> Unit): ManagedPinAttemptResult
-    fun closeUnused(keepInputIds: Set<Long>, sink: ManagedConnectionSink)
-    fun restoreOrForget(inputId: Long, ssid: String, password: String?, sink: ManagedConnectionSink)
+    fun closeUnused(keepInputIds: Set<String>, sink: ManagedConnectionSink)
+    fun restoreOrForget(inputId: String, ssid: String, password: String?, sink: ManagedConnectionSink)
 }
 
 /** 漏洞检测模块按每条MANAGED输入线独立持有调度会话。 */
 internal class WorldAuditManagedController(
     private val module: Long,
     private val router: WorldRouter,
-    private val managed: WorldManagedConnections,
+    private val flows: WorldFlowManager,
+    private val androidApi: () -> AndroidApi,
 ) : ManagedAuditController {
-    private inner class InputSession(val route: ManagedRoute) {
+    private inner class InputSession(val connectionUuid: String) {
         val lock = ReentrantLock(true)
     }
 
-    private val sessions = ConcurrentHashMap<Long, InputSession>()
+    private val sessions = ConcurrentHashMap<String, InputSession>()
 
-    override fun inputs(): List<ManagedAuditInput> = router.auditInputs(router.id, module).map { input ->
+    override fun inputs(): List<ManagedAuditInput> =
+        flows.inputUuids(router.id, module, FlowType.MANAGED).mapIndexed { index, connectionUuid ->
+        val state = flows.managedFlow(router.id, module, connectionUuid).state.value
         ManagedAuditInput(
-            id = input.wire,
-            index = input.index,
-            source = input.route.name,
-            displayName = "输入${input.index + 1}（${input.route.name}）",
-            logSource = input.route.name,
-            supportsWps = input.route.supportsWps,
+            id = connectionUuid,
+            index = index,
+            source = "输入${index + 1}",
+            displayName = "输入${index + 1}",
+            logSource = "输入${index + 1}",
+            supportsWps = state.supportsWps,
         )
     }
 
-    override fun contains(inputId: Long): Boolean = router.auditInput(router.id, module, inputId) != null
+    override fun contains(inputId: String): Boolean =
+        inputId in flows.inputUuids(router.id, module, FlowType.MANAGED)
 
     override fun validatePasswordEnvironment() {
         inputs().forEach { input ->
-            val route = requireNotNull(router.auditInput(router.id, module, input.id)).route
-            check(managed.state(route) != null) { "MANAGED输入尚未就绪" }
+            check(flows.managedFlow(router.id, module, input.id).state.value.available) { "MANAGED输入尚未就绪" }
         }
     }
 
     override fun validateWpsEnvironment() {
         if (inputs().none(ManagedAuditInput::supportsWps)) return
         inputs().filter(ManagedAuditInput::supportsWps).forEach { input ->
-            val route = requireNotNull(router.auditInput(router.id, module, input.id)).route
-            check(managed.capabilities(route).supportsWps) { "所选MANAGED输入不支持WPS" }
+            check(flows.managedFlow(router.id, module, input.id).state.value.supportsWps) { "所选MANAGED输入不支持WPS" }
         }
     }
 
-    private fun resolve(inputId: Long): Pair<ManagedInput, InputSession> {
-        val input = router.auditInput(router.id, module, inputId)
-            ?: error("漏洞检测模块的MANAGED输入已移除")
+    private fun resolve(inputId: String): Pair<ManagedFlow, InputSession> {
+        check(contains(inputId)) { "漏洞检测模块的MANAGED输入已移除" }
+        val flow = flows.managedFlow(router.id, module, inputId)
         val session = sessions.compute(inputId) { _, existing ->
             when {
-                existing == null -> InputSession(input.route)
-                existing.route == input.route -> existing
+                existing == null -> InputSession(inputId)
+                existing.connectionUuid == inputId -> existing
                 else -> error("MANAGED输入的控制后端已变更")
             }
         } ?: error("无法创建MANAGED控制会话")
-        return input to session
+        return flow to session
     }
 
     override fun runPsk(
-        inputId: Long,
+        inputId: String,
         ssid: String,
         password: String,
         mac: String?,
         config: PskSecurityAuditConfig,
         sink: ManagedConnectionSink,
     ): ManagedPskAttemptResult {
-        val (input, session) = resolve(inputId)
+        val callStartedAt = SystemClock.elapsedRealtime()
+        val resolveStartedAt = callStartedAt
+        val (flow, session) = resolve(inputId)
+        val resolveFinishedAt = SystemClock.elapsedRealtime()
+        if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+            Log.d(
+                "WorldAuditPerfTest",
+                "audit.resolve input=$inputId resolveMs=${resolveFinishedAt - resolveStartedAt}",
+            )
+        }
+        val lockStartedAt = SystemClock.elapsedRealtime()
         session.lock.lockInterruptibly()
+        val lockAcquiredAt = SystemClock.elapsedRealtime()
+        if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+            Log.d(
+                "WorldAuditPerfTest",
+                "audit.lock input=$inputId waitMs=${lockAcquiredAt - lockStartedAt}",
+            )
+        }
         try {
             sink.ensureRunning()
-            check(router.auditInput(router.id, module, inputId)?.route == input.route) { "MANAGED输入已变更" }
-            val started = android.os.SystemClock.elapsedRealtime()
+            check(contains(inputId)) { "MANAGED输入已变更" }
+            val validatedAt = SystemClock.elapsedRealtime()
+            if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+                Log.d(
+                    "WorldAuditPerfTest",
+                    "audit.validate input=$inputId validationMs=${validatedAt - lockAcquiredAt}",
+                )
+            }
+            val started = SystemClock.elapsedRealtime()
             val connection = config.connection
-            val result = managed.execute(input.route, ManagedRequest.Connect(ManagedConnectRequest(
+            val operationCreateStartedAt = SystemClock.elapsedRealtime()
+            val operation = flow.execute(ManagedCommand.Connect(ManagedConnectRequest(
                 mode = ManagedConnectionMode.NEW,
                 ssid = ssid,
                 credential = password,
@@ -124,32 +155,83 @@ internal class WorldAuditManagedController(
                 handshakeOnly = true,
                 retainConnection = false,
                 retainConfiguration = true,
-            )), eventSink(sink)) as ManagedResult.Connection
+            )))
+            val operationCreatedAt = SystemClock.elapsedRealtime()
+            if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+                Log.d(
+                    "WorldAuditPerfTest",
+                    "audit.operation input=$inputId createMs=${operationCreatedAt - operationCreateStartedAt}",
+                )
+            }
+            var eventCount = 0
+            var logCount = 0
+            var progressCount = 0
+            var firstEventAt = 0L
+            var lastEventAt = 0L
+            val result = runBlocking {
+                operation.awaitEvents { event ->
+                    val now = SystemClock.elapsedRealtime()
+                    if (firstEventAt == 0L) firstEventAt = now
+                    lastEventAt = now
+                    eventCount++
+                    when (event) {
+                        is ManagedEvent.Log -> logCount++
+                        is ManagedEvent.ConnectionProgress -> progressCount++
+                        is ManagedEvent.WpsProgress -> Unit
+                    }
+                    eventSink(sink, event)
+                }
+            }
+            val completedAt = SystemClock.elapsedRealtime()
+            if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+                Log.d(
+                    "WorldAuditPerfTest",
+                    "audit.await input=$inputId outcome=${result.outcome} waitMs=${completedAt - operationCreatedAt} " +
+                        "firstEventMs=${if (firstEventAt == 0L) -1 else firstEventAt - operationCreatedAt} " +
+                        "lastEventMs=${if (lastEventAt == 0L) -1 else lastEventAt - operationCreatedAt} " +
+                        "events=$eventCount logs=$logCount progress=$progressCount",
+                )
+            }
             return ManagedPskAttemptResult(
                 result = result.outcome.toAttemptResult(),
-                durationMillis = android.os.SystemClock.elapsedRealtime() - started,
+                durationMillis = completedAt - started,
                 configurationPrepared = result.configurationPrepared,
                 rejectionDescription = result.rejectionDescription,
             )
+        } catch (error: Throwable) {
+            if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+                Log.d(
+                    "WorldAuditPerfTest",
+                    "audit.failure input=$inputId totalMs=${SystemClock.elapsedRealtime() - callStartedAt} " +
+                        "type=${error.javaClass.simpleName} message=${error.message.orEmpty().replace('\n', ' ')}",
+                )
+            }
+            throw error
         } finally {
+            if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+                Log.d(
+                    "WorldAuditPerfTest",
+                    "audit.release input=$inputId totalMs=${SystemClock.elapsedRealtime() - callStartedAt}",
+                )
+            }
             session.lock.unlock()
         }
     }
 
     override fun runPin(
-        inputId: Long,
+        inputId: String,
         request: JSONObject,
         timeoutMillis: Long,
         sink: ManagedConnectionSink,
         onProgress: (WpsHandshakeProgress) -> Unit,
     ): ManagedPinAttemptResult {
-        val (input, session) = resolve(inputId)
-        check(input.route.supportsWps) { "所选MANAGED输入不支持WPS" }
+        val (flow, session) = resolve(inputId)
+        check(flow.state.value.supportsWps) { "所选MANAGED输入不支持WPS" }
         session.lock.lockInterruptibly()
         try {
             sink.ensureRunning()
             val started = android.os.SystemClock.elapsedRealtime()
-            val result = managed.execute(input.route, ManagedRequest.Wps(ManagedWpsRequest(
+            val operation = flow.execute(ManagedCommand.Wps(ManagedWpsRequest(
                 mode = ManagedWpsMode.PIN,
                 targetMac = request.optionalString("mac"),
                 pin = request.optionalString("pin"),
@@ -159,27 +241,28 @@ internal class WorldAuditManagedController(
                     (0 until values.length()).map(values::getString)
                 }.orEmpty(),
                 timeoutMillis = timeoutMillis,
-            )), eventSink(sink, onProgress)) as ManagedResult.Wps
+            )))
+            val result = runBlocking { operation.awaitEvents { eventSink(sink, it, onProgress) } }
             return ManagedPinAttemptResult(result, android.os.SystemClock.elapsedRealtime() - started)
         } finally {
             session.lock.unlock()
         }
     }
 
-    override fun closeUnused(keepInputIds: Set<Long>, sink: ManagedConnectionSink) {
+    override fun closeUnused(keepInputIds: Set<String>, sink: ManagedConnectionSink) {
         sessions.entries.filter { it.key !in keepInputIds }.forEach { (key, value) ->
             sessions.remove(key, value)
         }
     }
 
-    override fun restoreOrForget(inputId: Long, ssid: String, password: String?, sink: ManagedConnectionSink) {
-        val (input, session) = resolve(inputId)
+    override fun restoreOrForget(inputId: String, ssid: String, password: String?, sink: ManagedConnectionSink) {
+        val (_, session) = resolve(inputId)
         session.lock.withLock {
-            managed.execute(
-                input.route,
-                if (password != null) ManagedRequest.StoreCredential(ssid, password) else ManagedRequest.Forget(ssid),
-                eventSink(sink),
-            )
+            sink.ensureRunning()
+            if (password != null) {
+                if (password.isEmpty()) androidApi().saveOpenWifiNetwork(ssid)
+                else androidApi().saveWifiNetwork(ssid, password)
+            } else androidApi().forgetPskSecurityAuditNetwork(ssid)
         }
     }
 
@@ -189,14 +272,17 @@ internal class WorldAuditManagedController(
 
     private fun eventSink(
         sink: ManagedConnectionSink,
+        event: ManagedEvent,
         onProgress: (WpsHandshakeProgress) -> Unit = {},
-    ) = object : ManagedEventSink {
-        override fun ensureRunning() = sink.ensureRunning()
-        override fun userLog(text: String, time: Long) = sink.log(text)
-        override fun connectionState(value: ManagedConnectionState) {
-            value.stage?.let { sink.updateProgress(TaskProgress.ConnectWifi(it)) }
+    ) {
+        sink.ensureRunning()
+        when (event) {
+            is ManagedEvent.Log -> sink.log(event.text)
+            is ManagedEvent.ConnectionProgress -> {
+                event.value.stage?.let { sink.updateProgress(TaskProgress.ConnectWifi(it)) }
+            }
+            is ManagedEvent.WpsProgress -> onProgress(event.value)
         }
-        override fun wpsProgress(value: WpsHandshakeProgress) = onProgress(value)
     }
 }
 

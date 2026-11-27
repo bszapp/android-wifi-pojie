@@ -45,6 +45,8 @@ import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.PopupPositionProvider
 import top.yukonga.miuix.kmp.basic.PullToRefresh
 import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.SnackbarHost
+import top.yukonga.miuix.kmp.basic.SnackbarHostState
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
@@ -87,13 +89,16 @@ internal fun WorldToolbarButton(action: ListToolbarAction, enabled: Boolean, onC
 internal fun WorldFeatureLayout(
     title: String, bottom: Dp, navigation: @Composable () -> Unit, actions: @Composable () -> Unit,
     refreshing: Boolean, refresh: () -> Unit, floating: @Composable BoxScope.() -> Unit = {},
+    snackbarHostState: SnackbarHostState? = null,
     content: @Composable (Modifier, PaddingValues) -> Unit,
 ) {
     val pullState = rememberPullToRefreshState()
     val scrollBehavior = MiuixScrollBehavior()
     val backdrop = rememberBlurBackdrop(LocalEnableBlur.current)
     val barColor = if (backdrop != null) Color.Transparent else colorScheme.surface
-    Scaffold(topBar = {
+    Scaffold(snackbarHost = {
+        snackbarHostState?.let { SnackbarHost(state = it) }
+    }, topBar = {
         BlurredBar(backdrop) {
             TopAppBar(title = title, color = barColor, navigationIcon = navigation, actions = { actions() },
                 scrollBehavior = scrollBehavior)

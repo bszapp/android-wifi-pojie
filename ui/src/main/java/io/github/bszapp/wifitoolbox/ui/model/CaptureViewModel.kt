@@ -21,8 +21,8 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
     data class Opening(val operationId: Long, val session: Long, val recordId: String, val bytes: Long = 0,
         val total: Long = 0, val snapshotId: String? = null)
 
-    private val controller = AppControllerProvider.get().wifiList
-    val modeState = controller.modeState
+    private val controller by lazy { AppControllerProvider.get().wifiList }
+    fun legacyModeState() = controller.modeState
     private val worldController = AppControllerProvider.get().world
     private var owner: String? = null
     private var module: Long = 0
@@ -57,7 +57,7 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
                 return@launch
             }
             combine(filters, window, controller.monitorCommunicationUpdates,
-                modeState.map { it?.monitorStatistics?.sessionGeneration }.distinctUntilChanged()) { filter, visible, _, _ ->
+                legacyModeState().map { it?.monitorStatistics?.sessionGeneration }.distinctUntilChanged()) { filter, visible, _, _ ->
                 filter to visible
             }.collectLatest { (filter, visible) ->
                 try { refreshWindow(filter, visible) }
@@ -172,10 +172,14 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
     private val world = AppControllerProvider.get().world
     private var worldId: String? = null
     private var moduleId = 0L
-    private val controller = AppControllerProvider.get().wifiList
-    val savedWifiList = controller.savedWifiList
-    val handshakeActions = MonitorHandshakeUiState(controller, viewModelScope)
-    val pcapExports = controller.monitorPcapExports
+    private val controller by lazy { AppControllerProvider.get().wifiList }
+    private var legacyHandshakeActions: MonitorHandshakeUiState? = null
+    fun legacySavedWifiList() = controller.savedWifiList
+    fun legacyHandshakeActions() = legacyHandshakeActions
+        ?: MonitorHandshakeUiState(controller, viewModelScope).also { legacyHandshakeActions = it }
+    private val mutableWorldHandshakeTest = MutableStateFlow(MonitorHandshakeTestUiState())
+    val worldHandshakeTest = mutableWorldHandshakeTest.asStateFlow()
+    fun legacyPcapExports() = controller.monitorPcapExports
     private val exportRequests = mutableSetOf<String>()
     fun exportHandshake(record: MonitorCommunicationRecord): String = controller.exportMonitorHandshakePcap(
         record.bssid, record.deviceMac, requireNotNull(record.handshake).id,
@@ -184,7 +188,60 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
     fun savePcap(path: String, uri: Uri?) {
         if (uri == null) controller.releaseMonitorPcapExport(path) else controller.saveMonitorPcapExport(path, uri)
     }
-    fun saveHc22000(content: String, uri: Uri?) { if (uri != null) controller.saveMonitorHc22000(content, uri) }
+    fun usesWorldCapture() = worldId != null
+
+    suspend fun worldSavedNetworks() = if (worldId == null) emptyList() else try {
+        world.savedNetworks().mapNotNull { it.configuration }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        mutable.update { it.copy(error = failure.message ?: "读取已保存网络失败") }
+        emptyList()
+    }
+
+    fun clearHandshakeTest() {
+        if (worldId == null) legacyHandshakeActions().clear()
+        else mutableWorldHandshakeTest.value = MonitorHandshakeTestUiState()
+    }
+
+    fun testHandshake(record: MonitorCommunicationRecord, password: String) {
+        val handshake = requireNotNull(record.handshake)
+        val owner = worldId
+        if (owner == null) {
+            legacyHandshakeActions().test(record.bssid, record.deviceMac, handshake.id, password)
+            return
+        }
+        val requestId = java.util.UUID.randomUUID().toString()
+        mutableWorldHandshakeTest.value = MonitorHandshakeTestUiState(requestId = requestId)
+        viewModelScope.launch {
+            val outcome = try {
+                world.testCaptureHandshake(owner, moduleId, handshake, password)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                mutable.update { it.copy(error = failure.message ?: "校验握手包失败") }
+                MonitorHandshakeTestOutcome.FAILED
+            }
+            if (mutableWorldHandshakeTest.value.requestId == requestId) {
+                mutableWorldHandshakeTest.value = MonitorHandshakeTestUiState(outcome = outcome)
+            }
+        }
+    }
+
+    fun saveHc22000(content: String, uri: Uri?) {
+        if (uri == null) return
+        val owner = worldId
+        if (owner == null) controller.saveMonitorHc22000(content, uri)
+        else viewModelScope.launch {
+            try {
+                world.saveCaptureHc22000(owner, moduleId, content, uri)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                mutable.update { it.copy(error = failure.message ?: "保存HC22000失败") }
+            }
+        }
+    }
     private val mutable = MutableStateFlow(Display())
     val state = mutable.asStateFlow()
     private val mutableChannel = MutableStateFlow(saved.get<String>("channel")?.let(MonitorCommunicationChannel::valueOf) ?: MonitorCommunicationChannel.DETAIL)

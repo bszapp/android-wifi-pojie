@@ -31,7 +31,6 @@ internal class WorldMonitorSource(
         val channels: List<MonitorChannel>,
         val frequency: Int?,
         val receiving: Boolean,
-        val error: String?,
     )
 
     private data class Response(val ok: Boolean, val message: String?)
@@ -59,7 +58,6 @@ internal class WorldMonitorSource(
     private var channels: List<MonitorChannel> = emptyList()
     private var frequency: Int? = null
     private var receiving = false
-    private var error: String? = null
     private var closed = false
 
     fun initialize(): State {
@@ -80,7 +78,13 @@ internal class WorldMonitorSource(
         request(JSONObject().put("action", "set_receiving").put("enabled", enabled))
     }
 
-    fun state(): State = synchronized(lock) { State(channels, frequency, receiving, error) }
+    fun state(): State = synchronized(lock) { State(channels, frequency, receiving) }
+
+    fun isRunning(): Boolean = synchronized(lock) {
+        val current = session
+        current != null && current.ready.isDone && !current.ready.isCompletedExceptionally &&
+            !current.stopping && current.readerThread?.isAlive == true
+    }
 
     fun drain(accept: (ByteArray, ByteArray, Int, Int) -> Unit) {
         val current = synchronized(lock) { session } ?: return
@@ -196,27 +200,25 @@ internal class WorldMonitorSource(
     private fun handleEvent(current: Session, event: JSONObject) {
         when (event.optString("type")) {
             "ready" -> {
-                updateState(event, null)
+                updateState(event)
                 current.ready.complete(Unit)
             }
             "response" -> {
                 val requestId = event.optLong("requestId", -1L)
                 val ok = event.optBoolean("ok")
                 val message = event.optString("message").takeIf { it.isNotBlank() }
-                updateState(event, if (ok) null else message)
+                updateState(event)
                 synchronized(lock) { current.requests.remove(requestId) }
                     ?.complete(Response(ok, message))
             }
-            "capture_failed", "protocol_error" -> synchronized(lock) {
-                if (session === current) {
-                    receiving = false
-                    error = event.optString("message").ifBlank { "monitor包源异常" }
-                }
-            }
+            "capture_failed", "protocol_error" -> failSession(
+                current,
+                IOException(event.optString("message").ifBlank { "monitor包源异常" }),
+            )
         }
     }
 
-    private fun updateState(event: JSONObject, failure: String?) = synchronized(lock) {
+    private fun updateState(event: JSONObject) = synchronized(lock) {
         val values = event.optJSONArray("channels")
         if (values != null) {
             channels = List(values.length()) { index ->
@@ -226,7 +228,6 @@ internal class WorldMonitorSource(
         }
         event.optInt("frequencyMhz").takeIf { it > 0 }?.let { frequency = it }
         if (event.has("receiving")) receiving = event.optBoolean("receiving")
-        error = failure
     }
 
     private fun terminalExited(current: Session, terminalId: Long, code: Int) {
@@ -238,7 +239,7 @@ internal class WorldMonitorSource(
         val pending = synchronized(lock) {
             if (session !== current) return
             receiving = false
-            error = failure.message ?: "monitor包源异常"
+            current.stopping = true
             current.requests.values.toList().also { current.requests.clear() }
         }
         current.ready.completeExceptionally(failure)

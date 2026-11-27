@@ -9,11 +9,12 @@ import io.github.bszapp.wifitoolbox.contract.world.WorldNetwork
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.max
+import kotlinx.coroutines.runBlocking
 
 /** 监听模块一侧的扫描与跳频调度。底层包源只会看到订阅、调频和停止订阅。 */
 internal class WorldMonitorCaptureControl(
-    private val route: MonitorRoute,
-    private val monitors: WorldMonitorConnections,
+    private val input: MonitorInput,
+    private val setReceiving: (Boolean) -> Unit,
 ) : AutoCloseable {
     internal data class State(
         val channels: List<MonitorChannel>,
@@ -30,7 +31,6 @@ internal class WorldMonitorCaptureControl(
     private var hopping = false
     private var fixedFrequency: Int? = null
     private var scanning = false
-    private var scanSubscription: AutoCloseable? = null
     private var scanDeadline = 0L
     private var nextChannelAt = 0L
     private var channelIndex = 0
@@ -40,10 +40,10 @@ internal class WorldMonitorCaptureControl(
 
     @Synchronized
     fun initialize() {
-        val source = monitors.initialize(route)
+        val source = input.state.value
         channels = source.channels
-        frequency = source.frequency
-        error = source.error
+        frequency = source.channel?.primaryMhz
+        error = null
     }
 
     @Synchronized
@@ -56,19 +56,14 @@ internal class WorldMonitorCaptureControl(
         error = null
         channelIndex = 0
         val now = SystemClock.elapsedRealtime()
-        scanDeadline = now + SCAN_DURATION_MILLIS
+        scanDeadline = now + max(SCAN_DURATION_MILLIS, channels.size * MIN_SCAN_DWELL_MILLIS)
         nextChannelAt = now
         try {
-            scanSubscription = monitors.subscribe(route, object : WorldMonitorConnections.Sink {
-                override fun frame(header: ByteArray, bytes: ByteArray, offset: Int, length: Int) {
-                    accept(bytes, offset, length)
-                }
-            })
+            setReceiving(true)
             tick(now)
         } catch (failure: Throwable) {
             scanning = false
-            runCatching { scanSubscription?.close() }
-            scanSubscription = null
+            runCatching { setReceiving(false) }
             error = failure.message ?: "监听扫描启动失败"
             throw failure
         }
@@ -97,6 +92,19 @@ internal class WorldMonitorCaptureControl(
     }
 
     @Synchronized
+    fun recordingStarted() {
+        if (scanning) return
+        fixedFrequency?.let {
+            applyFrequency(it)
+            return
+        }
+        if (hopping) {
+            nextHopAt = 0L
+            tick()
+        }
+    }
+
+    @Synchronized
     fun tick(now: Long = SystemClock.elapsedRealtime()) {
         try {
             if (scanning) {
@@ -106,7 +114,7 @@ internal class WorldMonitorCaptureControl(
                 }
                 if (now >= nextChannelAt) {
                     val channel = channels[channelIndex % channels.size]
-                    monitors.setFrequency(route, channel.frequencyMhz, ChannelLayout(channel.frequencyMhz))
+                    applySetting(ChannelLayout(channel.frequencyMhz))
                     frequency = channel.frequencyMhz
                     channelIndex++
                     nextChannelAt = now + max(MIN_SCAN_DWELL_MILLIS, SCAN_DURATION_MILLIS / channels.size)
@@ -128,9 +136,9 @@ internal class WorldMonitorCaptureControl(
     }
 
     @Synchronized
-    private fun accept(bytes: ByteArray, offset: Int, length: Int) {
+    fun accept(record: PcapRecord) {
         if (!scanning) return
-        val result = WorldMonitorFrameParser.decode(bytes, offset, length, frequency ?: 0) ?: return
+        val result = WorldMonitorFrameParser.decode(record.bytes, 0, record.bytes.size, frequency ?: 0) ?: return
         val key = result.bssid.lowercase() to result.frequency
         val previous = networks[key]
         if (previous == null || result.level >= previous.level) networks[key] = result
@@ -138,18 +146,14 @@ internal class WorldMonitorCaptureControl(
 
     @Synchronized
     fun state(): State {
-        val source = runCatching { monitors.state(route) }.getOrNull()
-        if (source != null) {
-            if (source.channels.isNotEmpty()) channels = source.channels
-            source.frequency?.let { frequency = it }
-        }
-        return State(channels, frequency, hopping, scanning, networks.values.toList(), error ?: source?.error)
+        val source = input.state.value
+        if (source.channels.isNotEmpty()) channels = source.channels
+        source.channel?.primaryMhz?.let { frequency = it }
+        return State(channels, frequency, hopping, scanning, networks.values.toList(), error)
     }
 
     private fun finishScan(now: Long, restore: Boolean = true) {
-        val subscription = scanSubscription
-        scanSubscription = null
-        subscription?.close()
+        setReceiving(false)
         scanning = false
         if (!restore) return
         fixedFrequency?.let {
@@ -165,8 +169,20 @@ internal class WorldMonitorCaptureControl(
             .maxWithOrNull(compareBy<WorldNetwork> { it.channelWidth ?: 0 }.thenBy { it.level })
             ?.let { ChannelLayout(value, it.channelWidth ?: 0, it.center0 ?: value, it.center1 ?: 0) }
             ?: ChannelLayout(value)
-        monitors.setFrequency(route, value, layout)
+        applySetting(layout)
         frequency = value
+    }
+
+    private fun applySetting(layout: ChannelLayout) {
+        val result = runBlocking {
+            input.setChannel(MonitorChannelSetting(
+                primaryMhz = layout.frequency,
+                width = layout.width,
+                center0Mhz = layout.center0,
+                center1Mhz = layout.center1,
+            ))
+        }
+        check(result.success) { result.message ?: "监听信道设置失败" }
     }
 
     private fun scanResults(): List<ScanResult> = networks.values.map { network ->
@@ -186,15 +202,13 @@ internal class WorldMonitorCaptureControl(
         synchronized(this) {
             scanning = false
             hopping = false
-            val subscription = scanSubscription
-            scanSubscription = null
-            subscription?.close()
+            runCatching { setReceiving(false) }
         }
     }
 
     companion object {
         private const val SCAN_DURATION_MILLIS = 3_000L
-        private const val MIN_SCAN_DWELL_MILLIS = 60L
+        private const val MIN_SCAN_DWELL_MILLIS = 250L
     }
 }
 

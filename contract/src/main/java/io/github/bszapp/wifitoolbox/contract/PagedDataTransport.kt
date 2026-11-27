@@ -24,6 +24,19 @@ object PagedDataTransport {
 
     fun encode(value: Parcelable): ParcelFileDescriptor {
         val data = bytes(value)
+        return encodeBytes(data)
+    }
+
+    fun <T : Parcelable> encodeList(values: List<T>): ParcelFileDescriptor {
+        val parcel = Parcel.obtain()
+        val data = try {
+            parcel.writeTypedList(values)
+            parcel.marshall()
+        } finally { parcel.recycle() }
+        return encodeBytes(data)
+    }
+
+    private fun encodeBytes(data: ByteArray): ParcelFileDescriptor {
         require(data.size <= MAX_PAGE_BYTES) { "分页数据超出单页预算：${data.size}" }
         return PipeTransport.open(writers, "分页数据") { stream ->
             DataOutputStream(stream).use { out ->
@@ -39,14 +52,7 @@ object PagedDataTransport {
     }
 
     fun <T : Parcelable> decode(fd: ParcelFileDescriptor, type: Class<T>): T {
-        val data = DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(fd)).use { input ->
-            val length = input.readInt()
-            require(length in 1..MAX_PAGE_BYTES) { "分页数据长度非法：$length" }
-            ByteArray(length).also {
-                input.readFully(it)
-                require(input.read() == -1) { "分页数据包含多余内容" }
-            }
-        }
+        val data = readBytes(fd)
         val parcel = Parcel.obtain()
         return try {
             parcel.unmarshall(data, 0, data.size)
@@ -55,4 +61,26 @@ object PagedDataTransport {
                 ?: error("分页数据为空")
         } finally { parcel.recycle() }
     }
+
+    fun <T : Parcelable> decodeList(fd: ParcelFileDescriptor, type: Class<T>): List<T> {
+        val data = readBytes(fd)
+        val parcel = Parcel.obtain()
+        return try {
+            parcel.unmarshall(data, 0, data.size)
+            parcel.setDataPosition(0)
+            @Suppress("UNCHECKED_CAST")
+            val creator = type.getField("CREATOR").get(null) as Parcelable.Creator<T>
+            parcel.createTypedArrayList(creator).orEmpty()
+        } finally { parcel.recycle() }
+    }
+
+    private fun readBytes(fd: ParcelFileDescriptor): ByteArray =
+        DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(fd)).use { input ->
+            val length = input.readInt()
+            require(length in 1..MAX_PAGE_BYTES) { "分页数据长度非法：$length" }
+            ByteArray(length).also {
+                input.readFully(it)
+                require(input.read() == -1) { "分页数据包含多余内容" }
+            }
+        }
 }

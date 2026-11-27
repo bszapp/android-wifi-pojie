@@ -2,10 +2,7 @@ package io.github.bszapp.wifitoolbox.service
 
 import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiStage
 import io.github.bszapp.wifitoolbox.contract.task.TaskProgress
-import io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeProgress
-import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.WorldNetwork
-import io.github.bszapp.wifitoolbox.contract.world.WorldScan
 import io.github.bszapp.wifitoolbox.contract.world.toWorldLinkInfo
 import io.github.bszapp.wifitoolbox.contract.wifilist.WifiState
 import io.github.bszapp.wifitoolbox.contract.wifilist.connection
@@ -36,74 +33,22 @@ internal class WorldManagedConnections(
         PskSecurityAuditConnectWorker(androidApi(), analyzer)
     }
 
-    fun capabilities(route: ManagedRoute): ManagedCapabilities {
-        check(router.validManagedRoute(route)) { "MANAGED输入已移除" }
-        return if (router.systemManagedEndpoint(route.endpoint)) {
-            ManagedCapabilities(false, false, true, true)
-        } else {
-            ManagedCapabilities(route.supportsWps, true, false, false)
-        }
+    fun state(endpoint: Long, includeResults: Boolean = true): ManagedState? {
+        check(router.validManagedEndpoint(endpoint)) { "MANAGED输入已移除" }
+        return if (router.systemManagedEndpoint(endpoint)) systemBackendState(includeResults)
+        else managers.state(endpoint)
     }
 
-    fun state(route: ManagedRoute, includeResults: Boolean = true): WorldScan? {
-        check(router.validManagedRoute(route)) { "MANAGED输入已移除" }
-        return if (router.systemManagedEndpoint(route.endpoint)) systemBackendState(includeResults)
-        else managers.state(route.endpoint)
+    fun execute(endpoint: Long, request: ManagedRequest, sink: ManagedEventSink): ManagedResult {
+        check(router.validManagedEndpoint(endpoint)) { "MANAGED输入已移除" }
+        return if (router.systemManagedEndpoint(endpoint)) executeSystem(request, sink)
+        else managers.execute(endpoint, request, sink)
     }
 
-    fun scan(route: ManagedRoute) {
-        execute(route, ManagedRequest.Scan, silentSink)
-    }
+    fun cancelWps(endpoint: Long): Boolean =
+        if (router.systemManagedEndpoint(endpoint)) false else managers.cancelWps(endpoint)
 
     fun validLocalMac(address: String): Boolean = managers.validAddress(address)
-
-    fun execute(route: ManagedRoute, request: ManagedRequest, sink: ManagedEventSink): ManagedResult {
-        check(router.validManagedRoute(route)) { "MANAGED输入已移除" }
-        return if (router.systemManagedEndpoint(route.endpoint)) executeSystem(request, sink)
-        else managers.execute(route.endpoint, request, sink)
-    }
-
-    fun wpsProvider(): WorldWpsProvider = object : WorldWpsProvider {
-        override fun supports(route: ManagedRoute) = runCatching { capabilities(route).supportsWps }.getOrDefault(false)
-
-        override fun supportsLocalMac(route: ManagedRoute) =
-            runCatching { capabilities(route).supportsLocalMac }.getOrDefault(false)
-
-        override fun open(
-            route: ManagedRoute,
-            sink: WorldWpsSink,
-            onProgress: (WpsHandshakeProgress) -> Unit,
-        ): WorldWpsSession = object : WorldWpsSession {
-            override fun start() = Unit
-
-            override fun run(request: WorldWpsRequest, restartRequested: () -> Boolean): WorldWpsResult {
-                val result = execute(route, ManagedRequest.Wps(ManagedWpsRequest(
-                    mode = if (request.mode == WorldWpsMode.PIN) ManagedWpsMode.PIN else ManagedWpsMode.PBC,
-                    targetMac = request.targetMac,
-                    pin = request.pin,
-                    localMac = request.localMac,
-                    completeProtocol = request.completeProtocol,
-                    excludeMacs = request.excludeMacs,
-                )), object : ManagedEventSink {
-                    override fun ensureRunning() {
-                        sink.ensureRunning()
-                        if (restartRequested()) throw WpsSettingsChangedException()
-                    }
-                    override fun userLog(text: String, time: Long) = sink.log(text)
-                    override fun wpsProgress(value: WpsHandshakeProgress) = onProgress(value)
-                }) as ManagedResult.Wps
-                return WorldWpsResult(
-                    result.network, result.success, result.firstHalfValid, result.maxMMessage,
-                    result.failure?.let { WorldWpsFailure(it.code, it.detail, it.maxMMessage) },
-                    result.handshake, result.status, result.timedOut,
-                )
-            }
-
-            override fun cancel(): Boolean = managers.cancelWps(route.endpoint)
-
-            override fun close() = Unit
-        }
-    }
 
     private fun executeSystem(request: ManagedRequest, sink: ManagedEventSink): ManagedResult {
         systemPermit.acquire()
@@ -115,23 +60,10 @@ internal class WorldManagedConnections(
                     startSystemScan()
                     ManagedResult.State(systemBackendState(true))
                 }
-                is ManagedRequest.WifiPower -> {
-                    androidApi().setWifiEnabled(request.enabled)
-                    ManagedResult.Accepted
-                }
                 is ManagedRequest.Disconnect -> {
                     val accepted = request.connectionId?.let(androidApi()::disconnectCurrentNetwork)
                         ?: androidApi().disconnectWifi()
                     check(accepted) { "系统未接受断开请求" }
-                    ManagedResult.Accepted
-                }
-                is ManagedRequest.StoreCredential -> {
-                    if (request.credential.isEmpty()) androidApi().saveOpenWifiNetwork(request.ssid)
-                    else androidApi().saveWifiNetwork(request.ssid, request.credential)
-                    ManagedResult.Accepted
-                }
-                is ManagedRequest.Forget -> {
-                    androidApi().forgetPskSecurityAuditNetwork(request.ssid)
                     ManagedResult.Accepted
                 }
                 is ManagedRequest.Wps -> error("当前MANAGED输入不支持WPS")
@@ -368,29 +300,23 @@ internal class WorldManagedConnections(
         )
     }
 
-    private fun systemBackendState(includeResults: Boolean): WorldScan {
+    private fun systemBackendState(includeResults: Boolean): ManagedState {
         val state = systemState()
-        val link = if (includeResults) state?.connection?.toWorldLinkInfo() else null
-        return WorldScan(
-            results = if (!includeResults) emptyList() else state?.scanResults.orEmpty().map { item ->
+        val available = (state as? WifiState.System)?.data is
+            io.github.bszapp.wifitoolbox.contract.wifilist.SystemScanData.Enabled
+        val link = if (available && includeResults) state?.connection?.toWorldLinkInfo() else null
+        return ManagedState(
+            available = available,
+            scanResults = if (!available || !includeResults) emptyList() else state?.scanResults.orEmpty().map { item ->
                 WorldNetwork(
                     item.SSID.orEmpty(), item.BSSID.orEmpty(), item.frequency, item.level,
                     item.capabilities.orEmpty(), item.wpsDeviceInfo(), item.channelWidth, item.centerFreq0, item.centerFreq1,
                 )
             },
-            scanning = state?.isScanning == true,
-            controls = setOf(
-                WorldAction.CONNECT, WorldAction.CONNECT_REPLACE, WorldAction.CONNECT_SAVED,
-                WorldAction.DISCONNECT, WorldAction.WIFI_ON, WorldAction.WIFI_OFF,
-            ),
-            wifiEnabled = (state as? WifiState.System)?.data?.let {
-                it is io.github.bszapp.wifitoolbox.contract.wifilist.SystemScanData.Enabled
-            },
-            connectedName = state?.connection?.ssid,
-            connectedId = state?.connection?.networkId?.takeIf { it >= 0 },
-            connectionState = state?.connection?.supplicantState?.name,
-            ipv4Address = link?.ipv4,
+            scanning = available && state?.isScanning == true,
             link = link,
+            supportsWps = false,
+            supportsLocalMac = false,
         )
     }
 

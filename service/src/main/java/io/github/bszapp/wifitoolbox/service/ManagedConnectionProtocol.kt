@@ -4,15 +4,7 @@ import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiStage
 import io.github.bszapp.wifitoolbox.contract.task.WpsCapturedNetwork
 import io.github.bszapp.wifitoolbox.contract.task.WpsHandshake
 import io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeProgress
-import io.github.bszapp.wifitoolbox.contract.world.WorldScan
 import io.github.bszapp.wifitoolbox.service.wifilog.WifiLogEvent
-
-internal data class ManagedCapabilities(
-    val supportsWps: Boolean,
-    val supportsLocalMac: Boolean,
-    val supportsSavedNetworks: Boolean,
-    val supportsWifiPower: Boolean,
-)
 
 internal enum class ManagedConnectionOutcome { SUCCESS, FAILED, TIMEOUT, REJECTED, ERROR }
 
@@ -52,14 +44,11 @@ internal sealed interface ManagedRequest {
     data object ReadState : ManagedRequest
     data class Connect(val value: ManagedConnectRequest) : ManagedRequest
     data class Disconnect(val connectionId: Int? = null) : ManagedRequest
-    data class StoreCredential(val ssid: String, val credential: String) : ManagedRequest
-    data class Forget(val ssid: String) : ManagedRequest
     data class Wps(val value: ManagedWpsRequest) : ManagedRequest
-    data class WifiPower(val enabled: Boolean) : ManagedRequest
 }
 
 internal sealed interface ManagedResult {
-    data class State(val value: WorldScan) : ManagedResult
+    data class State(val value: ManagedState) : ManagedResult
     data class Connection(
         val outcome: ManagedConnectionOutcome,
         val ssid: String,

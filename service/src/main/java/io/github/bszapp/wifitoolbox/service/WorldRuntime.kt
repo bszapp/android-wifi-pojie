@@ -38,7 +38,8 @@ internal class WorldRuntime(
     private var closing = false
     private val interfaces = WorldInterfaces(terminals)
     private val router = WorldRouter()
-    private val cardManagers = WorldSupplicantPool(router, terminals) { androidApi().getDeviceName() }
+    private val flows = WorldFlowManager(router)
+    private val cardManagers = WorldSupplicantPool(router, flows, terminals) { androidApi().getDeviceName() }
     private val analyzer = WifiLogAnalyzer(systemLogs)
     private val managedConnections = WorldManagedConnections(
         router = router,
@@ -49,28 +50,33 @@ internal class WorldRuntime(
         startSystemScan = { systemScanner.startScan(ignoreActive = true) },
         dispatch = { work -> synchronized(lifecycle) { if (!closing) commands.execute(work) } },
     )
-    private val scanControllers = WorldScanControllers(router, managedConnections)
-    private val monitorConnections = WorldMonitorConnections(router, cardManagers)
+    private val scanControllers = WorldScanControllers(router, flows)
+    private val monitorBackend = WorldMonitorBackend(router, cardManagers)
+    init {
+        flows.attachManagedBackend(managedConnections)
+        flows.attachMonitorBackend(monitorBackend)
+        flows.attachScanProvider(scanControllers::flow)
+    }
     private val wpsTasks = WorldWpsTasks(
         androidApi = androidApi,
         reportError = reportError,
-        routeValid = { module, inputId, route ->
-            runCatching { router.connectionInput(router.id, module, inputId)?.route == route }.getOrDefault(false)
+        connectionValid = { module, connectionUuid ->
+            runCatching { flows.managedFlow(router.id, module, connectionUuid) }.isSuccess
         },
-        providers = listOf(managedConnections.wpsProvider()),
+        providers = listOf(WorldManagedWpsProvider(flows) { router.id }),
     )
     private val captures = WorldCapturePool(
-        router, monitorConnections, terminals,
+        router, flows, terminals,
         { runCatching { androidApi().getSavedWifiList() }.getOrDefault(emptyList()) }, reportError,
     )
     private val stores = java.util.concurrent.ConcurrentHashMap<Long, WorldModuleTasks>()
     private val lastWpsDiagnostics = java.util.concurrent.ConcurrentHashMap<Long, String>()
     private fun tasks(module: Long) = stores.computeIfAbsent(module) { WorldModuleTasks { task, line -> log(module, task, line) } }
-    private val connectionTasks = WorldConnectionTasks(router, managedConnections, ::tasks)
+    private val connectionTasks = WorldConnectionTasks(router, flows, ::tasks)
 
     private val auditTasks = WorldAuditTasks(
         router = router,
-        managedConnections = managedConnections,
+        flows = flows,
         terminals = terminals,
         androidApi = androidApi,
         analyzer = analyzer,
@@ -102,39 +108,29 @@ internal class WorldRuntime(
     fun startWps(world: String, module: Long, input: WorldWpsStart) = enqueue {
         Log.i("WorldWpsDiagnostic", "startRequested world=$world module=$module action=${input.action} ssid=${input.ssid}")
         val current = router.snapshot()
-        Log.d("WorldWpsDiagnostic", "startSnapshot currentWorld=${current.worldId} requestedWorld=$world " +
-            runCatching { router.wpsRouteDiagnostic(current.worldId, module) }
-                .getOrElse { "routeDiagnosticError=${it.javaClass.simpleName}:${it.message}" })
+        Log.d("WorldWpsDiagnostic", "startSnapshot currentWorld=${current.worldId} requestedWorld=$world module=$module")
         require(world == current.worldId) { "世界已重新启动" }
         val targetModule = requireNotNull(current.modules.find { it.id == module }) { "网络连接模块已移除" }
         require(targetModule.kind == ModuleKind.CONNECTION) { "WPS只能由网络连接模块启动" }
-        val scanInputs = router.scanInputs(world, module)
+        val scanInputs = flows.inputUuids(world, module, FlowType.SCAN)
         Log.d("WorldWpsDiagnostic", "startScanInput module=$module scanInputs=$scanInputs")
         require(scanInputs.isNotEmpty()) { "网络连接模块的SCAN输入为空" }
         require(input.action == WorldAction.WPS_PIN || input.action == WorldAction.WPS_PBC) { "无效的WPS任务类型" }
         require(!tasks(module).active()) { "当前模块已有运行中的任务" }
-        val managedInput = router.connectionInput(world, module, input.managedInputId)
-            ?: error("所选MANAGED输入已移除")
-        val route = managedInput.route
-        val advertised = backendState(route)?.controls.orEmpty()
-        check(WorldAction.WPS_PIN in advertised && WorldAction.WPS_PBC in advertised) {
-            "所选MANAGED输入未提供WPS控制"
-        }
-        val providerSupported = wpsTasks.supports(route)
-        Log.d("WorldWpsDiagnostic", "startManagedRoute module=$module route=$route " +
-            "providerSupported=$providerSupported providers=${wpsTasks.diagnostic(route)}")
+        val connectionUuid = flows.connectionUuid(world, module, input.managedInputId, FlowType.MANAGED)
+        val managed = flows.managedFlow(world, module, connectionUuid)
+        check(managed.state.value.supportsWps) { "所选MANAGED输入未提供WPS控制" }
+        val providerSupported = wpsTasks.supports(module, connectionUuid)
+        Log.d("WorldWpsDiagnostic", "startManagedConnection module=$module connection=$connectionUuid " +
+            "providerSupported=$providerSupported providers=${wpsTasks.diagnostic(module, connectionUuid)}")
         check(providerSupported) { "当前MANAGED控制后端未提供WPS能力" }
-        check(router.connectionInput(world, module, managedInput.wire)?.route == route) {
-            "模块的MANAGED控制输入已变更"
-        }
         wpsTasks.start(
             module,
-            route,
-            input.copy(managedInputId = managedInput.wire),
-            scanControllers.stateForConsumer(world, module).results,
+            connectionUuid,
+            input,
+            consumerScanState(world, module).results,
             tasks(module),
         )
-        router.actionFailure(module, null)
     }
 
     fun stopTask(world: String, module: Long, id: Long) = enqueue {
@@ -196,6 +192,8 @@ internal class WorldRuntime(
         captures.start()
         discovery.scheduleWithFixedDelay({ runCatching { enqueue {
             router.advanceRecipes()
+            flows.refresh()
+            scanControllers.refresh()
             captures.refresh()
             auditTasks.detachInvalid()
             observeTasks()
@@ -306,75 +304,44 @@ internal class WorldRuntime(
     fun scanState(world: String, module: Long): WorldScan {
         val moduleState = router.snapshot().modules.firstOrNull { it.id == module }
         val kind = moduleState?.kind
-        val scan = when (kind) {
+        return when (kind) {
             ModuleKind.SCANNER -> scanControllers.state(world, module)
-            ModuleKind.CONNECTION, ModuleKind.AUDIT -> scanControllers.stateForConsumer(world, module)
-            else -> WorldScan(emptyList(), false, null, null)
+            ModuleKind.CONNECTION, ModuleKind.AUDIT -> consumerScanState(world, module)
+            else -> WorldScan(emptyList(), false)
         }
-        val connectionInputs = if (kind == ModuleKind.CONNECTION) router.connectionInputs(world, module) else emptyList()
-        val managedInputs = connectionInputs.map { input ->
-            val state = backendState(input.route)
-            val advertised = state?.controls.orEmpty()
-            val wpsAdvertised = WorldAction.WPS_PIN in advertised && WorldAction.WPS_PBC in advertised
-            val wpsSupported = wpsAdvertised && wpsTasks.supports(input.route)
-            val controls = if (wpsSupported) advertised else advertised - setOf(
-                WorldAction.WPS_PIN, WorldAction.WPS_PBC, WorldAction.WPS_CANCEL,
-            )
-            WorldManagedInputState(
-                inputId = input.wire,
-                inputIndex = input.index,
-                name = input.route.name,
-                available = state != null,
-                connectedName = state?.connectedName,
-                connectedId = state?.connectedId,
-                connectionState = state?.connectionState,
-                controls = controls,
-                wifiEnabled = state?.wifiEnabled,
-                pairingState = state?.pairingState,
-                failure = state?.failure,
-                ipv4Address = state?.ipv4Address,
-                link = state?.link,
-                supportsWps = wpsSupported,
-                localMacSupported = if (wpsSupported) wpsTasks.supportsLocalMac(input.route)
-                    else state?.localMacSupported == true,
-            )
-        }
-        val connection = managedInputs.firstOrNull { !it.connectedName.isNullOrBlank() }
-            ?: managedInputs.firstOrNull { it.available }
-        val auditInputs = if (kind == ModuleKind.AUDIT) router.auditInputs(world, module) else emptyList()
-        val auditManagedSources = auditInputs.map { it.route.name }.distinct().sorted()
-        val controls = managedInputs.flatMapTo(linkedSetOf()) { it.controls }
-        val wpsInput = managedInputs.firstOrNull { it.supportsWps }
-        val diagnostic = "world=$world,module=$module,kind=$kind,recipe=${moduleState?.recipe},status=${moduleState?.status}," +
-            "scanInputs=${router.scanInputs(world, module)},scanResults=${scan.results.size}," +
-            "connectionInputs=$connectionInputs,auditInputs=$auditInputs," +
-            "managedStates=${managedInputs.map { it.inputId to it.name }}," +
-            "wpsInputs=${managedInputs.filter { it.supportsWps }.map { it.inputId }}," +
-            "finalControls=${controls.map { it.name }.sorted()}," +
-            "route=${runCatching { router.wpsRouteDiagnostic(world, module) }.getOrElse { "error:${it.javaClass.simpleName}:${it.message}" }}"
-        if (lastWpsDiagnostics.put(module, diagnostic) != diagnostic) {
-            Log.d("WorldWpsDiagnostic", "scanState $diagnostic")
-        }
-        return WorldScan(
-            results = scan.results,
-            scanning = scan.scanning,
-            connectedName = connection?.connectedName,
-            connectedId = connection?.connectedId,
-            connectionState = connection?.connectionState,
-            controls = controls,
-            wifiEnabled = managedInputs.firstOrNull { it.wifiEnabled != null }?.wifiEnabled,
-            pairingState = connection?.pairingState,
-            failure = connection?.failure,
-            ipv4Address = connection?.ipv4Address,
-            link = connection?.link,
-            wpsInputName = wpsInput?.name,
-            localMacSupported = managedInputs.any { it.localMacSupported },
-            managedInputs = managedInputs,
-            auditManagedSources = auditManagedSources,
-        )
     }
 
-    private fun backendState(route: ManagedRoute): WorldScan? = managedConnections.state(route)
+    fun managedInputStates(world: String, module: Long): List<WorldManagedInputState> {
+        val moduleState = router.snapshot().modules.firstOrNull { it.id == module }
+        val kind = moduleState?.kind
+        val managedInputUuids = flows.inputUuids(world, module, FlowType.MANAGED)
+        val managedInputs = managedInputUuids.mapIndexed { index, connectionUuid ->
+            val state = flows.managedFlow(world, module, connectionUuid).state.value
+            WorldManagedInputState(
+                inputId = flows.wireId(world, module, connectionUuid),
+                inputIndex = index,
+                name = "输入${index + 1}",
+                available = state.available,
+                link = state.link,
+                supportsWps = state.supportsWps,
+                localMacSupported = state.supportsLocalMac,
+            )
+        }
+        val diagnostic = "world=$world,module=$module,kind=$kind,recipe=${moduleState?.recipe},status=${moduleState?.status}," +
+            "scanInputs=${runCatching { flows.inputUuids(world, module, FlowType.SCAN) }.getOrDefault(emptyList())}," +
+            "managedInputs=$managedInputUuids," +
+            "managedStates=${managedInputs.map { it.inputId to it.name }}," +
+            "wpsInputs=${managedInputs.filter { it.supportsWps }.map { it.inputId }}"
+        if (lastWpsDiagnostics.put(module, diagnostic) != diagnostic) {
+            Log.d("WorldWpsDiagnostic", "managedInputStates $diagnostic")
+        }
+        return managedInputs
+    }
+
+    fun requestScan(world: String, module: Long): String? = enqueue {
+        val result = scanModule(world, module)
+        result.message.takeUnless { result.success }
+    }
 
     fun action(world: String, module: Long, action: WorldAction, argument: String, value: String) =
         enqueue {
@@ -397,8 +364,6 @@ internal class WorldRuntime(
                 WorldAction.STOP_RECORDING -> "停止录制"
                 WorldAction.WPS_PBC, WorldAction.WPS_PIN -> "WPS配对"
                 WorldAction.WPS_CANCEL -> "取消配对"
-                WorldAction.WIFI_ON -> "开启WiFi"
-                WorldAction.WIFI_OFF -> "关闭WiFi"
                 WorldAction.CREATE_INTERFACE -> "请求创建网卡接口"
                 WorldAction.DELETE_INTERFACE -> "请求删除网卡接口"
                 WorldAction.INTERFACE_MODE -> "请求更改网卡模式"
@@ -421,7 +386,6 @@ internal class WorldRuntime(
                     WorldAction.WPS_INCOMPLETE_PROTOCOL, WorldAction.WPS_IGNORE_REPEATED)) {
                 val enabled = value.toBooleanStrictOrNull() ?: error("无效的开关值")
                 check(wpsTasks.update(module, action, enabled)) { "当前没有运行中的WPS-PBC任务" }
-                router.actionFailure(module, null)
                 return@enqueue
             }
             if (action == WorldAction.WPS_CANCEL) {
@@ -435,11 +399,7 @@ internal class WorldRuntime(
                 try {
                     connectionTasks.disconnect(world, module, argument, value.toLongOrNull())
                     log(module, tasks(module).currentId(), "$name：$operation")
-                    router.actionFailure(module, null)
                 } catch (error: Exception) {
-                    if (target.recipe != null && error !is IllegalArgumentException && !target.kind.external) {
-                        router.actionFailure(module, "$operation：${error.message ?: error.javaClass.simpleName}")
-                    }
                     log(module, tasks(module).currentId(),
                         "$name：$operation 失败：${error.message ?: error.javaClass.simpleName}")
                     throw error
@@ -465,12 +425,8 @@ internal class WorldRuntime(
                 if (action != WorldAction.SCAN && action != WorldAction.MONITOR_SCAN) {
                     log(module, actionTaskId, "$name：$operation")
                 }
-                router.actionFailure(module, null)
             } catch (error: Exception) {
                 if (slot != null) tasks(module).update(slot, error.message ?: "操作失败", WorldTaskPhase.FAILED)
-                if (target.recipe != null && error !is IllegalArgumentException && !target.kind.external) {
-                    router.actionFailure(module, "$operation：${error.message ?: error.javaClass.simpleName}")
-                }
                 if (action != WorldAction.SCAN && action != WorldAction.MONITOR_SCAN) {
                     log(module, actionTaskId, "$name：$operation 失败：${error.message ?: error.javaClass.simpleName}")
                 }
@@ -490,8 +446,10 @@ internal class WorldRuntime(
                     discover()
                 }
             }
-            WorldAction.MONITOR_CHANNELS, WorldAction.MONITOR_SCAN, WorldAction.MONITOR_HOP, WorldAction.MONITOR_FREQUENCY ->
-                captures.monitorCommand(world, module, action, argument, value)
+            WorldAction.MONITOR_CHANNELS -> captures.initializeChannels(world, module, value)
+            WorldAction.MONITOR_SCAN -> captures.scan(world, module)
+            WorldAction.MONITOR_HOP -> captures.setHopping(world, module, value, argument != "false")
+            WorldAction.MONITOR_FREQUENCY -> captures.setFrequency(world, module, value, argument.toInt())
             WorldAction.CLEAR_CAPTURE, WorldAction.CLEAR_NON_HANDSHAKE, WorldAction.INTERRUPT_CLEAR ->
                 captures.clear(world, module, action, argument)
             WorldAction.RECORD -> captures.setRecording(world, module, true)
@@ -499,29 +457,51 @@ internal class WorldRuntime(
             WorldAction.LOCK, WorldAction.UNLOCK -> error("分流锁控制已移除")
             WorldAction.FORGET -> error("已保存网络由系统配置接口管理")
             WorldAction.SCAN -> {
-                val kind = router.snapshot().modules.find { it.id == module }?.kind
-                require(kind == ModuleKind.SCANNER || kind == ModuleKind.CONNECTION || kind == ModuleKind.AUDIT) { "此模块只显示扫描回传" }
-                if (kind == ModuleKind.SCANNER) scanControllers.scan(world, module)
-                else scanControllers.scanFromConsumer(world, module)
+                val result = scanModule(world, module)
+                check(result.success) { result.message ?: "扫描失败" }
             }
-            else -> {
-                val input = router.connectionInputs(world, module).firstOrNull { candidate ->
-                    action in backendState(candidate.route)?.controls.orEmpty()
-                } ?: error("没有支持此操作的MANAGED输入")
-                val request = when (action) {
-                    WorldAction.WIFI_ON -> ManagedRequest.WifiPower(true)
-                    WorldAction.WIFI_OFF -> ManagedRequest.WifiPower(false)
-                    else -> error("此操作必须通过对应模块任务提交：$action")
-                }
-                managedConnections.execute(input.route, request, object : ManagedEventSink {
-                    override fun ensureRunning() = Unit
-                    override fun userLog(text: String, time: Long) = log(module, tasks(module).currentId(), text)
-                })
-            }
+            else -> error("此操作必须通过对应模块任务提交：$action")
         }
     }
 
     fun captureState(world: String, module: Long) = captures.state(world, module)
+    fun captureNonHandshakeBytes(world: String, module: Long) = captures.nonHandshakeBytes(world, module)
+
+    private fun scanModule(world: String, module: Long): FlowCommandResult {
+        val kind = router.snapshot().modules.find { it.id == module }?.kind
+        require(kind == ModuleKind.SCANNER || kind == ModuleKind.CONNECTION || kind == ModuleKind.AUDIT) {
+            "此模块只显示扫描回传"
+        }
+        return if (kind == ModuleKind.SCANNER) scanControllers.scan(world, module)
+        else scanConsumer(world, module)
+    }
+
+    private fun scanConsumer(world: String, module: Long): FlowCommandResult {
+        val inputs = flows.inputUuids(world, module, FlowType.SCAN)
+        if (inputs.isEmpty()) return FlowCommandResult(false, "模块的SCAN输入为空")
+        val failures = mutableListOf<String>()
+        for ((index, connectionUuid) in inputs.withIndex()) {
+            val result = kotlinx.coroutines.runBlocking {
+                flows.scanFlow(world, module, connectionUuid).scan()
+            }
+            if (!result.success) failures += "扫描输入${index + 1}:${result.message ?: "扫描失败"}"
+        }
+        return if (failures.isEmpty()) FlowCommandResult(true, null)
+        else FlowCommandResult(false, failures.joinToString("\n"))
+    }
+
+    private fun consumerScanState(world: String, module: Long): WorldScan {
+        val states = flows.inputUuids(world, module, FlowType.SCAN).map { connectionUuid ->
+            flows.scanFlow(world, module, connectionUuid).state.value
+        }
+        return WorldScan(
+            results = states.flatMap { it.results }
+                .groupBy { it.bssid to it.frequency }
+                .values
+                .map { rows -> rows.maxBy { it.level } },
+            scanning = states.any { it.scanning },
+        )
+    }
 
     fun captureChanges(world: String, id: Long, session: Long, revision: Long) = captures.changes(world, id, session, revision)
 
@@ -598,6 +578,7 @@ internal class WorldRuntime(
                 stores.clear()
                 try { captures.close() } finally {
                     try { cardManagers.close() } finally {
+                        flows.close()
                         router.close()
                         systemScanner.close()
                     }

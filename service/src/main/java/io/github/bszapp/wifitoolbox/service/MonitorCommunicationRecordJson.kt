@@ -30,8 +30,10 @@ internal fun monitorCommunicationRecord(value: JSONObject) = MonitorCommunicatio
             capturedPacketTypes = data.getJSONArray("capturedPacketTypes").let { types ->
                 List(types.length()) { MonitorHandshakePacketType.valueOf(types.getString(it)) }
             },
-            failedAtStep = data.optString("failedAtStep").takeIf(String::isNotBlank)?.let(MonitorHandshakeStep::valueOf),
-            failureReason = data.optString("failureReason").takeIf(String::isNotBlank)?.let(MonitorHandshakeFailureReason::valueOf),
+            failedAtStep = if (data.isNull("failedAtStep")) null else
+                data.optString("failedAtStep").takeIf(String::isNotBlank)?.let(MonitorHandshakeStep::valueOf),
+            failureReason = if (data.isNull("failureReason")) null else
+                data.optString("failureReason").takeIf(String::isNotBlank)?.let(MonitorHandshakeFailureReason::valueOf),
             m2AttemptCount = data.getInt("m2AttemptCount"), exportPacketCount = data.getInt("exportPacketCount"),
         )
     },

@@ -1,51 +1,75 @@
 package io.github.bszapp.wifitoolbox.service
 
+import io.github.bszapp.wifitoolbox.contract.world.FlowType
+import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import io.github.bszapp.wifitoolbox.contract.world.WorldScan
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runBlocking
 
-/** 扫描控制器只观察自身接入的MANAGED输入线，并将汇总结果经SCAN输出提供给下游。 */
+/** 扫描控制器只凭自己的MANAGED连接UUID工作，并发布标准SCAN流。 */
 internal class WorldScanControllers(
     private val router: WorldRouter,
-    private val managed: WorldManagedConnections,
+    private val flows: WorldFlowManager,
 ) {
-    fun scan(world: String, scanner: Long) {
-        val inputs = router.scannerInputs(world, scanner)
-        check(inputs.isNotEmpty()) { "扫描控制器没有MANAGED输入" }
-        var failure: Throwable? = null
-        inputs.forEach { input ->
-            try {
-                managed.scan(input.route)
-            } catch (error: Throwable) {
-                failure?.addSuppressed(error) ?: run { failure = error }
+    private val states = mutableMapOf<Long, MutableStateFlow<ScanState>>()
+
+    @Synchronized
+    fun flow(scanner: Long): ScanFlow {
+        val state = states.getOrPut(scanner) { MutableStateFlow(readState(scanner)) }
+        return object : ScanFlow {
+            override val state: StateFlow<ScanState> = state.asStateFlow()
+
+            override suspend fun scan(): FlowCommandResult {
+                val inputs = flows.inputUuids(router.id, scanner, FlowType.MANAGED)
+                if (inputs.isEmpty()) return FlowCommandResult(false, "扫描控制器没有MANAGED输入")
+                val failures = mutableListOf<String>()
+                for ((index, connectionUuid) in inputs.withIndex()) {
+                    try {
+                        flows.managedFlow(router.id, scanner, connectionUuid)
+                            .execute(ManagedCommand.Scan)
+                            .await()
+                    } catch (error: Throwable) {
+                        failures += "MANAGED输入${index + 1}:${error.message ?: error.javaClass.simpleName}"
+                    }
+                }
+                state.value = readState(scanner)
+                return if (failures.isEmpty()) FlowCommandResult(true, null)
+                else FlowCommandResult(false, failures.joinToString("\n"))
             }
         }
-        failure?.let { throw it }
     }
 
-    fun scanFromConsumer(world: String, module: Long) {
-        val inputs = router.scanInputs(world, module)
-        check(inputs.isNotEmpty()) { "模块的SCAN输入为空" }
-        inputs.forEach { scan(world, it.scanner) }
+    fun refresh() {
+        val scanners = router.moduleIds(ModuleKind.SCANNER).toSet()
+        synchronized(this) {
+            states.keys.retainAll(scanners)
+            states.forEach { (scanner, state) ->
+                runCatching { readState(scanner) }.onSuccess { state.value = it }
+            }
+        }
     }
 
-    fun state(world: String, scanner: Long): WorldScan {
-        val states = router.scannerInputs(world, scanner).mapNotNull { managed.state(it.route) }
-        return WorldScan(
-            results = states.flatMap { it.results }
-                .groupBy { it.bssid to it.frequency }.values.map { rows -> rows.maxBy { it.level } },
+    fun scan(world: String, scanner: Long): FlowCommandResult = runBlocking { flow(scanner).scan() }
+
+    fun state(world: String, scanner: Long): WorldScan = flow(scanner).state.value.toWorldScan()
+
+    private fun readState(scanner: Long): ScanState {
+        val states = flows.inputUuids(router.id, scanner, FlowType.MANAGED).map { connectionUuid ->
+            flows.managedFlow(router.id, scanner, connectionUuid).state.value
+        }
+        return ScanState(
             scanning = states.any { it.scanning },
-            connectedName = null,
-            connectedId = null,
+            results = states.flatMap { it.scanResults }
+                .groupBy { it.bssid to it.frequency }
+                .values
+                .map { rows -> rows.maxBy { it.level } },
         )
     }
 
-    fun stateForConsumer(world: String, module: Long): WorldScan {
-        val states = router.scanInputs(world, module).map { state(world, it.scanner) }
-        return WorldScan(
-            results = states.flatMap { it.results }
-                .groupBy { it.bssid to it.frequency }.values.map { rows -> rows.maxBy { it.level } },
-            scanning = states.any { it.scanning },
-            connectedName = null,
-            connectedId = null,
-        )
-    }
+    private fun ScanState.toWorldScan() = WorldScan(
+        results = results,
+        scanning = scanning,
+    )
 }

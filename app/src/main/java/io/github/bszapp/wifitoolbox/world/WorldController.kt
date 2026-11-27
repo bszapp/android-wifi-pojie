@@ -13,6 +13,8 @@ import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationChanne
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationDetailPage
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationPage
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationRecord
+import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorHandshakeRecord
+import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorHandshakeTestOutcome
 import io.github.bszapp.wifitoolbox.contract.world.IWorldController
 import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
@@ -29,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import io.github.bszapp.wifitoolbox.wifilist.MonitorMirror
+import io.github.bszapp.wifitoolbox.wifilist.Hc22000Validator
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChangesPage
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -184,6 +187,61 @@ internal class WorldController(
         }
     }
 
+    override suspend fun captureNonHandshakeBytes(worldId: String, moduleId: Long): Long =
+        withContext(Dispatchers.IO) {
+            requireNotNull(service) { "服务尚未连接" }
+                .getWorldCaptureNonHandshakeBytes(worldId, moduleId)
+        }
+
+    override suspend fun testCaptureHandshake(
+        worldId: String,
+        moduleId: Long,
+        record: MonitorHandshakeRecord,
+        password: String,
+    ): MonitorHandshakeTestOutcome {
+        val current = captureState(worldId, moduleId)
+        val stored = current.accessPoints.asSequence()
+            .flatMap { point -> point.devices.asSequence() }
+            .flatMap { device -> device.handshakes.asSequence() }
+            .firstOrNull { it.id == record.id }
+            ?: error("找不到指定的握手记录")
+        val hc22000 = stored.hc22000?.takeIf(String::isNotBlank)
+            ?: error("该握手记录缺少可校验的HC22000数据")
+        return withContext(Dispatchers.Default) {
+            if (Hc22000Validator.validate(hc22000, password)) {
+                MonitorHandshakeTestOutcome.MATCHED
+            } else {
+                MonitorHandshakeTestOutcome.NOT_MATCHED
+            }
+        }
+    }
+
+    override suspend fun saveCaptureHc22000(
+        worldId: String,
+        moduleId: Long,
+        content: String,
+        destination: Uri,
+    ) = withContext(Dispatchers.IO) {
+        val current = snapshot.value
+        require(current?.worldId == worldId && current.modules.any {
+            it.id == moduleId && it.recipe == WorldRecipe.CAPTURE
+        }) { "监听模块已移除" }
+        try {
+            val output = resolver.openOutputStream(destination, "wt")
+                ?: throw java.io.IOException("无法打开HC22000文件写入流")
+            output.bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write(content.trimEnd('\r', '\n'))
+                writer.write("\n")
+            }
+        } catch (cancelled: CancellationException) {
+            runCatching { resolver.delete(destination, null, null) }
+            throw cancelled
+        } catch (failure: Exception) {
+            runCatching { resolver.delete(destination, null, null) }
+            throw failure
+        }
+    }
+
     override suspend fun exportCapture(worldId: String, moduleId: Long, destination: Uri) {
         val remote = requireNotNull(service) { "服务尚未连接" }
         withContext(Dispatchers.IO) {
@@ -308,6 +366,26 @@ internal class WorldController(
         return withContext(Dispatchers.IO) {
             PagedDataTransport.decode(remote.getWorldScan(worldId, moduleId), WorldScan::class.java)
         }
+    }
+
+    override suspend fun managedInputStates(worldId: String, moduleId: Long) = withContext(Dispatchers.IO) {
+        val remote = requireNotNull(service) { "服务尚未连接" }
+        PagedDataTransport.decodeList(
+            remote.getWorldManagedInputs(worldId, moduleId),
+            io.github.bszapp.wifitoolbox.contract.world.WorldManagedInputState::class.java,
+        )
+    }
+
+    override suspend fun requestScan(worldId: String, moduleId: Long): String? = withContext(Dispatchers.IO) {
+        requireNotNull(service) { "服务尚未连接" }.requestWorldScan(worldId, moduleId)
+    }
+
+    override suspend fun isSystemWifiEnabled(): Boolean = withContext(Dispatchers.IO) {
+        systemApi().isWifiEnabled()
+    }
+
+    override suspend fun setSystemWifiEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
+        systemApi().setWifiEnabled(enabled)
     }
 
     override fun auditTasks(worldId: String, moduleId: Long) =

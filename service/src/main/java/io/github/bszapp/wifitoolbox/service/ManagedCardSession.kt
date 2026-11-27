@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
+import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiStage
 import io.github.bszapp.wifitoolbox.contract.task.TaskProgress
 import io.github.bszapp.wifitoolbox.contract.task.WpsCapturedNetwork
@@ -12,10 +13,8 @@ import io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeProgress
 import io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeStage
 import io.github.bszapp.wifitoolbox.contract.task.WpsPacketDirection
 import io.github.bszapp.wifitoolbox.contract.wifilist.WpsDeviceInfo
-import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.WorldLinkInfo
 import io.github.bszapp.wifitoolbox.contract.world.WorldNetwork
-import io.github.bszapp.wifitoolbox.contract.world.WorldScan
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -113,54 +112,89 @@ internal class ManagedCardSession(
         }
     }
 
-    fun execute(request: ManagedRequest, sink: ManagedEventSink): ManagedResult = execution.withLock {
-        start()
-        sink.ensureRunning()
-        val requestId = UUID.randomUUID().toString()
-        var outcome = ManagedConnectionOutcome.ERROR
-        var timedOut = false
-        var cancellation: Throwable? = null
-        try {
-            synchronized(activeLock) {
-                activeRequestId = requestId
-                activeRequest = request
-                send(encode(request, requestId))
+    fun isRunning(): Boolean = writer != null && !exited && !closing
+
+    fun execute(request: ManagedRequest, sink: ManagedEventSink): ManagedResult {
+        val queuedAt = SystemClock.elapsedRealtime()
+        return execution.withLock {
+            val startedAt = SystemClock.elapsedRealtime()
+            val requestName = request.javaClass.simpleName
+            var eventCount = 0
+            var completed = false
+            if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+                Log.d("WorldAuditPerfTest", "card.begin interface=$interfaceName request=$requestName lockWaitMs=${startedAt - queuedAt}")
             }
-            while (true) {
-                if (cancellation == null) try {
-                    sink.ensureRunning()
-                } catch (error: Throwable) {
-                    send(JSONObject().put("type", "cancel").put("requestId", requestId))
-                    timedOut = error is InterruptedException
-                    cancellation = error
-                }
-                when (val event = events.poll(100, TimeUnit.MILLISECONDS)) {
-                    null -> if (exited) error("网卡管理脚本已退出：$exitCode")
-                    is Event.Pipe -> {
-                        val value = event.value
-                        if (value.optString("requestId") != requestId && value.has("requestId")) continue
-                        when (value.optString("type")) {
-                            "output" -> outcome = acceptOutput(value, sink, outcome)
-                            "wpsLog" -> sink.userLog(value.optString("text"))
-                            "wpsProgress" -> sink.wpsProgress(readWpsProgress(value))
-                            "result" -> {
-                                clearActive(requestId)
-                                check(value.optBoolean("cleanupCompleted", true)) { "MANAGED请求未完成资源清理" }
-                                cancellation?.let { throw it }
-                                return@withLock decodeResult(request, value, outcome, timedOut)
+            try {
+                start()
+                sink.ensureRunning()
+                val requestId = UUID.randomUUID().toString()
+                var outcome = ManagedConnectionOutcome.ERROR
+                var backendFailure: String? = null
+                var timedOut = false
+                var cancellation: Throwable? = null
+                try {
+                    synchronized(activeLock) {
+                        activeRequestId = requestId
+                        activeRequest = request
+                        send(encode(request, requestId))
+                    }
+                    while (true) {
+                        if (cancellation == null) try {
+                            sink.ensureRunning()
+                        } catch (error: Throwable) {
+                            send(JSONObject().put("type", "cancel").put("requestId", requestId))
+                            timedOut = error is InterruptedException
+                            cancellation = error
+                        }
+                        when (val event = events.poll(100, TimeUnit.MILLISECONDS)) {
+                            null -> if (exited) error("网卡管理脚本已退出：$exitCode")
+                            is Event.Pipe -> {
+                                val value = event.value
+                                if (value.optString("requestId") != requestId && value.has("requestId")) continue
+                                eventCount++
+                                when (value.optString("type")) {
+                                    "output" -> {
+                                        if (value.optString("protocolEvent") == "failed") {
+                                            backendFailure = value.optJSONObject("protocolFields")
+                                                ?.optionalNonBlankString("error")
+                                        }
+                                        outcome = acceptOutput(value, sink, outcome)
+                                    }
+                                    "wpsLog" -> sink.userLog(value.optString("text"))
+                                    "wpsProgress" -> sink.wpsProgress(readWpsProgress(value))
+                                    "result" -> {
+                                        clearActive(requestId)
+                                        check(value.optBoolean("cleanupCompleted", true)) { "MANAGED请求未完成资源清理" }
+                                        cancellation?.let { throw it }
+                                        check(value.optInt("exitCode", 0) == 0) {
+                                            backendFailure ?: "MANAGED请求失败，退出码${value.optInt("exitCode", -1)}"
+                                        }
+                                        completed = true
+                                        return@withLock decodeResult(request, value, outcome, timedOut)
+                                    }
+                                    "error" -> error(value.optString("message"))
+                                    "stopped" -> error("网卡管理会话已结束")
+                                }
                             }
-                            "error" -> error(value.optString("message"))
-                            "stopped" -> error("网卡管理会话已结束")
+                            is Event.Exit -> error("网卡管理脚本退出：${event.code}")
+                            is Event.Failure -> throw event.error
                         }
                     }
-                    is Event.Exit -> error("网卡管理脚本退出：${event.code}")
-                    is Event.Failure -> throw event.error
+                } finally {
+                    clearActive(requestId)
+                }
+                error("MANAGED请求循环意外结束")
+            } finally {
+                if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+                    Log.d(
+                        "WorldAuditPerfTest",
+                        "card.end interface=$interfaceName request=$requestName completed=$completed " +
+                            "events=$eventCount runMs=${SystemClock.elapsedRealtime() - startedAt} " +
+                            "totalMs=${SystemClock.elapsedRealtime() - queuedAt}",
+                    )
                 }
             }
-        } finally {
-            clearActive(requestId)
         }
-        error("MANAGED请求循环意外结束")
     }
 
     fun tryReadState(sink: ManagedEventSink): ManagedResult.State? {
@@ -182,16 +216,6 @@ internal class ManagedCardSession(
                 is ManagedRequest.Disconnect -> {
                     put("operation", "disconnect")
                 }
-                is ManagedRequest.StoreCredential -> {
-                    put("operation", "storeCredential")
-                    put("ssid", request.ssid)
-                    put("credential", request.credential)
-                }
-                is ManagedRequest.Forget -> {
-                    put("operation", "forget")
-                    put("ssid", request.ssid)
-                }
-                is ManagedRequest.WifiPower -> error("网卡MANAGED流不支持系统WiFi电源控制")
                 is ManagedRequest.Connect -> request.value.let { value ->
                     put("operation", "connect")
                     put("ssid", value.ssid)
@@ -297,8 +321,7 @@ internal class ManagedCardSession(
         timedOut: Boolean,
     ): ManagedResult = when (request) {
         ManagedRequest.Scan, ManagedRequest.ReadState -> ManagedResult.State(readState(value))
-        is ManagedRequest.Disconnect, is ManagedRequest.StoreCredential, is ManagedRequest.Forget,
-        is ManagedRequest.WifiPower -> ManagedResult.Accepted
+        is ManagedRequest.Disconnect -> ManagedResult.Accepted
         is ManagedRequest.Connect -> {
             val failureType = value.optionalNonBlankString("failureType")
                 ?.let(ManagedConnectionFailureType::valueOf)
@@ -335,7 +358,7 @@ internal class ManagedCardSession(
         }
     }
 
-    private fun readState(value: JSONObject): WorldScan {
+    private fun readState(value: JSONObject): ManagedState {
         val rows = value.optJSONArray("networks") ?: JSONArray()
         val networks = (0 until rows.length()).map { index ->
             val row = rows.getJSONObject(index)
@@ -360,10 +383,13 @@ internal class ManagedCardSession(
                 it.optString("ip").takeIf(String::isNotBlank),
             )
         }
-        return WorldScan(
-            networks, value.optBoolean("scanning"), link?.ssid, null,
-            link?.state, controls = setOf(WorldAction.CONNECT, WorldAction.DISCONNECT, WorldAction.WPS_PIN, WorldAction.WPS_PBC),
-            ipv4Address = link?.ipv4, link = link,
+        return ManagedState(
+            available = true,
+            scanning = value.optBoolean("scanning"),
+            scanResults = networks,
+            link = link,
+            supportsWps = true,
+            supportsLocalMac = true,
         )
     }
 

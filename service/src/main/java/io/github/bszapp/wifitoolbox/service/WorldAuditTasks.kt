@@ -12,7 +12,7 @@ import io.github.bszapp.wifitoolbox.service.wifilog.WifiLogAnalyzer
 /** 旧版漏洞检测调度器的世界模块宿主；每个漏洞检测模块持有独立任务计数器。 */
 internal class WorldAuditTasks(
     private val router: WorldRouter,
-    private val managedConnections: WorldManagedConnections,
+    private val flows: WorldFlowManager,
     private val terminals: TerminalManager,
     private val androidApi: () -> AndroidApi,
     private val analyzer: WifiLogAnalyzer,
@@ -24,7 +24,7 @@ internal class WorldAuditTasks(
     private val holders = mutableMapOf<Long, Holder>()
 
     private inner class Holder(val module: Long) {
-        val managed = WorldAuditManagedController(module, router, managedConnections)
+        val managed = WorldAuditManagedController(module, router, flows, androidApi)
         val callback = object : ITaskManagerCallback.Stub() {
             override fun onTaskManagerChanged(currentTaskId: Long, changedTaskId: Long) = Unit
             override fun onTaskLogRangeChanged(taskId: Long, generation: Long,

@@ -1,6 +1,7 @@
 package io.github.bszapp.wifitoolbox.service.task.old
 
 import android.os.SystemClock
+import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.task.*
 import io.github.bszapp.wifitoolbox.service.ManagedAuditController
 import io.github.bszapp.wifitoolbox.service.ManagedAuditInput
@@ -314,6 +315,13 @@ internal class SecurityAuditDispatcher(
             entry.context.log("[${entry.record.input.ssid}] 尝试字典第 ${position + 1}/${entry.passwords.size} 位" +
                 " 窗口=${input.displayName}" + (mac?.let { " mac=$it" } ?: ""))
             publish()
+            if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+                Log.d(
+                    "WorldAuditPerfTest",
+                    "dispatch.start record=${entry.record.id} input=${input.id} position=$position " +
+                        "setupMs=${SystemClock.elapsedRealtime() - started}",
+                )
+            }
             Thread({ runJob(job) }, "psk-security-audit-${input.id}").apply {
                 isDaemon = true
                 start()
@@ -334,28 +342,57 @@ internal class SecurityAuditDispatcher(
 
     /** 工作线程：只跑阻塞的连接与清理，全程不改写 [entries] 里的记录字段。 */
     private fun runJob(job: Job) {
+        val workerStartedAt = SystemClock.elapsedRealtime()
+        if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+            Log.d(
+                "WorldAuditPerfTest",
+                "dispatch.worker.begin record=${job.recordId} input=${job.input.id} position=${job.position} " +
+                    "threadQueueMs=${workerStartedAt - job.startedAt}",
+            )
+        }
         var duration = 0L
         try {
             val attempt = managed.runPsk(
                 job.input.id, job.ssid, job.password, job.mac, job.config, job.child,
             )
             duration = attempt.durationMillis
+            if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+                Log.d(
+                    "WorldAuditPerfTest",
+                    "dispatch.worker.result record=${job.recordId} input=${job.input.id} result=${attempt.result} " +
+                        "reportedMs=${attempt.durationMillis} workerMs=${SystemClock.elapsedRealtime() - workerStartedAt}",
+                )
+            }
             outcomes.offer(Outcome.Finished(job.recordId, job.input.id, attempt.result, duration,
                 rejectionDescription = attempt.rejectionDescription,
                 configurationPrepared = attempt.configurationPrepared))
         } catch (_: AttemptChanged) {
             Thread.interrupted()
+            logWorkerFailure(job, workerStartedAt, "AttemptChanged", null)
             outcomes.offer(Outcome.Aborted(job.recordId, job.input.id))
         } catch (_: InterruptedException) {
             // 任务停止：交还窗口，收尾由调度线程统一处理。
+            logWorkerFailure(job, workerStartedAt, "InterruptedException", null)
             outcomes.offer(Outcome.Aborted(job.recordId, job.input.id))
         } catch (error: ConnectionCleanupException) {
+            logWorkerFailure(job, workerStartedAt, error.javaClass.simpleName, error.message)
             outcomes.offer(Outcome.CleanupFailed(job.recordId, job.input.id, error))
         } catch (error: Exception) {
             job.child.log("[${job.ssid}] 执行异常：${error.message ?: error.javaClass.name}")
+            logWorkerFailure(job, workerStartedAt, error.javaClass.simpleName, error.message)
             outcomes.offer(Outcome.Finished(job.recordId, job.input.id, ConnectionAttemptResult.ERROR, duration,
                 error.message ?: error.javaClass.name))
         }
+    }
+
+    private fun logWorkerFailure(job: Job, startedAt: Long, type: String, message: String?) {
+        if (!Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) return
+        Log.d(
+            "WorldAuditPerfTest",
+            "dispatch.worker.failure record=${job.recordId} input=${job.input.id} type=$type " +
+                "workerMs=${SystemClock.elapsedRealtime() - startedAt} " +
+                "message=${message.orEmpty().replace('\n', ' ')}",
+        )
     }
 
     private fun reap() {
@@ -392,6 +429,13 @@ internal class SecurityAuditDispatcher(
 
     private fun finish(outcome: Outcome) {
         val job = running.remove(outcome.recordId) ?: return
+        if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+            Log.d(
+                "WorldAuditPerfTest",
+                "dispatch.finish record=${job.recordId} input=${job.input.id} outcome=${outcome.javaClass.simpleName} " +
+                    "elapsedMs=${SystemClock.elapsedRealtime() - job.startedAt}",
+            )
+        }
         if (job.pin != null) {
             publish()
             if (outcome is Outcome.CleanupFailed) throw outcome.cause
@@ -809,13 +853,13 @@ internal class SecurityAuditDispatcher(
 
     private sealed interface Outcome {
         val recordId: String
-        val inputId: Long
-        data class PinFinished(override val recordId: String, override val inputId: Long) : Outcome
-        data class Finished(override val recordId: String, override val inputId: Long,
+        val inputId: String
+        data class PinFinished(override val recordId: String, override val inputId: String) : Outcome
+        data class Finished(override val recordId: String, override val inputId: String,
             val result: ConnectionAttemptResult, val duration: Long, val errorMessage: String? = null,
             val rejectionDescription: String? = null, val configurationPrepared: Boolean = false) : Outcome
-        data class Aborted(override val recordId: String, override val inputId: Long) : Outcome
-        data class CleanupFailed(override val recordId: String, override val inputId: Long,
+        data class Aborted(override val recordId: String, override val inputId: String) : Outcome
+        data class CleanupFailed(override val recordId: String, override val inputId: String,
             val cause: ConnectionCleanupException) : Outcome
     }
 
@@ -868,7 +912,7 @@ internal class SecurityAuditDispatcher(
         var mac: String? = null,
         // 排队中的记录尚未提交系统配置；停止它不能清理同 SSID 其他记录正在使用的配置。
         // 工作线程回写、调度线程读取，因此需要 volatile。
-        @field:Volatile var configurationInputId: Long? = null,
+        @field:Volatile var configurationInputId: String? = null,
         @field:Volatile var configurationCleanupAttempted: Boolean = false,
         /** 共享池中当前占领的候选；重试冷却期间保持，独立记录恒为 null。 */
         var heldIndex: Int? = null,

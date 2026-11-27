@@ -536,8 +536,17 @@ open class MainService(
     override fun getWorldScan(world: String, module: Long): ParcelFileDescriptor =
         communication.callFromApp { PagedDataTransport.encode(this.world.scanState(world, module)) }
 
+    override fun getWorldManagedInputs(world: String, module: Long): ParcelFileDescriptor =
+        communication.callFromApp { PagedDataTransport.encodeList(this.world.managedInputStates(world, module)) }
+
+    override fun requestWorldScan(world: String, module: Long): String? =
+        communication.callFromApp { this.world.requestScan(world, module) }
+
     override fun getWorldCapture(world: String, module: Long): ParcelFileDescriptor =
         communication.callFromApp { PagedDataTransport.encode(this.world.captureState(world, module)) }
+
+    override fun getWorldCaptureNonHandshakeBytes(world: String, module: Long): Long =
+        communication.callFromApp { this.world.captureNonHandshakeBytes(world, module) }
 
     override fun getWorldCaptureChanges(world: String, module: Long, session: Long, revision: Long) =
         communication.callFromApp { PagedDataTransport.encode(this.world.captureChanges(world, module, session, revision)) }

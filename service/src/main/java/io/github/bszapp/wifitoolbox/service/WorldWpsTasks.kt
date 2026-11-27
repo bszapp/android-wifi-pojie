@@ -46,10 +46,11 @@ internal data class WorldWpsResult(
 
 /** 供应方只需实现结构化WPS会话；上层不识别供应方日志或传输协议。 */
 internal interface WorldWpsProvider {
-    fun supports(route: ManagedRoute): Boolean
-    fun supportsLocalMac(route: ManagedRoute): Boolean
+    fun supports(module: Long, connectionUuid: String): Boolean
+    fun supportsLocalMac(module: Long, connectionUuid: String): Boolean
     fun open(
-        route: ManagedRoute,
+        module: Long,
+        connectionUuid: String,
         sink: WorldWpsSink,
         onProgress: (WpsHandshakeProgress) -> Unit,
     ): WorldWpsSession
@@ -66,7 +67,7 @@ internal class WpsSettingsChangedException : RuntimeException("WPS运行配置�
 internal class WorldWpsTasks(
     private val androidApi: () -> AndroidApi,
     private val reportError: (String, Throwable) -> Unit,
-    private val routeValid: (module: Long, inputId: Long, route: ManagedRoute) -> Boolean,
+    private val connectionValid: (module: Long, connectionUuid: String) -> Boolean,
     private val providers: List<WorldWpsProvider>,
 ) : AutoCloseable {
     private val executor = Executors.newCachedThreadPool { job ->
@@ -75,23 +76,23 @@ internal class WorldWpsTasks(
     private val lock = Any()
     private val active = mutableMapOf<Long, Active>()
 
-    private fun provider(route: ManagedRoute): WorldWpsProvider =
-        providers.firstOrNull { it.supports(route) } ?: error("当前控制后端未提供WPS能力")
+    private fun provider(module: Long, connectionUuid: String): WorldWpsProvider =
+        providers.firstOrNull { it.supports(module, connectionUuid) } ?: error("当前控制后端未提供WPS能力")
 
-    fun supports(route: ManagedRoute) = providers.any { it.supports(route) }
-    fun diagnostic(route: ManagedRoute): String = providers.joinToString(prefix = "[", postfix = "]") { provider ->
-        val result = runCatching { provider.supports(route) }
+    fun supports(module: Long, connectionUuid: String) = providers.any { it.supports(module, connectionUuid) }
+    fun diagnostic(module: Long, connectionUuid: String): String = providers.joinToString(prefix = "[", postfix = "]") { provider ->
+        val result = runCatching { provider.supports(module, connectionUuid) }
         provider.javaClass.simpleName + "=" + result.fold(
             onSuccess = { it.toString() },
             onFailure = { "error:${it.javaClass.simpleName}:${it.message}" },
         )
     }
-    fun supportsLocalMac(route: ManagedRoute) = provider(route).supportsLocalMac(route)
+    fun supportsLocalMac(module: Long, connectionUuid: String) =
+        provider(module, connectionUuid).supportsLocalMac(module, connectionUuid)
 
     private class Active(
         val module: Long,
-        val inputId: Long,
-        val route: ManagedRoute,
+        val connectionUuid: String,
         val taskId: Long,
         val inputName: String,
         val input: WorldWpsStart,
@@ -131,7 +132,7 @@ internal class WorldWpsTasks(
 
     fun start(
         module: Long,
-        route: ManagedRoute,
+        connectionUuid: String,
         input: WorldWpsStart,
         scanResults: List<WorldNetwork>,
         store: WorldModuleTasks,
@@ -139,7 +140,7 @@ internal class WorldWpsTasks(
         require(input.action == WorldAction.WPS_PIN || input.action == WorldAction.WPS_PBC) { "无效的WPS任务类型" }
         val localMac = input.localMac.trim()
         if (localMac.isNotEmpty()) {
-            require(supportsLocalMac(route)) { "当前WPS控制后端不支持设置本机MAC" }
+            require(supportsLocalMac(module, connectionUuid)) { "当前WPS控制后端不支持设置本机MAC" }
             require(localMac.matches(Regex("(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")) &&
                 localMac != "00:00:00:00:00:00" && localMac.take(2).toInt(16) and 1 == 0) {
                 "本机MAC必须为有效的单播地址"
@@ -153,11 +154,11 @@ internal class WorldWpsTasks(
                 .maxByOrNull { if (it.level == 0) Int.MIN_VALUE else it.level }?.bssid
                 ?: error("当前SCAN输入没有同名且带WPS广播的接入点")
         } else ""
-        val selectedProvider = provider(route)
+        val selectedProvider = provider(module, connectionUuid)
         val title = if (input.action == WorldAction.WPS_PIN) "WPS PIN" else "WPS-PBC"
         val initial = "任务已创建：type=" + if (input.action == WorldAction.WPS_PIN) "WpsPin" else "WpsPbc"
         val initialState = WorldWpsState(
-            inputName = route.name,
+            inputName = "MANAGED输入",
             ssid = normalized.ssid,
             pin = normalized.pin,
             targetMac = targetMac,
@@ -169,7 +170,7 @@ internal class WorldWpsTasks(
         )
         store.begin(WorldTaskSlot.WPS, normalized.action, title,
             listOf(normalized.ssid, targetMac).filter(String::isNotBlank).joinToString("，"), initialState, initial)
-        val task = Active(module, normalized.managedInputId, route, store.currentId(), route.name, normalized, targetMac, store)
+        val task = Active(module, connectionUuid, store.currentId(), "MANAGED输入", normalized, targetMac, store)
         synchronized(lock) {
             check(active[module] == null) { "当前网络连接模块已有WPS任务" }
             active[module] = task
@@ -237,7 +238,7 @@ internal class WorldWpsTasks(
         val context = object : WorldWpsSink {
             override fun ensureRunning() {
                 if (task.stop.get() || Thread.currentThread().isInterrupted) throw InterruptedException("任务已收到停止请求")
-                check(routeValid(task.module, task.inputId, task.route)) { "WPS控制输入已变更" }
+                check(connectionValid(task.module, task.connectionUuid)) { "WPS控制输入已变更" }
             }
 
             override fun log(text: String) {
@@ -246,7 +247,7 @@ internal class WorldWpsTasks(
             override fun logAuditResult(text: String) = log(text)
         }
         try {
-            provider.open(task.route, context) progress@{ progress ->
+            provider.open(task.module, task.connectionUuid, context) progress@{ progress ->
                 if (!owns(task)) return@progress
                 synchronized(task.values) { task.handshake = progress }
                 task.store.updateWps(WorldTaskSlot.WPS, task.state())

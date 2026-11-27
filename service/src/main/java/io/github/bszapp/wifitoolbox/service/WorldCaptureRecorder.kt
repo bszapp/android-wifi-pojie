@@ -160,6 +160,7 @@ internal class WorldCaptureRecorder(
         analyzer.communicationDetail(session, bssid, mac, record, cursor, channel)
 
     fun accessPoints() = analyzer.worldAccessPoints()
+    fun nonHandshakeBytes() = analyzer.statisticsHeader().nonHandshakeBytes
     private fun parts(): List<File> {
         val tail = output.canonicalFile
         return analyzer.worldCaptureFiles().map { it.canonicalFile }.distinct().filter { it != tail } + tail

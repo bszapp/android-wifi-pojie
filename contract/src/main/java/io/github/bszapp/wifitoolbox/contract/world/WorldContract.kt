@@ -96,14 +96,6 @@ data class WorldManagedInputState(
     val inputIndex: Int,
     val name: String,
     val available: Boolean,
-    val connectedName: String? = null,
-    val connectedId: Int? = null,
-    val connectionState: String? = null,
-    val controls: Set<WorldAction> = emptySet(),
-    val wifiEnabled: Boolean? = null,
-    val pairingState: String? = null,
-    val failure: String? = null,
-    val ipv4Address: String? = null,
     val link: WorldLinkInfo? = null,
     val supportsWps: Boolean = false,
     val localMacSupported: Boolean = false,
@@ -133,19 +125,6 @@ fun android.net.wifi.WifiInfo.toWorldLinkInfo(): WorldLinkInfo {
 data class WorldScan(
     val results: List<WorldNetwork>,
     val scanning: Boolean,
-    val connectedName: String?,
-    val connectedId: Int?,
-    val connectionState: String? = null,
-    val controls: Set<WorldAction> = emptySet(),
-    val wifiEnabled: Boolean? = null,
-    val pairingState: String? = null,
-    val failure: String? = null,
-    val ipv4Address: String? = null,
-    val link: WorldLinkInfo? = null,
-    val wpsInputName: String? = null,
-    val localMacSupported: Boolean = false,
-    val managedInputs: List<WorldManagedInputState> = emptyList(),
-    val auditManagedSources: List<String> = emptyList(),
 ) : Parcelable
 
 @Parcelize
@@ -178,7 +157,7 @@ data class WorldRecordUpdates(
 ) : Parcelable
 
 enum class WorldAction {
-    SCAN, CONNECT, CONNECT_SAVED, DISCONNECT, WIFI_ON, WIFI_OFF, LOCK, UNLOCK, RECORD, STOP_RECORDING, FORGET, WPS_PBC, WPS_PIN, WPS_CANCEL,
+    SCAN, CONNECT, CONNECT_SAVED, DISCONNECT, LOCK, UNLOCK, RECORD, STOP_RECORDING, FORGET, WPS_PBC, WPS_PIN, WPS_CANCEL,
     CREATE_INTERFACE, DELETE_INTERFACE, INTERFACE_MODE, MONITOR_FREQUENCY, MONITOR_SCAN, MONITOR_HOP, MONITOR_CHANNELS, CONNECT_REPLACE, CLEAR_CAPTURE, CLEAR_NON_HANDSHAKE, INTERRUPT_CLEAR,
     TEST_CONNECTION,
     WPS_CAPTURE_CONTINUOUS, WPS_AUTO_SAVE, WPS_INCOMPLETE_PROTOCOL, WPS_IGNORE_REPEATED,
@@ -198,6 +177,14 @@ interface IWorldController {
     suspend fun moduleTask(worldId: String, moduleId: Long, taskId: Long): WorldTaskState
     suspend fun stopModuleTask(worldId: String, moduleId: Long, taskId: Long)
     suspend fun captureState(worldId: String, moduleId: Long): WorldCaptureState
+    suspend fun captureNonHandshakeBytes(worldId: String, moduleId: Long): Long
+    suspend fun testCaptureHandshake(
+        worldId: String,
+        moduleId: Long,
+        record: io.github.bszapp.wifitoolbox.contract.wifilist.MonitorHandshakeRecord,
+        password: String,
+    ): io.github.bszapp.wifitoolbox.contract.wifilist.MonitorHandshakeTestOutcome
+    suspend fun saveCaptureHc22000(worldId: String, moduleId: Long, content: String, destination: android.net.Uri)
     suspend fun exportCapture(worldId: String, moduleId: Long, destination: android.net.Uri)
     suspend fun exportCaptureSelection(worldId: String, moduleId: Long, bssid: String, device: String,
         handshake: String, disconnection: String, subtypes: List<String>, destination: android.net.Uri)
@@ -221,5 +208,9 @@ interface IWorldController {
     suspend fun changeSavedNetwork(id: Int, patch: io.github.bszapp.wifitoolbox.contract.wifilist.WifiConfigPatch)
     suspend fun forgetSavedNetwork(id: Int)
     suspend fun scanState(worldId: String, moduleId: Long): WorldScan
+    suspend fun managedInputStates(worldId: String, moduleId: Long): List<WorldManagedInputState>
+    suspend fun requestScan(worldId: String, moduleId: Long): String?
+    suspend fun isSystemWifiEnabled(): Boolean
+    suspend fun setSystemWifiEnabled(enabled: Boolean)
     fun auditTasks(worldId: String, moduleId: Long): ITaskController
 }

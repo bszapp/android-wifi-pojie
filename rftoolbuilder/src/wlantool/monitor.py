@@ -12,10 +12,13 @@ import sys
 import threading
 import time
 
+import scan as managed
+
 
 PCAP_GLOBAL_HEADER_SIZE = 24
 PCAP_PACKET_HEADER_SIZE = 16
 MAX_CAPTURED_PACKET_SIZE = 16 * 1024 * 1024
+WIDE_CHANNEL_VERIFY_SECONDS = 0.5
 
 
 def diagnostic(event, **fields):
@@ -216,6 +219,20 @@ class CaptureSession:
         with self.lock:
             return self.process is not None
 
+    def file_size(self):
+        try:
+            return os.path.getsize(self.path)
+        except OSError:
+            return 0
+
+    def wait_for_growth(self, previous_size, timeout):
+        deadline = time.monotonic() + timeout
+        while self.active() and time.monotonic() < deadline:
+            if self.file_size() > previous_size:
+                return True
+            time.sleep(0.02)
+        return self.file_size() > previous_size
+
 
 class MonitorController:
     def __init__(self, interface, pcap, events):
@@ -227,35 +244,67 @@ class MonitorController:
         self.running = True
 
     def set_frequency(self, frequency, width=0, center0=0, center1=0):
-        channel = self.channel_by_frequency.get(frequency)
-        if channel is None:
+        if frequency not in self.channel_by_frequency:
             raise ValueError("所选频率不可用")
-        command = ["iw", "dev", self.interface, "set", "freq", str(frequency)]
-        if width == 0:
-            command.append("HT20")
-        elif width == 1:
-            if not center0 or center0 == frequency:
-                raise ValueError("40MHz频宽缺少中心频率")
-            command.append("HT40+" if center0 > frequency else "HT40-")
-        elif width == 2:
-            command += ["80MHz", str(center0)]
-        elif width == 3:
-            command += ["160MHz", str(center0)]
-        elif width == 4:
-            command += ["80+80MHz", str(center0), str(center1)]
-        elif width == 5:
-            command += ["320MHz", str(center0)]
-        else:
+        if width not in (0, 1, 2, 3, 4, 5):
             raise ValueError("未知监听频宽")
-        subprocess.run(command, check=True)
+        if width in (1, 2, 3, 5) and not center0:
+            raise ValueError("监听频宽缺少中心频率")
+        if width == 4 and (not center0 or not center1):
+            raise ValueError("80+80MHz频宽缺少中心频率")
+        previous_size = self.capture.file_size() if width != 0 and self.capture.active() else None
+        self._set_frequency_nl80211(frequency, width, center0, center1)
+        applied_width = width
+        applied_center0 = center0 or frequency
+        applied_center1 = center1
+        if previous_size is not None and not self.capture.wait_for_growth(
+                previous_size, WIDE_CHANNEL_VERIFY_SECONDS):
+            diagnostic(
+                "channelWidthFallback",
+                frequencyMhz=frequency,
+                requestedChannelWidth=width,
+                requestedCenterFreq0=center0 or frequency,
+                requestedCenterFreq1=center1,
+                reason="驱动确认宽信道后未产生包体",
+            )
+            self._set_frequency_nl80211(frequency, 0, frequency, 0)
+            applied_width = 0
+            applied_center0 = frequency
+            applied_center1 = 0
         self.frequency = frequency
         diagnostic(
             "frequencyChanged",
             frequencyMhz=frequency,
-            channelWidth=width,
-            centerFreq0=center0 or frequency,
-            centerFreq1=center1,
+            requestedChannelWidth=width,
+            channelWidth=applied_width,
+            centerFreq0=applied_center0,
+            centerFreq1=applied_center1,
         )
+
+    def _set_frequency_nl80211(self, frequency, width, center0, center1):
+        scanner = managed.Nl80211Scanner(self.interface)
+        try:
+            attributes = managed.pack_attr(3, struct.pack("=I", scanner.ifindex))
+            attributes += managed.pack_attr(38, struct.pack("=I", frequency))
+            # nl80211的频宽枚举与Android ScanResult枚举不同。
+            if width == 0:
+                attributes += managed.pack_attr(39, struct.pack("=I", 1))
+            else:
+                nl80211_width = {1: 2, 2: 3, 3: 5, 4: 4, 5: 13}[width]
+                attributes += managed.pack_attr(159, struct.pack("=I", nl80211_width))
+                attributes += managed.pack_attr(160, struct.pack("=I", center0 or frequency))
+                if center1:
+                    attributes += managed.pack_attr(161, struct.pack("=I", center1))
+            sequence = scanner._send(
+                scanner.command_socket,
+                scanner.family_id,
+                2,
+                managed.NLM_F_REQUEST | managed.NLM_F_ACK,
+                attributes,
+            )
+            scanner._receive_ack(scanner.command_socket, sequence)
+        finally:
+            scanner.close()
 
     def state(self):
         return {

@@ -1,13 +1,15 @@
 package io.github.bszapp.wifitoolbox.service
 
 import android.util.Log
-import io.github.bszapp.wifitoolbox.contract.world.WorldScan
+import io.github.bszapp.wifitoolbox.contract.world.FlowType
+import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /** 网卡管理器模块持有managed或monitor配方所需的唯一底层资源。 */
 internal class WorldSupplicantPool(
     private val router: WorldRouter,
+    private val flows: WorldFlowManager,
     private val terminals: TerminalManager,
     private val deviceName: () -> String,
 ) : AutoCloseable {
@@ -18,14 +20,12 @@ internal class WorldSupplicantPool(
     internal data class MonitorState(
         val channels: List<io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChannel>,
         val frequency: Int?,
-        val error: String?,
-        val active: Boolean,
     )
 
     private data class ManagedSession(
         val input: ManagerInput,
         val controller: ManagedCardSession,
-        var state: WorldScan? = null,
+        var state: ManagedState? = null,
     )
 
     private data class MonitorSession(
@@ -72,12 +72,28 @@ internal class WorldSupplicantPool(
     }
 
     fun detachInvalid() = synchronized(lock) {
-        val inputs = router.managerInputs()
+        val inputs = managerInputs()
+        // 拓扑或接口条件已经发生变化，允许重新判断此前确定性的接管失败。
+        errors.clear()
         managedSessions.keys.toList().forEach { id ->
-            if (inputs[id] != managedSessions[id]?.input || inputs[id]?.mode != 2) disposeManaged(id)
+            val session = managedSessions[id] ?: return@forEach
+            if (inputs[id] != session.input || inputs[id]?.mode != 2) {
+                disposeManaged(id)
+                errors.remove(id)
+            } else if (!session.controller.isRunning()) {
+                disposeManaged(id)
+                errors.remove(id)
+            }
         }
         monitorSessions.keys.toList().forEach { id ->
-            if (inputs[id] != monitorSessions[id]?.input || inputs[id]?.mode != 6) disposeMonitor(id)
+            val session = monitorSessions[id] ?: return@forEach
+            if (inputs[id] != session.input || inputs[id]?.mode != 6) {
+                disposeMonitor(id)
+                errors.remove(id)
+            } else if (!session.source.isRunning()) {
+                disposeMonitor(id)
+                errors.remove(id)
+            }
         }
         publish()
     }
@@ -86,25 +102,49 @@ internal class WorldSupplicantPool(
         val refresh = mutableListOf<Pair<Long, ManagedSession>>()
         synchronized(lock) {
             if (!available) return
-            val inputs = router.managerInputs()
+            val inputs = managerInputs()
             managedSessions.keys.toList().forEach { id ->
-                if (inputs[id] != managedSessions[id]?.input || inputs[id]?.mode != 2) disposeManaged(id)
+                val session = managedSessions[id] ?: return@forEach
+                if (inputs[id] != session.input || inputs[id]?.mode != 2) {
+                    disposeManaged(id)
+                    errors.remove(id)
+                } else if (!session.controller.isRunning()) {
+                    disposeManaged(id)
+                    errors.remove(id)
+                }
             }
             monitorSessions.keys.toList().forEach { id ->
-                if (inputs[id] != monitorSessions[id]?.input || inputs[id]?.mode != 6) disposeMonitor(id)
+                val session = monitorSessions[id] ?: return@forEach
+                if (inputs[id] != session.input || inputs[id]?.mode != 6) {
+                    disposeMonitor(id)
+                    errors.remove(id)
+                } else if (!session.source.isRunning()) {
+                    disposeMonitor(id)
+                    errors.remove(id)
+                }
             }
             for ((id, input) in inputs) {
+                if (id in errors) continue
                 if (input.mode == 2 && managedSessions[id] == null) {
+                    val controller = ManagedCardSession(terminals, input.name, deviceName)
                     try {
-                        val controller = ManagedCardSession(terminals, input.name, deviceName)
                         controller.start()
                         managedSessions[id] = ManagedSession(input, controller)
                         errors.remove(id)
                     } catch (error: Throwable) {
-                        errors[id] = error.message ?: "网卡管理会话启动失败"
+                        runCatching { controller.close() }
+                        recordTakeoverFailure(id, error)
                     }
                 } else if (input.mode == 6 && monitorSessions[id] == null) {
-                    monitorSessions[id] = MonitorSession(input, WorldMonitorSource(terminals, input.name))
+                    val source = WorldMonitorSource(terminals, input.name)
+                    try {
+                        source.initialize()
+                        monitorSessions[id] = MonitorSession(input, source)
+                        errors.remove(id)
+                    } catch (error: Throwable) {
+                        runCatching { source.close() }
+                        recordTakeoverFailure(id, error)
+                    }
                 }
             }
             refresh += managedSessions.map { it.key to it.value }
@@ -120,24 +160,56 @@ internal class WorldSupplicantPool(
                     }
                 } }
                 .onFailure { error -> synchronized(lock) {
-                    if (managedSessions[id] === session) errors[id] = error.message ?: "读取网卡状态失败"
+                    if (managedSessions[id] === session) {
+                        disposeManaged(id)
+                        recordTakeoverFailure(id, error)
+                    }
                     publish()
                 } }
         }
     }
 
     private fun publish() {
-        val ready = managedSessions.mapValues { it.value.input } + monitorSessions.mapValues { it.value.input }
+        val ready = managedSessions.filter { (id, session) ->
+            id !in errors && session.controller.isRunning()
+        }.mapValues { it.value.input } + monitorSessions.filter { (id, session) ->
+            id !in errors && session.source.isRunning()
+        }.mapValues { it.value.input }
         router.managerState(if (available) ready else emptyMap(), errors.toMap())
     }
 
-    fun state(id: Long): WorldScan? = synchronized(lock) { managedSessions[id]?.state }
+    private fun managerInputs(): Map<Long, ManagerInput> {
+        val interfaces = runCatching { WirelessInterfaceNetlink.worldInterfaces() }.getOrDefault(emptyMap())
+        return router.moduleIds(ModuleKind.CARD_MANAGER).mapNotNull { module ->
+            val connectionUuid = flows.inputUuids(router.id, module, FlowType.INTERFACE).singleOrNull()
+                ?: return@mapNotNull null
+            val name = flows.interfaceFlow(router.id, module, connectionUuid).interfaceName
+            val mode = interfaces[name]?.mode ?: return@mapNotNull null
+            if (mode == 2 || mode == 6) module to ManagerInput(name, mode) else null
+        }.toMap()
+    }
+
+    fun state(id: Long): ManagedState? = synchronized(lock) { managedSessions[id]?.state }
 
     fun execute(id: Long, request: ManagedRequest, sink: ManagedEventSink): ManagedResult {
         val session = synchronized(lock) {
             requireNotNull(managedSessions[id]) { "网卡管理器尚未进入managed配方" }
         }
-        val result = session.controller.execute(request, sink)
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        val result = try {
+            session.controller.execute(request, sink)
+        } catch (error: Throwable) {
+            synchronized(lock) {
+                if (managedSessions[id] === session &&
+                    (!session.controller.isRunning() || invalidatesControllerSession(error))) {
+                    disposeManaged(id)
+                    errors.remove(id)
+                    publish()
+                }
+            }
+            throw error
+        }
+        val requestFinishedAt = android.os.SystemClock.elapsedRealtime()
         val refreshed = when (result) {
             is ManagedResult.State -> result.value
             is ManagedResult.Connection -> if (result.outcome == ManagedConnectionOutcome.SUCCESS) runCatching {
@@ -148,11 +220,24 @@ internal class WorldSupplicantPool(
             }.getOrNull()
             is ManagedResult.Wps -> null
         }
+        val refreshFinishedAt = android.os.SystemClock.elapsedRealtime()
         synchronized(lock) {
             if (managedSessions[id] === session && refreshed != null) {
                 session.state = refreshed
                 publish()
+            } else if (managedSessions[id] === session && !session.controller.isRunning()) {
+                disposeManaged(id)
+                errors.remove(id)
+                publish()
             }
+        }
+        if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
+            Log.d(
+                "WorldAuditPerfTest",
+                "pool.end endpoint=$id request=${request.javaClass.simpleName} " +
+                    "requestMs=${requestFinishedAt - startedAt} refreshMs=${refreshFinishedAt - requestFinishedAt} " +
+                    "totalMs=${refreshFinishedAt - startedAt}",
+            )
         }
         return result
     }
@@ -190,7 +275,8 @@ internal class WorldSupplicantPool(
                 synchronized(lock) {
                     val session = monitorSessions[id]
                     if (session?.source === source) {
-                        errors[id] = error.message ?: "monitor数据流读取失败"
+                        disposeMonitor(id)
+                        recordTakeoverFailure(id, error)
                         publish()
                     }
                 }
@@ -207,42 +293,116 @@ internal class WorldSupplicantPool(
                 errors.remove(id)
             } catch (failure: Throwable) {
                 session.observers.remove(sink)
+                if (!session.source.isRunning() || invalidatesControllerSession(failure)) {
+                    disposeMonitor(id)
+                    errors.remove(id)
+                    publish()
+                }
                 throw failure
             }
         }
         AutoCloseable {
             synchronized(lock) {
                 val current = monitorSessions[id] ?: return@synchronized
-                if (current.observers.size == 1 && sink in current.observers) {
-                    current.source.setReceiving(false)
-                    current.source.drain { header, bytes, offset, length ->
-                        current.observers.forEach { it.frame(header, bytes, offset, length) }
+                try {
+                    if (current.observers.size == 1 && sink in current.observers) {
+                        current.source.setReceiving(false)
+                        current.source.drain { header, bytes, offset, length ->
+                            current.observers.forEach { it.frame(header, bytes, offset, length) }
+                        }
                     }
+                } catch (failure: Throwable) {
+                    if (!current.source.isRunning() || invalidatesControllerSession(failure)) {
+                        disposeMonitor(id)
+                        errors.remove(id)
+                        publish()
+                    }
+                    throw failure
+                } finally {
+                    current.observers.remove(sink)
                 }
-                current.observers.remove(sink)
             }
         }
     }
 
     fun initializeMonitor(id: Long): MonitorState = synchronized(lock) {
         val session = requireNotNull(monitorSessions[id]) { "网卡控制器尚未进入monitor配方" }
-        session.source.initialize()
-        monitorState(id)
+        try {
+            session.source.initialize()
+            monitorState(id)
+        } catch (failure: Throwable) {
+            if (!session.source.isRunning() || invalidatesControllerSession(failure)) {
+                disposeMonitor(id)
+                errors.remove(id)
+                publish()
+            }
+            throw failure
+        }
     }
 
     fun setMonitorFrequency(id: Long, frequency: Int, layout: ChannelLayout) = synchronized(lock) {
         val session = requireNotNull(monitorSessions[id]) { "网卡控制器尚未进入monitor配方" }
         require(layout.frequency == frequency) { "监听信道参数不一致" }
-        session.source.setFrequency(frequency, layout.width, layout.center0, layout.center1)
-        errors.remove(id)
+        try {
+            session.source.setFrequency(frequency, layout.width, layout.center0, layout.center1)
+            errors.remove(id)
+        } catch (failure: Throwable) {
+            if (!session.source.isRunning() || invalidatesControllerSession(failure)) {
+                disposeMonitor(id)
+                errors.remove(id)
+                publish()
+            }
+            throw failure
+        }
     }
 
     fun monitorState(id: Long): MonitorState = synchronized(lock) {
         val session = requireNotNull(monitorSessions[id]) { "网卡控制器尚未进入monitor配方" }
-        val state = session.source.state()
-        MonitorState(
-            state.channels, state.frequency, errors[id] ?: state.error, session.observers.isNotEmpty(),
-        )
+        try {
+            val state = session.source.state()
+            MonitorState(state.channels, state.frequency)
+        } catch (failure: Throwable) {
+            if (!session.source.isRunning() || invalidatesControllerSession(failure)) {
+                disposeMonitor(id)
+                errors.remove(id)
+                publish()
+            }
+            throw failure
+        }
+    }
+
+    /** 只保留无需重复尝试即可确定的接管失败；普通运行失败等待下一轮重建。 */
+    private fun recordTakeoverFailure(id: Long, failure: Throwable) {
+        val chain = generateSequence(failure) { it.cause }.toList()
+        val message = chain.firstNotNullOfOrNull { it.message?.takeIf(String::isNotBlank) }
+            ?: failure.javaClass.simpleName
+        val details = chain.mapNotNull { it.message }.joinToString("\n")
+        val permanent = chain.any { it is SecurityException || it is UnsupportedOperationException } ||
+            listOf(
+                "Operation not supported",
+                "Not supported",
+                "Operation not permitted",
+                "Permission denied",
+                "不支持",
+                "权限",
+                "要求Root工作模式",
+                "无法接管",
+            ).any { marker -> details.contains(marker, ignoreCase = true) }
+        if (permanent) errors[id] = message else errors.remove(id)
+    }
+
+    private fun invalidatesControllerSession(failure: Throwable): Boolean {
+        val details = generateSequence(failure) { it.cause }
+            .mapNotNull(Throwable::message)
+            .joinToString("\n")
+        return listOf(
+            "Network is down",
+            "No such device",
+            "Device not found",
+            "接口已消失",
+            "无线接口",
+            "网卡模式",
+        ).any { marker -> details.contains(marker, ignoreCase = true) }
     }
 
     override fun close() {

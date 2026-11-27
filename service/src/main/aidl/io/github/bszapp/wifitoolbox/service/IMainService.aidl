@@ -142,8 +142,11 @@ interface IMainService {
     @nullable ParcelFileDescriptor getWorldSnapshot(String knownWorld, long revision);
     void editWorld(String world, int operation, long first, int firstPort, long second, int secondPort);
     void worldAction(String world, long module, int action, String argument, String value);
+    @nullable String requestWorldScan(String world, long module);
     ParcelFileDescriptor getWorldScan(String world, long module);
+    ParcelFileDescriptor getWorldManagedInputs(String world, long module);
     ParcelFileDescriptor getWorldCapture(String world, long module);
+    long getWorldCaptureNonHandshakeBytes(String world, long module);
     ParcelFileDescriptor exportWorldCapture(String world, long module);
     ParcelFileDescriptor exportWorldCaptureRecord(String world, long module, String bssid, String device, String handshake, String disconnection, in String[] subtypes);
     ParcelFileDescriptor getWorldCaptureRecords(String world, long module, long session, in long[] ranges, String filter);

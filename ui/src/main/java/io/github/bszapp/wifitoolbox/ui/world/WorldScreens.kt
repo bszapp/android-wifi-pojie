@@ -2,6 +2,7 @@ package io.github.bszapp.wifitoolbox.ui.world
 
 import io.github.bszapp.wifitoolbox.contract.wifilist.createScanResultCompat
 import io.github.bszapp.wifitoolbox.contract.wifilist.supportsWps
+import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorHandshakeTestOutcome
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.ConnectWifiTaskSheet
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.ConnectWifiSheetSubmission
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.ConnectWifiSheetContent
@@ -94,12 +95,17 @@ import io.github.bszapp.wifitoolbox.contract.world.WorldNetwork
 import io.github.bszapp.wifitoolbox.contract.world.WorldScan
 import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.RadioButton
 import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.SnackbarDuration
+import top.yukonga.miuix.kmp.basic.SnackbarHostState
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
@@ -337,7 +343,7 @@ private fun WorldAuditPanel(
     suspend fun readState() {
         scan = controller.scanState(world.worldId, module.id)
         scanResults.value = scan?.results.orEmpty().map(WorldNetwork::asScanResult)
-        managedSources.value = scan?.auditManagedSources.orEmpty()
+        managedSources.value = controller.managedInputStates(world.worldId, module.id).map { it.name }
         savedNetworks.value = SavedWifiList(controller.savedNetworks().mapNotNull { it.configuration })
         error = null
     }
@@ -352,9 +358,10 @@ private fun WorldAuditPanel(
         }
     }
 
-    fun refresh() = commands.run {
-        controller.action(world.worldId, module.id, WorldAction.SCAN)
+    fun refresh() = commands.runScan {
+        val failure = controller.requestScan(world.worldId, module.id)
         readState()
+        failure
     }
 
     val actions = remember(model, taskController, controller, world.worldId, module.id) {
@@ -420,7 +427,7 @@ private fun WorldAuditPanel(
                 Icon(Icons.Rounded.Tune, "编辑检测运行行为", tint = MiuixTheme.colorScheme.onPrimary)
             }
         }
-    }) { modifier, padding ->
+    }, snackbarHostState = commands.snackbarHostState) { modifier, padding ->
         WifiListContent(
             state = WifiListPageState(
                 wifiState = WifiState.Underlying(UnderlyingScanData(scanResults.value,
@@ -474,17 +481,28 @@ private fun WorldFunctionPanel(
     val hasScan = module.recipe != null
     val canConnect = hasScan && module.recipe == WorldRecipe.CONNECT
     var scan by remember { mutableStateOf<WorldScan?>(null) }
+    var managedInputs by remember { mutableStateOf(emptyList<WorldManagedInputState>()) }
+    var systemWifiEnabled by remember { mutableStateOf<Boolean?>(null) }
     var scanError by remember { mutableStateOf<String?>(null) }
     val taskPanel = rememberModuleTasks(controller, world.worldId, module.id, active)
     var form by remember { mutableStateOf<ConnectWifiSheetContent?>(null) }
     var localMac by remember(form) { mutableStateOf("") }
     var deviceName by remember(form) { mutableStateOf("") }
-    val controls = scan?.controls.orEmpty()
-    val managedInputs = scan?.managedInputs.orEmpty()
-    val connectionInputs = managedInputs.filter {
-        it.available && (WorldAction.CONNECT in it.controls || WorldAction.CONNECT_SAVED in it.controls)
-    }
+    val connectionInputs = managedInputs.filter { it.available }
     val wpsInputs = managedInputs.filter { it.available && it.supportsWps }
+    val controls = buildSet {
+        if (connectionInputs.isNotEmpty()) {
+            add(WorldAction.CONNECT)
+            add(WorldAction.CONNECT_REPLACE)
+            add(WorldAction.CONNECT_SAVED)
+            add(WorldAction.DISCONNECT)
+        }
+        if (wpsInputs.isNotEmpty()) {
+            add(WorldAction.WPS_PIN)
+            add(WorldAction.WPS_PBC)
+            add(WorldAction.WPS_CANCEL)
+        }
+    }
     val canWps = module.kind == ModuleKind.CONNECTION && module.recipe == WorldRecipe.CONNECT &&
         wpsInputs.isNotEmpty()
     var selectedConnectionInputId by remember(module.id) { mutableStateOf<Long?>(null) }
@@ -530,29 +548,43 @@ private fun WorldFunctionPanel(
     }
     fun reloadSaved() = commands.run { saved = controller.savedNetworks(); manageSaved = true }
 
+    suspend fun readRoutedState() {
+        scan = controller.scanState(world.worldId, module.id)
+        managedInputs = controller.managedInputStates(world.worldId, module.id)
+    }
+
     LaunchedEffect(world.worldId, module.id, inputs, active) {
         scanError = null
         if (!active) return@LaunchedEffect
         while (true) {
             try {
-                scan = controller.scanState(world.worldId, module.id)
+                readRoutedState()
                 scanError = null
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 scanError = failure.message ?: "读取模块状态失败"
             }
+            if (module.kind == ModuleKind.CONNECTION) {
+                runCatching { controller.isSystemWifiEnabled() }
+                    .onSuccess { systemWifiEnabled = it }
+            }
             delay(850)
         }
     }
     fun action(command: WorldAction, arg: String = "", value: String = "") = commands.run {
         controller.action(world.worldId, module.id, command, arg, value)
-        scan = controller.scanState(world.worldId, module.id)
+        readRoutedState()
+    }
+    fun changeSystemWifi(enabled: Boolean) = commands.run {
+        controller.setSystemWifiEnabled(enabled)
+        systemWifiEnabled = controller.isSystemWifiEnabled()
+        readRoutedState()
     }
     fun wpsOption(command: WorldAction, enabled: Boolean) = commands.runTaskCommand {
         controller.action(world.worldId, module.id, command, "", enabled.toString())
         taskPanel.refresh()
-        scan = controller.scanState(world.worldId, module.id)
+        readRoutedState()
     }
     suspend fun start(input: WorldConnectionStart) {
         val previousForm = form
@@ -605,17 +637,17 @@ private fun WorldFunctionPanel(
     fun chooseConnectionInput(ssid: String, append: Boolean = false) {
         val normalized = ssid.removeSurrounding("\"")
         val candidates = if (append) connectionInputs.filter {
-            it.connectedName?.removeSurrounding("\"") != normalized
+            it.link?.ssid?.removeSurrounding("\"") != normalized
         } else connectionInputs
-        selectedConnectionInputId = candidates.firstOrNull { it.connectedName.isNullOrBlank() }?.inputId
-            ?: candidates.firstOrNull { it.connectedName?.removeSurrounding("\"") != normalized }?.inputId
+        selectedConnectionInputId = candidates.firstOrNull { it.link?.ssid.isNullOrBlank() }?.inputId
+            ?: candidates.firstOrNull { it.link?.ssid?.removeSurrounding("\"") != normalized }?.inputId
             ?: candidates.firstOrNull()?.inputId
     }
     fun submit(input: WorldConnectionStart) = commands.run {
         val selected = connectionInputs.firstOrNull { it.inputId == input.managedInputId }
             ?: error("请选择可用的MANAGED输入")
         if (input.action in setOf(WorldAction.TEST_CONNECTION, WorldAction.CONNECT) &&
-            WorldAction.CONNECT_REPLACE in selected.controls && controller.savedNetworks().any { it.name == input.ssid }) {
+            controller.savedNetworks().any { it.name == input.ssid }) {
             replacement = input
             form = null
         } else start(input)
@@ -631,19 +663,19 @@ private fun WorldFunctionPanel(
         }
     }
     val results = scan?.results.orEmpty().takeIf { hasScan }.orEmpty()
-    val connectedInputs = managedInputs.filter { !it.connectedName.isNullOrBlank() }.takeIf { canConnect }.orEmpty()
-    val connectedNames = connectedInputs.map { it.connectedName.orEmpty().removeSurrounding("\"") }.toSet()
+    val connectedInputs = managedInputs.filter { !it.link?.ssid.isNullOrBlank() }.takeIf { canConnect }.orEmpty()
+    val connectedNames = connectedInputs.map { it.link?.ssid.orEmpty().removeSurrounding("\"") }.toSet()
     val groups = remember(results, saved, connectedInputs) {
         val configurations = saved.mapNotNull { it.configuration }
         val rows = MergedWifiGroup.buildFrom(results.map(WorldNetwork::asScanResult), configurations, null)
         val visible = rows.map { group ->
             val connection = connectedInputs.firstOrNull {
-                it.connectedName?.removeSurrounding("\"") == group.ssid
+                it.link?.ssid?.removeSurrounding("\"") == group.ssid
             }
             group.copy(connectedByModule = connection != null, routedLink = connection?.link)
         }.toMutableList()
-        connectedInputs.distinctBy { it.connectedName?.removeSurrounding("\"") }.forEach { connection ->
-            val connectedName = connection.connectedName.orEmpty().removeSurrounding("\"")
+        connectedInputs.distinctBy { it.link?.ssid?.removeSurrounding("\"") }.forEach { connection ->
+            val connectedName = connection.link?.ssid.orEmpty().removeSurrounding("\"")
             if (connectedName.isNotEmpty() && rows.none { it.ssid == connectedName }) {
                 visible.add(MergedWifiGroup(connectedName, emptyList(),
                     saved.filter { it.name == connectedName }.mapNotNull { it.configuration },
@@ -668,7 +700,11 @@ private fun WorldFunctionPanel(
     var connectionDetails by remember { mutableStateOf(false) }
     val refresh: () -> Unit = {
         if (hasScan && !commands.busy) {
-            if (module.kind == ModuleKind.CONNECTION || module.kind == ModuleKind.AUDIT) action(WorldAction.SCAN)
+            if (module.kind == ModuleKind.CONNECTION || module.kind == ModuleKind.AUDIT) commands.runScan {
+                val failure = controller.requestScan(world.worldId, module.id)
+                readRoutedState()
+                failure
+            }
             else commands.run { scan = controller.scanState(world.worldId, module.id) }
         }
     }
@@ -680,12 +716,10 @@ private fun WorldFunctionPanel(
                 if (canConnect) {
                     add(ListPageMenuOption("manual", "手动连接网络") { manual = true })
                     add(ListPageMenuOption("state", "连接状态") { connectionDetails = true })
-                    if (WorldAction.WIFI_ON in scan?.controls.orEmpty()) {
-                        val enabled = scan?.wifiEnabled == true
-                        add(ListPageMenuOption("wifi", if (enabled) "关闭WiFi" else "开启WiFi") {
-                            action(if (enabled) WorldAction.WIFI_OFF else WorldAction.WIFI_ON)
-                        })
-                    }
+                    val enabled = systemWifiEnabled == true
+                    add(ListPageMenuOption("wifi", if (enabled) "关闭WiFi" else "开启WiFi") {
+                        changeSystemWifi(!enabled)
+                    })
                     add(ListPageMenuOption("disconnect", "断开全部连接") { action(WorldAction.DISCONNECT) })
                 }
             }
@@ -698,11 +732,12 @@ private fun WorldFunctionPanel(
             }
         }
         WorldToolbarButton(ListToolbarAction.REFRESH, hasScan && !commands.busy && scan?.scanning != true, refresh)
-    }, refreshing = scan?.scanning == true, refresh = refresh) { modifier, padding ->
+    }, refreshing = scan?.scanning == true, refresh = refresh,
+        snackbarHostState = commands.snackbarHostState) { modifier, padding ->
         LazyColumn(modifier, contentPadding = padding, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             moduleTaskItems(taskPanel)
-            if (canConnect && scan?.wifiEnabled == false) {
-                item { io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiDisabledContent { action(WorldAction.WIFI_ON) } }
+            if (canConnect && systemWifiEnabled == false && connectionInputs.isEmpty()) {
+                item { io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiDisabledContent { changeSystemWifi(true) } }
                 return@LazyColumn
             }
             if (module.status != ModuleStatus.WORKING) item {
@@ -713,7 +748,7 @@ private fun WorldFunctionPanel(
             if (groups.isEmpty()) item { WorldEmptyContent(Modifier.fillParentMaxSize()) }
             items(groups, key = { it.ssid }) { group ->
                 val groupConnections = connectedInputs.filter {
-                    it.connectedName?.removeSurrounding("\"") == group.ssid
+                    it.link?.ssid?.removeSurrounding("\"") == group.ssid
                 }
                 WifiGroupCard(
                     group = group, assessments = group.networks.mapNotNull { assessments[it.BSSID.lowercase()] },
@@ -729,7 +764,7 @@ private fun WorldFunctionPanel(
                         }
                     },
                     onAppendConnection = connectionInputs.firstOrNull {
-                        it.connectedName?.removeSurrounding("\"") != group.ssid
+                        it.link?.ssid?.removeSurrounding("\"") != group.ssid
                     }?.takeIf { group.ssid in connectedNames && taskPanel.rows.isEmpty() }?.let {
                         {
                             chooseConnectionInput(group.ssid, append = true)
@@ -772,12 +807,11 @@ private fun WorldFunctionPanel(
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (managedInputs.isEmpty()) Text("没有可用的MANAGED输入")
             managedInputs.forEach { input ->
-                val connected = !input.connectedName.isNullOrBlank()
+                val connected = !input.link?.ssid.isNullOrBlank()
                 val summary = buildList {
-                    add(if (input.available) input.connectionState ?: if (connected) "已连接" else "未连接" else "当前不可用")
-                    input.connectedName?.takeIf(String::isNotBlank)?.let { add("网络:" + it.removeSurrounding("\"")) }
-                    input.ipv4Address?.takeIf(String::isNotBlank)?.let { add("IP:" + it) }
-                    input.failure?.takeIf(String::isNotBlank)?.let { add("异常:" + it) }
+                    add(if (input.available) input.link?.state ?: if (connected) "已连接" else "未连接" else "当前不可用")
+                    input.link?.ssid?.takeIf(String::isNotBlank)?.let { add("网络:" + it.removeSurrounding("\"")) }
+                    input.link?.ipv4?.takeIf(String::isNotBlank)?.let { add("IP:" + it) }
                 }.joinToString("\n")
                 Card(Modifier.fillMaxWidth()) {
                     BasicComponent(title = input.displayName(), summary = summary,
@@ -792,7 +826,7 @@ private fun WorldFunctionPanel(
     detail?.let { group ->
         val currentGroup = groups.find { it.ssid == group.ssid } ?: group
         val groupConnections = connectedInputs.filter {
-            it.connectedName?.removeSurrounding("\"") == currentGroup.ssid
+            it.link?.ssid?.removeSurrounding("\"") == currentGroup.ssid
         }
         WifiDetailSheet(
             show = detailOpen,
@@ -854,7 +888,7 @@ private fun WorldFunctionPanel(
                     RoutedDeviceName(deviceName) { deviceName = it }
                 }
             }) else null,
-            routedSavesOnConnect = selectedConnectionInput?.let { WorldAction.CONNECT_REPLACE in it.controls },
+            routedSavesOnConnect = selectedConnectionInput != null,
             onSubmit = { submission ->
                 val sourceId = selectedConnectionInputId
                 val mac = if (selectedConnectionInput?.localMacSupported == true) localMac.trim() else ""
@@ -951,7 +985,7 @@ private fun WorldFunctionPanel(
             if (saved.isEmpty()) item { WorldEmptyContent(Modifier.fillParentMaxSize()) }
             items(saved, key = { it.id }) { entry ->
                 val options = buildList {
-                    if (canConnect && WorldAction.CONNECT_SAVED in scan?.controls.orEmpty()) {
+                    if (canConnect && WorldAction.CONNECT_SAVED in controls) {
                         add(ListPageMenuOption("connect", "连接") {
                             savedForm(entry.id)
                             manageSaved = false
@@ -1033,17 +1067,37 @@ private fun WorldCapturePanel(
     active: Boolean,
 ) {
     val commands = rememberWorldCommands()
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val taskPanel = rememberModuleTasks(controller, world.worldId, module.id, active)
     var capture by remember { mutableStateOf<WorldCaptureState?>(null) }
+    var nonHandshakeBytes by remember(world.worldId, module.id) { mutableStateOf(0L) }
+    var savedNetworks by remember(world.worldId, module.id) { mutableStateOf(emptyList<WorldSavedNetwork>()) }
+    var riskCatalog by remember { mutableStateOf<WifiDeviceRiskCatalog?>(null) }
+    var handshakeTest by remember(world.worldId, module.id) { mutableStateOf(MonitorHandshakeTestUiState()) }
     var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(context.applicationContext) {
+        riskCatalog = withContext(Dispatchers.IO) { WifiDeviceRiskCatalog(context.assets) }
+    }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.tcpdump.pcap")) { uri ->
         if (uri != null) commands.run { controller.exportCapture(world.worldId, module.id, uri) }
+    }
+    var hc22000Target by rememberSaveable { mutableStateOf<Array<String>?>(null) }
+    val hc22000Saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        val target = hc22000Target
+        hc22000Target = null
+        if (uri != null && target != null) commands.run {
+            controller.saveCaptureHc22000(world.worldId, module.id, target[0], uri)
+        }
     }
     LaunchedEffect(world.worldId, module.id, active) {
         if (!active) return@LaunchedEffect
         while (true) {
             try {
                 capture = controller.captureState(world.worldId, module.id)
+                nonHandshakeBytes = runCatching {
+                    controller.captureNonHandshakeBytes(world.worldId, module.id)
+                }.getOrDefault(0L)
                 error = null
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1051,6 +1105,19 @@ private fun WorldCapturePanel(
                 error = failure.message ?: "读取录制状态失败"
             }
             delay(850)
+        }
+    }
+    LaunchedEffect(world.worldId, module.id, active) {
+        if (!active) return@LaunchedEffect
+        while (true) {
+            try {
+                savedNetworks = controller.savedNetworks()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error = failure.message ?: "读取已保存网络失败"
+            }
+            delay(3000)
         }
     }
     var exportTarget by rememberSaveable { mutableStateOf<Array<String>?>(null) }
@@ -1082,9 +1149,21 @@ private fun WorldCapturePanel(
             capture = controller.captureState(world.worldId, module.id)
         }
     }
-    val groups = remember(current?.networks, current?.accessPoints) {
+    val savedConfigurations = remember(savedNetworks) { savedNetworks.mapNotNull { it.configuration } }
+    val assessments = remember(current?.networks, current?.accessPoints, riskCatalog) {
+        val catalog = riskCatalog
+        if (catalog == null) emptyMap() else buildMap {
+            for (point in current?.accessPoints.orEmpty()) {
+                put(point.bssid.lowercase(), catalog.assess(point.bssid))
+            }
+            for (network in current?.networks.orEmpty()) {
+                put(network.bssid.lowercase(), catalog.assess(network.bssid, network.wps))
+            }
+        }
+    }
+    val groups = remember(current?.networks, current?.accessPoints, savedConfigurations) {
         MergedWifiGroup.buildFrom(current?.networks.orEmpty().map(WorldNetwork::asScanResult),
-            emptyList(), null, current?.accessPoints.orEmpty())
+            savedConfigurations, null, current?.accessPoints.orEmpty())
     }
     var detail by remember { mutableStateOf<MergedWifiGroup?>(null) }
     var detailOpen by remember { mutableStateOf(false) }
@@ -1092,14 +1171,37 @@ private fun WorldCapturePanel(
     val openCommunication: (String, String) -> Unit = { bssid, device ->
         navigator.push(Route.Capture(bssid, device, world.worldId, module.id))
     }
+    fun testHandshake(device: io.github.bszapp.wifitoolbox.contract.wifilist.MonitorDevice, id: String, password: String) {
+        val record = device.handshakes.firstOrNull { it.id == id }
+            ?: return commands.report(IllegalArgumentException("找不到指定的握手记录"))
+        val requestId = UUID.randomUUID().toString()
+        handshakeTest = MonitorHandshakeTestUiState(requestId = requestId)
+        scope.launch {
+            try {
+                val outcome = controller.testCaptureHandshake(world.worldId, module.id, record, password)
+                if (handshakeTest.requestId == requestId) {
+                    handshakeTest = MonitorHandshakeTestUiState(outcome = outcome)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (handshakeTest.requestId == requestId) {
+                    handshakeTest = MonitorHandshakeTestUiState(outcome = MonitorHandshakeTestOutcome.FAILED)
+                }
+                commands.report(failure)
+            }
+        }
+    }
     WorldFeatureLayout(module.title(), bottom, navigation, actions = {
         WorldToolbarButton(ListToolbarAction.CAPTURE, current != null) {
             navigator.push(Route.Capture(world = world.worldId, module = module.id))
         }
         WorldToolbarButton(ListToolbarAction.EXPORT, (current?.bytes ?: 0) > 0) { export.launch("监听-${module.id}.pcap") }
         WorldToolbarMenu(ListToolbarAction.CLEAR.icon, "清理抓取数据", listOf(
-            ListPageMenuOption("all", "清空录制", enabled = (current?.bytes ?: 0) > 0) { confirmClear = WorldAction.CLEAR_CAPTURE },
-            ListPageMenuOption("keep", "清空非握手数据", enabled = (current?.bytes ?: 0) > 0) { confirmClear = WorldAction.CLEAR_NON_HANDSHAKE },
+            ListPageMenuOption("all", "清空抓取数据（${formatMonitorByteCount(current?.bytes ?: 0L)}）",
+                enabled = (current?.bytes ?: 0) > 0) { confirmClear = WorldAction.CLEAR_CAPTURE },
+            ListPageMenuOption("keep", "仅清空非握手数据（${formatMonitorByteCount(nonHandshakeBytes)}）",
+                enabled = (current?.bytes ?: 0) > 0) { confirmClear = WorldAction.CLEAR_NON_HANDSHAKE },
         ))
         WorldToolbarButton(ListToolbarAction.REFRESH, sources.isNotEmpty() && !commands.busy, refresh)
     }, refreshing = current?.scanning == true, refresh = refresh, floating = {
@@ -1135,7 +1237,7 @@ private fun WorldCapturePanel(
             if (groups.isEmpty()) item { WorldEmptyContent(Modifier.fillParentMaxSize()) }
             items(groups, key = { it.ssid }) { group ->
                 val networks = current?.accessPoints.orEmpty().filter { ap -> group.networks.any { it.BSSID.equals(ap.bssid, true) } }
-                WifiGroupCard(group, assessments = emptyList(),
+                WifiGroupCard(group, assessments = group.networks.mapNotNull { assessments[it.BSSID?.lowercase()] },
                     handshakeDeviceCount = networks.sumOf { ap -> ap.devices.count { it.handshakes.isNotEmpty() } },
                     discoveredHiddenNameCount = networks.count { group.ssid.isEmpty() && !it.ssid.isNullOrBlank() },
                     monitorMode = true, onClick = { detail = group; detailOpen = true }, onConnect = {})
@@ -1144,13 +1246,17 @@ private fun WorldCapturePanel(
     }
     detail?.let { initial ->
         val group = groups.firstOrNull { it.ssid == initial.ssid } ?: initial
-        WifiDetailSheet(show = detailOpen, group = group, onDismiss = { detailOpen = false }, onDismissFinished = { detail = null },
+        WifiDetailSheet(show = detailOpen, group = group, deviceAssessments = assessments,
+            onDismiss = { detailOpen = false }, onDismissFinished = { detail = null },
             capturedAccessPoints = current?.accessPoints.orEmpty().filter { ap -> group.networks.any { it.BSSID.equals(ap.bssid, true) } },
             onOpenCommunication = openCommunication, deviceDetailContent = { ap, device ->
-                MonitorDeviceDetailSheet(ap, device, savedNetworks = emptyList(), handshakeTest = MonitorHandshakeTestUiState(),
-                    onClearHandshakeTestResult = {}, onDismiss = { detailOpen = false },
-                    onExport = { exportFrames(ap.bssid, device.mac, subtypes = it) }, onTestHandshake = null,
-                    onExportHandshake = { exportFrames(ap.bssid, device.mac, handshake = it) }, onSaveHc22000 = { _, _ -> },
+                MonitorDeviceDetailSheet(ap, device, savedNetworks = savedConfigurations, handshakeTest = handshakeTest,
+                    onClearHandshakeTestResult = { handshakeTest = MonitorHandshakeTestUiState() },
+                    onDismiss = { detailOpen = false },
+                    onExport = { exportFrames(ap.bssid, device.mac, subtypes = it) },
+                    onTestHandshake = { id, password -> testHandshake(device, id, password) },
+                    onExportHandshake = { exportFrames(ap.bssid, device.mac, handshake = it) },
+                    onSaveHc22000 = { content, name -> hc22000Target = arrayOf(content, name); hc22000Saver.launch(name) },
                     renderSheet = false, onOpenCommunication = openCommunication)
             })
     }
@@ -1215,8 +1321,8 @@ private fun ManagedInputSelector(
             if (inputs.isEmpty()) BasicComponent(title = "没有可用的MANAGED输入", enabled = false)
             inputs.forEach { input ->
                 val summary = buildList {
-                    add(if (input.available) input.connectionState ?: "可用" else "当前不可用")
-                    input.connectedName?.takeIf(String::isNotBlank)?.let {
+                    add(if (input.available) input.link?.state ?: "可用" else "当前不可用")
+                    input.link?.ssid?.takeIf(String::isNotBlank)?.let {
                         add("已连接:" + it.removeSurrounding("\""))
                     }
                     if (input.supportsWps) add("支持WPS")
@@ -1237,8 +1343,7 @@ private fun ManagedInputSelector(
     }
 }
 
-private fun WorldManagedInputState.displayName() =
-    "输入" + (inputIndex + 1) + ":" + name
+private fun WorldManagedInputState.displayName() = name
 
 @Composable
 private fun RoutedAddress(value: String, change: (String) -> Unit) {
@@ -1347,6 +1452,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.moduleTaskItems(panel
 }
 
 private class WorldCommands(private val scope: kotlinx.coroutines.CoroutineScope) {
+    val snackbarHostState = SnackbarHostState()
     var busy by mutableStateOf(false)
         private set
     private var message by mutableStateOf<String?>(null)
@@ -1361,6 +1467,27 @@ private class WorldCommands(private val scope: kotlinx.coroutines.CoroutineScope
                 throw cancelled
             } catch (failure: Exception) {
                 message = failure.message ?: "操作未完成"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun runScan(work: suspend () -> String?) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                work()?.takeIf(String::isNotBlank)?.let { failure ->
+                    snackbarHostState.showSnackbar(failure, duration = SnackbarDuration.Long)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                snackbarHostState.showSnackbar(
+                    failure.message ?: "扫描未完成",
+                    duration = SnackbarDuration.Long,
+                )
             } finally {
                 busy = false
             }

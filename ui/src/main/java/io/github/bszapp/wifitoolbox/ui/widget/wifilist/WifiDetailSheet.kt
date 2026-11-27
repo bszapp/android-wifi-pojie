@@ -364,18 +364,12 @@ private fun WifiNetworkDetailContent(
         }
 
         val connections = if (managedConnections.isNotEmpty()) {
-            managedConnections.map { input ->
+            managedConnections.mapNotNull { input ->
+                val link = input.link ?: return@mapNotNull null
                 WifiConnectionInfoItem(
                     title = "输入" + (input.inputIndex + 1) + ":" + input.name,
-                    info = input.link ?: WorldLinkInfo(
-                        ssid = input.connectedName.orEmpty().removeSurrounding("\""),
-                        bssid = null,
-                        localMac = null,
-                        state = input.connectionState,
-                        frequency = null,
-                        ipv4 = input.ipv4Address,
-                    ),
-                    connectionState = input.connectionState,
+                    info = link,
+                    connectionState = link.state,
                     inputId = input.inputId,
                 )
             }

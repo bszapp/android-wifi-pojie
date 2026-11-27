@@ -8,24 +8,27 @@ import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.WorldConnectionStart
 import io.github.bszapp.wifitoolbox.contract.world.WorldTaskPhase
 import io.github.bszapp.wifitoolbox.contract.world.WorldTaskSlot
+import io.github.bszapp.wifitoolbox.contract.world.FlowType
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** 网络连接模块只持有自身任务状态，并通过MANAGED线路提交通用请求。 */
 internal class WorldConnectionTasks(
     private val router: WorldRouter,
-    private val managed: WorldManagedConnections,
+    private val flows: WorldFlowManager,
     private val tasks: (Long) -> WorldModuleTasks,
 ) : AutoCloseable {
-    private data class Key(val module: Long, val inputId: Long)
+    private data class Key(val module: Long, val connectionUuid: String)
     private class Active(
         val key: Key,
-        val input: ManagedInput,
         val request: WorldConnectionStart,
         val store: WorldModuleTasks,
     ) {
         val stop = AtomicBoolean()
         @Volatile var thread: Thread? = null
+        @Volatile var operation: ManagedOperation<ManagedResult.Connection>? = null
         @Volatile var ssid = request.ssid
         @Volatile var handshakeStep = 0
     }
@@ -41,9 +44,9 @@ internal class WorldConnectionTasks(
         require(world == snapshot.worldId && snapshot.modules.any {
             it.id == module && it.kind == ModuleKind.CONNECTION
         }) { "连接模块已移除" }
-        val selected = selectInput(world, module, input.managedInputId, input.action)
+        val selected = selectInput(world, module, input.managedInputId)
         val address = input.localMac.trim()
-        if (address.isNotEmpty()) require(managed.validLocalMac(address)) { "本机MAC必须为有效的单播地址" }
+        if (address.isNotEmpty()) require(validLocalMac(address)) { "本机MAC必须为有效的单播地址" }
         val store = tasks(module)
         require(!store.active()) { "当前模块已有运行中的任务" }
         val title = when (input.action) {
@@ -57,7 +60,7 @@ internal class WorldConnectionTasks(
             listOf(input.ssid, input.bssid).filter(String::isNotBlank).joinToString("，"),
             firstLog = "任务类型：$title",
         )
-        val task = Active(Key(module, selected.wire), selected, input, store)
+        val task = Active(Key(module, selected), input, store)
         synchronized(lock) { active[task.key] = task }
         executor.execute { run(task) }
     }
@@ -73,30 +76,9 @@ internal class WorldConnectionTasks(
                 handshakeTimeout = null,
             ),
         )
-        val sink = object : ManagedEventSink {
-            override fun ensureRunning() {
-                if (task.stop.get() || Thread.currentThread().isInterrupted ||
-                    synchronized(lock) { active[task.key] !== task }) {
-                    throw InterruptedException("连接任务已停止")
-                }
-                check(router.connectionInput(router.id, task.key.module, task.key.inputId)?.route == task.input.route) {
-                    "连接输入已变更"
-                }
-            }
-
-            override fun userLog(text: String, time: Long) {
-                if (synchronized(lock) { active[task.key] === task }) {
-                    task.store.append(WorldTaskSlot.CONNECTION, text, time)
-                }
-            }
-
-            override fun connectionState(value: ManagedConnectionState) {
-                value.wpaHandshakeStep?.let { task.handshakeStep = it }
-                value.stage?.let { task.store.setStage(WorldTaskSlot.CONNECTION, stageText(it)) }
-            }
-        }
         try {
-            val result = managed.execute(task.input.route, ManagedRequest.Connect(ManagedConnectRequest(
+            val flow = flows.managedFlow(router.id, task.key.module, task.key.connectionUuid)
+            val operation = flow.execute(ManagedCommand.Connect(ManagedConnectRequest(
                 mode = if (input.action == WorldAction.CONNECT_SAVED) ManagedConnectionMode.SAVED else ManagedConnectionMode.NEW,
                 ssid = input.ssid,
                 credential = input.credential,
@@ -111,7 +93,21 @@ internal class WorldConnectionTasks(
                 handshakeOnly = false,
                 retainConnection = input.action != WorldAction.TEST_CONNECTION,
                 retainConfiguration = input.action != WorldAction.TEST_CONNECTION,
-            )), sink) as ManagedResult.Connection
+            )))
+            task.operation = operation
+            val result = runBlocking {
+                operation.awaitEvents { event ->
+                    if (synchronized(lock) { active[task.key] !== task }) return@awaitEvents
+                    when (event) {
+                        is ManagedEvent.Log -> task.store.append(WorldTaskSlot.CONNECTION, event.text, event.timeMillis)
+                        is ManagedEvent.ConnectionProgress -> {
+                            event.value.wpaHandshakeStep?.let { task.handshakeStep = it }
+                            event.value.stage?.let { task.store.setStage(WorldTaskSlot.CONNECTION, stageText(it)) }
+                        }
+                        is ManagedEvent.WpsProgress -> Unit
+                    }
+                }
+            }
             task.ssid = result.ssid
             when (result.outcome) {
                 ManagedConnectionOutcome.SUCCESS -> finish(task, WorldTaskPhase.SUCCEEDED,
@@ -127,23 +123,26 @@ internal class WorldConnectionTasks(
         } catch (_: InterruptedException) {
             finish(task, WorldTaskPhase.STOPPED, "任务已停止")
             Thread.interrupted()
+        } catch (_: CancellationException) {
+            finish(task, WorldTaskPhase.STOPPED, "任务已停止")
+            Thread.interrupted()
         } catch (error: Throwable) {
             val message = error.message ?: error.javaClass.name
             task.store.append(WorldTaskSlot.CONNECTION, message)
             finish(task, WorldTaskPhase.FAILED, message)
         } finally {
+            task.operation = null
             task.thread = null
         }
     }
 
-    private fun selectInput(world: String, module: Long, inputId: Long, action: WorldAction): ManagedInput {
-        val required = if (action == WorldAction.TEST_CONNECTION) WorldAction.CONNECT else action
-        val inputs = router.connectionInputs(world, module)
-        val selected = if (inputId >= 0L) inputs.firstOrNull { it.wire == inputId }
-        else inputs.firstOrNull { required in managed.state(it.route)?.controls.orEmpty() }
-        selected ?: error("所选MANAGED输入已移除")
-        check(required in managed.state(selected.route)?.controls.orEmpty()) { "所选MANAGED输入不支持此连接操作" }
-        return selected
+    private fun selectInput(world: String, module: Long, inputId: Long): String {
+        val inputs = flows.inputUuids(world, module, FlowType.MANAGED)
+        val selected = if (inputId >= 0L) {
+            runCatching { flows.connectionUuid(world, module, inputId, FlowType.MANAGED) }.getOrNull()
+                ?.takeIf { it in inputs }
+        } else inputs.firstOrNull { flows.managedFlow(world, module, it).state.value.available }
+        return selected ?: error("所选MANAGED输入已移除")
     }
 
     private fun finish(task: Active, phase: WorldTaskPhase, stage: String) {
@@ -164,8 +163,7 @@ internal class WorldConnectionTasks(
     fun removeModule(module: Long) = stopWhere({ it.key.module == module }, "模块已移除")
 
     fun detachInvalid() = stopWhere({ task ->
-        runCatching { router.connectionInput(router.id, task.key.module, task.key.inputId)?.route != task.input.route }
-            .getOrDefault(true)
+        runCatching { flows.managedFlow(router.id, task.key.module, task.key.connectionUuid) }.isFailure
     }, "连接输入已变更")
 
     private fun stopWhere(predicate: (Active) -> Boolean, stage: String): Boolean {
@@ -173,6 +171,7 @@ internal class WorldConnectionTasks(
         matches.forEach {
             it.store.append(WorldTaskSlot.CONNECTION, stage)
             it.stop.set(true)
+            it.operation?.cancel()
             it.thread?.interrupt()
         }
         return matches.isNotEmpty()
@@ -180,29 +179,33 @@ internal class WorldConnectionTasks(
 
     fun disconnect(world: String, module: Long, ssid: String, inputId: Long?) {
         val normalized = ssid.removeSurrounding("\"")
-        val inputs = router.connectionInputs(world, module).filter { input ->
-            val state = managed.state(input.route)
+        val inputs = flows.inputUuids(world, module, FlowType.MANAGED).filter { connectionUuid ->
+            val state = flows.managedFlow(world, module, connectionUuid).state.value
             when {
-                inputId != null -> input.wire == inputId
-                normalized.isNotEmpty() -> state?.connectedName?.removeSurrounding("\"") == normalized
-                else -> !state?.connectedName.isNullOrBlank()
+                inputId != null -> flows.wireId(world, module, connectionUuid) == inputId
+                normalized.isNotEmpty() -> state.link?.ssid?.removeSurrounding("\"") == normalized
+                else -> !state.link?.ssid.isNullOrBlank()
             }
         }
         if (inputId != null) require(inputs.isNotEmpty()) { "所选MANAGED输入已移除" }
         val running = synchronized(lock) {
-            active.values.filter { task -> task.key.module == module && inputs.any { it.wire == task.key.inputId } }
+            active.values.filter { task -> task.key.module == module && task.key.connectionUuid in inputs }
         }
         running.forEach {
             it.stop.set(true)
+            it.operation?.cancel()
             it.thread?.interrupt()
         }
-        inputs.forEach { input ->
-            managed.execute(input.route, ManagedRequest.Disconnect(managed.state(input.route)?.connectedId), silentSink)
+        inputs.forEach { connectionUuid ->
+            val flow = flows.managedFlow(world, module, connectionUuid)
+            runBlocking {
+                flow.execute(ManagedCommand.Disconnect(flow.state.value.link?.savedId)).await()
+            }
         }
     }
 
     fun activitySummary(): String? = synchronized(lock) {
-        active.keys.sortedWith(compareBy<Key> { it.module }.thenBy { it.inputId })
+        active.keys.sortedWith(compareBy<Key> { it.module }.thenBy { it.connectionUuid })
             .takeIf { it.isNotEmpty() }?.joinToString("，") { "网络连接（${it.module}）执行中" }
     }
 
@@ -218,14 +221,14 @@ internal class WorldConnectionTasks(
         ConnectWifiStage.IP_NEGOTIATION -> "获取IP地址"
     }
 
-    private val silentSink = object : ManagedEventSink {
-        override fun ensureRunning() = Unit
-        override fun userLog(text: String, time: Long) = Unit
-    }
+    private fun validLocalMac(address: String) =
+        address.matches(Regex("(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")) &&
+            address != "00:00:00:00:00:00" && address.take(2).toInt(16) and 1 == 0
 
     override fun close() {
         synchronized(lock) { active.values.toList() }.forEach {
             it.stop.set(true)
+            it.operation?.cancel()
             it.thread?.interrupt()
         }
         executor.shutdownNow()
