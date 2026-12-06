@@ -1,0 +1,58 @@
+package io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit
+
+import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
+import io.github.bszapp.wifitoolbox.contract.world.WorldAction
+import io.github.bszapp.wifitoolbox.contract.world.WorldRecipe
+import io.github.bszapp.wifitoolbox.contract.world.FlowType
+import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModuleContract
+import io.github.bszapp.wifitoolbox.contract.settings.AuditLogPanelConfig
+import io.github.bszapp.wifitoolbox.contract.settings.SettingItem
+import io.github.bszapp.wifitoolbox.contract.task.TaskUpdateRequest
+import java.io.File
+import kotlinx.coroutines.flow.StateFlow
+
+interface ISecurityAuditTaskController {
+    val state: StateFlow<SecurityAuditTaskControllerState>
+    val auditHistory: StateFlow<List<AuditHistoryRecord>>
+    val auditConfig: StateFlow<PskSecurityAuditConfig>
+    val wpsAuditConfig: StateFlow<WpsSecurityAuditConfig>
+    val logPanelConfig: StateFlow<AuditLogPanelConfig>
+
+    fun configurePskSecurityAudit(config: PskSecurityAuditConfig)
+    fun configureWpsSecurityAudit(config: WpsSecurityAuditConfig)
+    fun configureLogPanel(config: AuditLogPanelConfig)
+    fun stopTask(taskId: Long)
+    fun updateTask(taskId: Long, update: TaskUpdateRequest)
+    fun trackTask(taskId: Long)
+    fun clearLogPanel(taskId: Long)
+
+    suspend fun runPskSecurityAudit(
+        input: PskSecurityAuditTaskInput,
+        dictionary: File,
+        taskCount: Int,
+    ): Long
+
+    suspend fun joinPskSecurityAuditPool(
+        input: PskSecurityAuditTaskInput,
+        taskCount: Int,
+    ): Long
+
+    suspend fun runWpsSecurityAudit(input: WpsSecurityAuditTaskInput): Long
+    fun deleteAuditHistory(recordId: String)
+}
+
+object SecurityAuditModule : WorldModuleContract {
+    override val kind = SecurityAuditKind
+    override val recipes = listOf(SecurityAuditRecipe)
+    override val inputCount = Int.MAX_VALUE
+    override val outputCount = 0
+    override val actions = setOf(SecurityAuditScanAction)
+    override fun settings(): List<SettingItem> = listOf(PskSecurityAuditSettings())
+}
+
+val SecurityAuditKind = ModuleKind("securityAudit", "漏洞检测", panel = true)
+val SecurityAuditRecipe = WorldRecipe(
+    "securityAudit.audit", SecurityAuditKind, FlowType.SCAN,
+    extra = FlowType.MANAGED, extraMinimum = 0, extraMaximum = Int.MAX_VALUE,
+)
+val SecurityAuditScanAction = WorldAction("securityAudit.scan")

@@ -1,5 +1,7 @@
 package io.github.bszapp.wifitoolbox.wifilist
 
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationDetailCache
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationIndex
 import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.wifilist.*
 import io.github.bszapp.wifitoolbox.service.IMainService

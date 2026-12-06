@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.annotation.Keep
 import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
+import io.github.bszapp.wifitoolbox.contract.world.modules.worldActionAt
 import io.github.bszapp.wifitoolbox.contract.androidapi.AndroidApiRequest
 import io.github.bszapp.wifitoolbox.contract.androidapi.AndroidApiResponse
 import io.github.bszapp.wifitoolbox.contract.container.ContainerOperationRequest
@@ -15,9 +16,6 @@ import io.github.bszapp.wifitoolbox.contract.log.ServiceLogTransport
 import io.github.bszapp.wifitoolbox.contract.startup.StartupInfo
 import io.github.bszapp.wifitoolbox.contract.terminal.TerminalLogTransport
 import io.github.bszapp.wifitoolbox.contract.task.TaskLogTransport
-import io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot
-import io.github.bszapp.wifitoolbox.contract.task.TaskStartRequest
-import io.github.bszapp.wifitoolbox.contract.task.TaskUpdateRequest
 import io.github.bszapp.wifitoolbox.service.container.ContainerSystemManager
 import io.github.bszapp.wifitoolbox.service.container.ContainerMountManager
 import java.text.SimpleDateFormat
@@ -94,7 +92,7 @@ open class MainService(
     )
 
     private val world = WorldRuntime(
-        log = worldLogs::append,
+        taskLogCollector = worldLogs,
         systemLogs = systemWifiLogRecorder,
         androidApi = { requireNotNull(initializer.androidApi) { "Android网络服务未就绪" } },
         hybridScanner = hybridWifiScanner,
@@ -163,10 +161,10 @@ open class MainService(
         writeLogcatEntry(zip, "系统wifi日志.log", systemWifiLogRecorder)
 
         zip.writeEntry("任务日志.log") {
-            val range = worldLogs.range(0)
+            val range = worldLogs.globalRange()
             var from = range.oldestAvailableId
             while (from <= range.latestId) {
-                val batch = worldLogs.batch(0, from, minOf(from + LOG_BATCH_SIZE - 1L, range.latestId))
+                val batch = worldLogs.globalBatch(from, minOf(from + LOG_BATCH_SIZE - 1L, range.latestId))
                 if (batch.entries.isEmpty()) break
                 batch.entries.forEach { entry ->
                     val timestamp = TASK_LOG_TIME_FORMAT.get().format(Date(entry.timestampMillis))
@@ -471,151 +469,27 @@ open class MainService(
 
     override fun worldAction(world: String, module: Long, action: Int, argument: String, value: String) =
         communication.callFromApp {
-            val command = requireNotNull(WorldAction.entries.getOrNull(action)) { "未知的模块操作" }
+            val command = worldActionAt(action)
             this.world.action(world, module, command, argument, value)
         }
 
-    override fun startWorldConnection(world: String, module: Long, request: io.github.bszapp.wifitoolbox.contract.world.WorldConnectionStart) =
-        communication.callFromApp { this.world.startConnection(world, module, request) }
-
-    override fun startWorldWps(world: String, module: Long, request: io.github.bszapp.wifitoolbox.contract.world.WorldWpsStart) =
-        communication.callFromApp { this.world.startWps(world, module, request) }
-
-    override fun runWorldAuditPasswords(world: String, module: Long, request: TaskStartRequest,
-        dictionary: ParcelFileDescriptor, taskCount: Int): Long = communication.callFromApp {
-        dictionary.use { this.world.runAuditPasswords(world, module, request, it, taskCount) }
+    override fun transactWorldModule(
+        world: String,
+        module: Long,
+        request: ParcelFileDescriptor,
+        attachment: ParcelFileDescriptor?,
+    ): ParcelFileDescriptor = communication.callFromApp {
+        try {
+            request.use { descriptor ->
+                this.world.request(world, module, PagedDataTransport.decode(descriptor), attachment)
+            }
+        } finally {
+            attachment?.close()
+        }
     }
 
-    override fun joinWorldAuditPasswords(world: String, module: Long, request: TaskStartRequest,
-        taskCount: Int): Long = communication.callFromApp {
-        this.world.joinAuditPasswords(world, module, request, taskCount)
-    }
-
-    override fun runWorldAuditPins(world: String, module: Long, request: TaskStartRequest): Long =
-        communication.callFromApp { this.world.runAuditPins(world, module, request) }
-
-    override fun getWorldAuditCurrentTaskId(world: String, module: Long): Long =
-        communication.callFromApp { this.world.auditCurrent(world, module) }
-
-    override fun getWorldAuditTaskIds(world: String, module: Long, offset: Int): LongArray =
-        communication.callFromApp { this.world.auditTaskIds(world, module, offset) }
-
-    override fun getWorldAuditTaskSnapshot(world: String, module: Long, task: Long): TaskSnapshot =
-        communication.callFromApp { this.world.auditSnapshot(world, module, task) }
-
-    override fun getWorldAuditRecords(world: String, module: Long, task: Long, fromIndex: Int): ParcelFileDescriptor =
-        communication.callFromApp { PagedDataTransport.encode(this.world.auditRecords(world, module, task, fromIndex)) }
-
-    override fun getWorldAuditLogRange(world: String, module: Long, task: Long): LongArray =
-        communication.callFromApp { this.world.auditRange(world, module, task).let {
-            longArrayOf(it.generation, it.oldestAvailableId, it.latestId, it.lineCount.toLong())
-        } }
-
-    override fun getWorldAuditLogs(world: String, module: Long, task: Long,
-        fromIdInclusive: Long, toIdInclusive: Long): ParcelFileDescriptor = communication.callFromApp {
-        TaskLogTransport.encode(this.world.auditLogs(world, module, task, fromIdInclusive, toIdInclusive))
-    }
-
-    override fun stopWorldAuditTask(world: String, module: Long, task: Long): Boolean =
-        communication.callFromApp { this.world.stopAudit(world, module, task) }
-
-    override fun updateWorldAuditTask(world: String, module: Long, task: Long,
-        update: TaskUpdateRequest): Boolean = communication.callFromApp {
-        this.world.updateAudit(world, module, task, update)
-    }
-
-    override fun getWorldTasks(world: String, module: Long): ParcelFileDescriptor =
-        communication.callFromApp { PagedDataTransport.encode(this.world.moduleTasks(world, module)) }
-
-    override fun getWorldTask(world: String, module: Long, task: Long): ParcelFileDescriptor =
-        communication.callFromApp { PagedDataTransport.encode(this.world.moduleTask(world, module, task)) }
-
-    override fun stopWorldTask(world: String, module: Long, task: Long) =
-        communication.callFromApp { this.world.stopTask(world, module, task) }
-
-    override fun getWorldScan(world: String, module: Long): ParcelFileDescriptor =
-        communication.callFromApp { PagedDataTransport.encode(this.world.scanState(world, module)) }
-
-    override fun getWorldManagedInputs(world: String, module: Long): ParcelFileDescriptor =
-        communication.callFromApp { PagedDataTransport.encodeList(this.world.managedInputStates(world, module)) }
-
-    override fun requestWorldScan(world: String, module: Long): String? =
-        communication.callFromApp { this.world.requestScan(world, module) }
-
-    override fun getWorldCapture(world: String, module: Long): ParcelFileDescriptor =
-        communication.callFromApp { PagedDataTransport.encode(this.world.captureState(world, module)) }
-
-    override fun getWorldCaptureNonHandshakeBytes(world: String, module: Long): Long =
-        communication.callFromApp { this.world.captureNonHandshakeBytes(world, module) }
-
-    override fun getWorldCaptureChanges(world: String, module: Long, session: Long, revision: Long) =
-        communication.callFromApp { PagedDataTransport.encode(this.world.captureChanges(world, module, session, revision)) }
-
-    override fun getWorldCaptureRecords(world: String, module: Long, session: Long, ranges: LongArray, filter: String) =
-        communication.callFromApp { PagedDataTransport.encode(this.world.captureRecords(world, module, session, ranges, filter)) }
-
-    override fun getWorldRecordUpdates(world: String, module: Long, after: Long) =
-        communication.callFromApp { PagedDataTransport.encode(this.world.updates(world, module, after)) }
-
-    override fun searchWorldRecords(world: String, module: Long, session: Long, keyword: String, after: Long, through: Long) =
-        communication.callFromApp { PagedDataTransport.encode(this.world.search(world, module, session, keyword, after, through)) }
-
-    override fun getWorldCaptureDetail(
-        world: String, module: Long, session: Long, bssid: String, mac: String, record: String, cursor: Long, channel: String,
-    ) = communication.callFromApp {
-        PagedDataTransport.encode(this.world.captureDetail(world, module, session, bssid, mac, record, cursor, channel))
-    }
-
-    override fun exportWorldCaptureRecord(world: String, module: Long, bssid: String, device: String, handshake: String, disconnection: String, subtypes: Array<String>) =
-        communication.callFromApp { this.world.exportCaptureRecord(world, module, bssid, device, handshake, disconnection, subtypes) }
-
-    override fun exportWorldCapture(world: String, module: Long): ParcelFileDescriptor =
-        communication.callFromApp { this.world.exportCapture(world, module) }
-
-    override fun startTask(request: TaskStartRequest): Long =
-        archived()
-
-    override fun runPskSecurityAudit(request: TaskStartRequest, dictionary: ParcelFileDescriptor): Long =
-        communication.callFromApp { dictionary.use { error("旧版功能已归档") } }
-
-    override fun joinPskSecurityAuditPool(request: TaskStartRequest): Long =
-        archived()
-
-    override fun runPskSecurityAuditGroup(request: TaskStartRequest, dictionary: ParcelFileDescriptor, taskCount: Int): LongArray =
-        communication.callFromApp { dictionary.use { error("旧版功能已归档") } }
-
-    override fun joinPskSecurityAuditPoolGroup(request: TaskStartRequest, taskCount: Int): LongArray =
-        archived()
-
-    override fun runPskSecurityAuditRecords(request: TaskStartRequest, dictionary: ParcelFileDescriptor, taskCount: Int): Long =
-        communication.callFromApp { dictionary.use { error("旧版功能已归档") } }
-
-    override fun joinPskSecurityAuditRecords(request: TaskStartRequest, taskCount: Int): Long =
-        archived()
-
-    override fun getPskSecurityAuditNetworks(taskId: Long, fromIndex: Int): ParcelFileDescriptor =
-        archived()
-
-    override fun getPskSecurityAuditTaskIds(offset: Int): LongArray =
-        communication.callFromApp { longArrayOf() }
-
-    override fun stopTask(taskId: Long): Boolean =
-        archived()
-
-    override fun updateTask(taskId: Long, update: TaskUpdateRequest): Boolean =
-        archived()
-
-    override fun getCurrentTaskId(): Long =
-        communication.callFromApp { 0L }
-
-    override fun getTaskSnapshot(taskId: Long): TaskSnapshot =
-        archived()
-
-    override fun getWpsCapturedNetworks(taskId: Long, fromIndex: Int): ParcelFileDescriptor =
-        archived()
-
-    override fun getTaskLogRange(taskId: Long): LongArray = communication.callFromApp {
-        worldLogs.range(taskId).let { range ->
+    override fun getTaskLogRange(): LongArray = communication.callFromApp {
+        worldLogs.globalRange().let { range ->
             longArrayOf(
                 range.generation,
                 range.oldestAvailableId,
@@ -626,36 +500,13 @@ open class MainService(
     }
 
     override fun getTaskLogs(
-        taskId: Long,
         fromIdInclusive: Long,
         toIdInclusive: Long,
     ): ParcelFileDescriptor = communication.callFromApp {
-        require(fromIdInclusive >= 0L) { "任务日志起始 ID 必须大于等于 0" }
-        require(toIdInclusive >= fromIdInclusive) { "任务日志结束 ID 不能小于起始 ID" }
+        require(fromIdInclusive >= 0L) { "任务日志起始ID必须大于等于0" }
+        require(toIdInclusive >= fromIdInclusive) { "任务日志结束ID不能小于起始ID" }
         TaskLogTransport.encode(
-            worldLogs.batch(taskId, fromIdInclusive, toIdInclusive),
-        )
-    }
-
-    override fun getGlobalTaskLogRange(): LongArray = communication.callFromApp {
-        worldLogs.range(0).let { range ->
-            longArrayOf(
-                range.generation,
-                range.oldestAvailableId,
-                range.latestId,
-                range.lineCount.toLong(),
-            )
-        }
-    }
-
-    override fun getGlobalTaskLogs(
-        fromIdInclusive: Long,
-        toIdInclusive: Long,
-    ): ParcelFileDescriptor = communication.callFromApp {
-        require(fromIdInclusive >= 0L) { "全局任务日志起始 ID 必须大于等于 0" }
-        require(toIdInclusive >= fromIdInclusive) { "全局任务日志结束 ID 不能小于起始 ID" }
-        TaskLogTransport.encode(
-            worldLogs.batch(0, fromIdInclusive, toIdInclusive),
+            worldLogs.globalBatch(fromIdInclusive, toIdInclusive),
         )
     }
 
@@ -663,12 +514,12 @@ open class MainService(
         worldLogs.clear()
     }
 
-    override fun registerTaskManagerCallback(cb: ITaskManagerCallback) =
+    override fun registerTaskLogCallback(cb: ITaskLogCallback) =
         communication.callFromApp {
             worldLogs.register(cb)
         }
 
-    override fun unregisterTaskManagerCallback(cb: ITaskManagerCallback) =
+    override fun unregisterTaskLogCallback(cb: ITaskLogCallback) =
         communication.callFromApp {
             worldLogs.unregister(cb)
         }

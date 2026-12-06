@@ -1,13 +1,13 @@
-// UI QA 假数据与桩动作：驱动 WifiListContent / ListPageContent 的全部真实 UI 逻辑。
+// UI QA 假数据与桩动作：驱动 WifiListContent 的真实 UI 逻辑。
 package qa
 
 import android.net.wifi.ScanResult
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiInfo
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTaskConfig
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTaskType
-import io.github.bszapp.wifitoolbox.contract.task.AuditHistoryRecord
-import io.github.bszapp.wifitoolbox.contract.task.AuditRecordKind
+import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionConfig as ConnectWifiTaskConfig
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectWifiTaskType
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.AuditHistoryRecord
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.AuditRecordKind
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatFinding
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatKernelSnapshot
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatKernelState
@@ -15,7 +15,7 @@ import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatKernelStep
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatNetwork
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskSnapshot
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskState
-import io.github.bszapp.wifitoolbox.contract.task.WpsSecurityAuditPhase
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.WpsSecurityAuditPhase
 import io.github.bszapp.wifitoolbox.ui.dictionary.DictionaryResource
 import io.github.bszapp.wifitoolbox.ui.hashcat.HashcatSheetPage
 import io.github.bszapp.wifitoolbox.ui.hashcat.HashcatSheetState
@@ -23,8 +23,8 @@ import io.github.bszapp.wifitoolbox.contract.settings.AuditLogPanelConfig
 import io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot
 import io.github.bszapp.wifitoolbox.contract.task.TrackedTaskState
 import io.github.bszapp.wifitoolbox.contract.task.TaskUpdateRequest
-import io.github.bszapp.wifitoolbox.contract.task.WpsCapturedNetwork
-import io.github.bszapp.wifitoolbox.contract.task.WpsPbcTaskInput
+import io.github.bszapp.wifitoolbox.contract.world.flow.WpsCapturedNetwork
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPbcTaskInput
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorAccessPoint
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChannel
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorDecryptionStatus
@@ -47,9 +47,6 @@ import io.github.bszapp.wifitoolbox.contract.wifilist.WifiMode
 import io.github.bszapp.wifitoolbox.contract.wifilist.WifiModeState
 import io.github.bszapp.wifitoolbox.contract.wifilist.WifiState
 import io.github.bszapp.wifitoolbox.ui.model.NormalWifiSubmode
-import io.github.bszapp.wifitoolbox.ui.navigation.Route
-import io.github.bszapp.wifitoolbox.ui.screen.old.ListPageActions
-import io.github.bszapp.wifitoolbox.ui.screen.old.ListPageState
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiListPageActions
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiListPageState
 
@@ -224,22 +221,6 @@ fun qaMonitorModeState(capturing: Boolean): WifiModeState = WifiModeState(
 
 // ── 页面状态快照 ───────────────────────────────────────────────────────────────
 
-fun qaListPageState(
-    wifiState: WifiState,
-    modeState: WifiModeState? = qaNormalModeState(),
-    submode: NormalWifiSubmode = NormalWifiSubmode.SCAN,
-    auditTasks: List<TrackedTaskState> = emptyList(),
-): ListPageState = ListPageState(
-    wifiState = wifiState,
-    isSendingScanRequest = false,
-    modeState = modeState,
-    currentTask = null,
-    displayedTask = null,
-    wpsPinForm = null,
-    submode = submode,
-    auditTasks = auditTasks,
-)
-
 fun qaWifiListPageState(
     wifiState: WifiState,
     modeState: WifiModeState? = qaNormalModeState(),
@@ -260,41 +241,6 @@ fun qaWifiListPageState(
 )
 
 // ── 桩动作 ─────────────────────────────────────────────────────────────────────
-
-class QaListPageActions : ListPageActions {
-    override fun pushRoute(route: Route) = Unit
-    override fun startScan() = Unit
-    override fun displayTask(taskId: Long) = Unit
-    override fun setMode(mode: WifiMode) = Unit
-    override fun setWifiListDataSource(source: WifiListDataSource) = Unit
-    override fun toggleSmartInterfaces() = Unit
-    override fun selectSubmode(submode: NormalWifiSubmode) = Unit
-    override fun configureAudit() = Unit
-    override suspend fun startWpsPbcTask(input: WpsPbcTaskInput): Long = 0L
-    override suspend fun startUsbMonitorTask(): Long = 0L
-    override fun stopUsbMonitorTask() = Unit
-    override fun enterMonitorMode(command: String) = Unit
-    override fun setMonitorCapture(enabled: Boolean, frequencyMhz: Int, hopping: Boolean) = Unit
-    override fun setMonitorFrequency(frequencyMhz: Int, hopping: Boolean) = Unit
-    override fun clearMonitorCapture(handshakesOnly: Boolean) = Unit
-    override fun interruptModeSwitch(operationId: Long) = Unit
-    override fun interruptMonitorClear(operationId: Long) = Unit
-    override fun exportAllMonitorPcap(): String = "qa-none.pcap"
-    override fun startWpsPin(pin: String, localMac: String, interfaceName: String) = Unit
-    override fun dismissWpsPinForm() = Unit
-    override fun wpsPinFormDismissed() = Unit
-    override fun stopDisplayedTask() = Unit
-    override fun closeDisplayedTask() = Unit
-    override fun updateDisplayedTask(update: TaskUpdateRequest) = Unit
-    override fun connectCapturedWpsNetwork(network: WpsCapturedNetwork) = Unit
-    override fun auditStopRecord(recordId: String) = Unit
-    override fun auditStopDictionaryNetwork(ssid: String) = Unit
-    override fun auditSetDetailedLogging(kind: AuditRecordKind, enabled: Boolean) = Unit
-    override fun auditChangeLogPanel(config: AuditLogPanelConfig) = Unit
-    override fun auditClearLogPanel(taskId: Long) = Unit
-    override fun auditInspect(recordId: String) = Unit
-    override fun auditInspectWps(recordId: String) = Unit
-}
 
 // ── 弱密码检测历史假数据 ──────────────────────────────────────────────────────
 
@@ -491,7 +437,7 @@ fun qaHashcatSheet(
     busy = busy,
 )
 
-class QaWifiListPageActions : WifiListPageActions {
+class QaWifiListPageActions : WifiListDefaultActions {
     override fun setWifiEnabled(enabled: Boolean) = Unit
     override fun disconnectCurrentNetwork(networkId: Int) = Unit
     override fun updateWifiConfig(networkId: Int, patch: WifiConfigPatch) = Unit

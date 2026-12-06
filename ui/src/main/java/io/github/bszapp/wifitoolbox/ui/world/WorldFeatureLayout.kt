@@ -33,9 +33,6 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.bszapp.wifitoolbox.ui.component.ListPopupDefaults
-import io.github.bszapp.wifitoolbox.ui.screen.old.ListPageMenuContent
-import io.github.bszapp.wifitoolbox.ui.screen.old.ListPageMenuOption
-import io.github.bszapp.wifitoolbox.ui.screen.old.ListToolbarAction
 import io.github.bszapp.wifitoolbox.ui.theme.LocalEnableBlur
 import io.github.bszapp.wifitoolbox.ui.util.BlurredBar
 import io.github.bszapp.wifitoolbox.ui.util.rememberBlurBackdrop

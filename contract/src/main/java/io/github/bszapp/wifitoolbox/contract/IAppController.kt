@@ -7,7 +7,7 @@ import io.github.bszapp.wifitoolbox.contract.log.ILogController
 import io.github.bszapp.wifitoolbox.contract.settings.ISettingsManager
 import io.github.bszapp.wifitoolbox.contract.startup.IStartupController
 import io.github.bszapp.wifitoolbox.contract.terminal.ITerminalController
-import io.github.bszapp.wifitoolbox.contract.task.ITaskController
+import io.github.bszapp.wifitoolbox.contract.task.ITaskLogController
 import io.github.bszapp.wifitoolbox.contract.wifilist.IWifiListController
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorMapFilterState
 import kotlinx.coroutines.flow.SharedFlow
@@ -21,7 +21,7 @@ interface IAppController {
     val serviceLogs: IServiceLogController
     val appLogs: ILogController
     val terminals: ITerminalController
-    val tasks: ITaskController
+    val tasks: ITaskLogController
     val hashcat: io.github.bszapp.wifitoolbox.contract.hashcat.IHashcatController
     val settings: ISettingsManager
     val containers: IContainerController

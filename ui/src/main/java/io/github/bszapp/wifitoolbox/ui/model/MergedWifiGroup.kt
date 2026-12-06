@@ -2,7 +2,7 @@
 
 package io.github.bszapp.wifitoolbox.ui.model
 
-import io.github.bszapp.wifitoolbox.contract.world.WorldLinkInfo
+import io.github.bszapp.wifitoolbox.contract.world.flow.WorldLinkInfo
 import android.net.wifi.ScanResult
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiInfo

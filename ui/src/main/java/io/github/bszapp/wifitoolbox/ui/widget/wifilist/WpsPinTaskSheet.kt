@@ -16,6 +16,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import io.github.bszapp.wifitoolbox.contract.task.*
+import io.github.bszapp.wifitoolbox.contract.world.flow.WpsCapturedNetwork
+import io.github.bszapp.wifitoolbox.contract.world.flow.WpsHandshakeProgress
+import io.github.bszapp.wifitoolbox.contract.world.flow.WpsHandshakeStage
+import io.github.bszapp.wifitoolbox.contract.world.flow.WpsPacketDirection
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionTrackedTask
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPinTaskPayload
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPinTaskProgress
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.wpsPin
 import io.github.bszapp.wifitoolbox.ui.component.PreviewSheetHost
 import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
 import io.github.bszapp.wifitoolbox.ui.component.RandomMacButton
@@ -44,7 +52,7 @@ internal fun WpsPinInputSheetPreview() {
 internal fun WpsPinTaskSheetPreview() {
     PreviewSheetHost {
         WpsPinTaskSheet(
-            task = TrackedTaskState(
+            task = ConnectionTrackedTask(
                 snapshot = TaskSnapshot(
                     taskId = 6,
                     request = TaskStartRequest.wpsPin(
@@ -52,7 +60,7 @@ internal fun WpsPinTaskSheetPreview() {
                         pin = "12345670",
                     ),
                     state = TaskExecutionState.RUNNING,
-                    progress = TaskProgress.WpsPin(
+                    progress = WpsPinTaskProgress(
                         targetMac = "AA:BB:CC:11:22:01",
                         networkCount = 1,
                     ),
@@ -129,7 +137,7 @@ internal fun WpsPinInputSheet(form: WpsPinFormState, onStart: (pin: String, loca
 }
 
 @Composable
-internal fun WpsPinTaskSheet(task: TrackedTaskState, onStop: () -> Unit, onDismiss: () -> Unit,
+internal fun WpsPinTaskSheet(task: ConnectionTrackedTask, onStop: () -> Unit, onDismiss: () -> Unit,
     onConnect: (WpsCapturedNetwork) -> Unit) {
     var show by rememberSaveable(task.snapshot.taskId) { mutableStateOf(true) }
     var afterDismiss by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -156,10 +164,10 @@ internal fun WpsPinTaskSheet(task: TrackedTaskState, onStop: () -> Unit, onDismi
 }
 
 @Composable
-private fun WpsPinNetworkPage(task: TrackedTaskState, onConnect: (WpsCapturedNetwork) -> Unit) {
+private fun WpsPinNetworkPage(task: ConnectionTrackedTask, onConnect: (WpsCapturedNetwork) -> Unit) {
     val running = task.snapshot.state == TaskExecutionState.RUNNING
-    val input = (task.snapshot.request.payload as TaskRequestPayload.WpsPin).input
-    val progress = task.snapshot.progress as? TaskProgress.WpsPin
+    val input = (task.snapshot.request.payload as WpsPinTaskPayload).input
+    val progress = task.snapshot.progress as? WpsPinTaskProgress
     val network = task.capturedNetworks.firstOrNull()
     val loading = !running && network == null && (progress?.networkCount ?: 0) > 0
     LazyColumn(Modifier.fillMaxSize().overScrollVertical(),

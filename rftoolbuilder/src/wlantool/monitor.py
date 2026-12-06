@@ -280,6 +280,7 @@ class MonitorController:
             centerFreq0=applied_center0,
             centerFreq1=applied_center1,
         )
+        return applied_width, applied_center0, applied_center1
 
     def _set_frequency_nl80211(self, frequency, width, center0, center1):
         scanner = managed.Nl80211Scanner(self.interface)
@@ -317,8 +318,9 @@ class MonitorController:
         request_id = value.get("requestId")
         action = value.get("action")
         try:
+            applied_channel = None
             if action == "set_frequency":
-                self.set_frequency(
+                applied_channel = self.set_frequency(
                     int(value["frequencyMhz"]),
                     int(value.get("channelWidth", 0)),
                     int(value.get("centerFreq0", 0)),
@@ -335,7 +337,14 @@ class MonitorController:
                 self.running = False
             else:
                 raise ValueError("未知监听控制操作")
-            self.events.write({"type": "response", "requestId": request_id, "ok": True, **self.state()})
+            response = {"type": "response", "requestId": request_id, "ok": True, **self.state()}
+            if applied_channel is not None:
+                response.update(
+                    channelWidth=applied_channel[0],
+                    centerFreq0=applied_channel[1],
+                    centerFreq1=applied_channel[2],
+                )
+            self.events.write(response)
         except Exception as error:
             self.events.write(
                 {

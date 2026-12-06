@@ -607,15 +607,15 @@ class AndroidApi(
         }
     }
 
-    /** 弱密码检测沿用旧版配置更新流程；每轮不删除配置，也不备份、还原密码。 */
-    internal fun connectPskSecurityAuditNetwork(
+    /** MANAGED系统连接每轮不删除配置，也不备份、还原密码。 */
+    internal fun connectManagedNetwork(
         ssid: String,
         password: String,
         onSubmitting: (networkId: Int) -> Unit,
-    ): PskSecurityAuditConnectionSubmission = androidBusinessCall(
-        operation = "连接弱密码检测网络",
+    ): ManagedConnectionSubmission = androidBusinessCall(
+        operation = "提交MANAGED网络连接",
         details = "ssid=$ssid",
-        successMessage = { "连接弱密码检测网络提交返回：ssid=$ssid networkId=${it.networkId} accepted=${it.accepted}" },
+        successMessage = { "MANAGED网络连接提交返回：ssid=$ssid networkId=${it.networkId} accepted=${it.accepted}" },
     ) {
         val networkId = if (password.isEmpty()) {
             getSavedWifiListInternal().firstOrNull {
@@ -640,13 +640,13 @@ class AndroidApi(
                 "enableNetwork", Int::class.java, Boolean::class.java,
             ).invoke(service, networkId, true)
         } as? Boolean ?: error("enableNetwork 返回类型不是 Boolean")
-        PskSecurityAuditConnectionSubmission(networkId, accepted)
+        ManagedConnectionSubmission(networkId, accepted)
     }
 
     /** 对齐旧版高权限断开：先关闭当前配置自动加入，随后断开并保留配置。 */
-    internal fun disconnectPskSecurityAuditNetwork() = androidBusinessCall(
-        operation = "断开弱密码检测网络并保留配置",
-        successMessage = { "弱密码检测断开请求已接受，配置保留；等待实际断开确认" },
+    internal fun disconnectManagedNetwork() = androidBusinessCall(
+        operation = "断开MANAGED网络并保留配置",
+        successMessage = { "MANAGED断开请求已接受，配置保留；等待实际断开确认" },
     ) {
         val service = getWifiService()
         val info = systemApi("getConnectionInfo") {
@@ -695,14 +695,14 @@ class AndroidApi(
     }
 
     /** 清理确认只读取真实状态，不产生每次轮询的业务日志。 */
-    internal fun readPskSecurityAuditConnectionState(): SupplicantState =
+    internal fun readManagedConnectionState(): SupplicantState =
         getConnectionInfoInternal().supplicantState
 
-    /** 仅在弱密码检测网络移出队列时调用；成功的网络配置由调度器保留。 */
-    internal fun forgetPskSecurityAuditNetwork(ssid: String): Boolean = androidBusinessCall(
-        operation = "遗忘弱密码检测网络",
+    /** 仅在MANAGED调用方明确释放网络时调用。 */
+    internal fun forgetManagedNetwork(ssid: String): Boolean = androidBusinessCall(
+        operation = "遗忘MANAGED网络",
         details = "ssid=$ssid",
-        successMessage = { "遗忘弱密码检测网络已提交：ssid=$ssid found=$it" },
+        successMessage = { "遗忘MANAGED网络已提交：ssid=$ssid found=$it" },
     ) {
         val networkId = getSavedWifiListInternal().firstOrNull {
             it.SSID?.removeSurrounding("\"") == ssid
@@ -1040,4 +1040,4 @@ class AndroidApi(
 }
 
 /** 连接请求回执，不代表已经与路由器连接成功。 */
-internal data class PskSecurityAuditConnectionSubmission(val networkId: Int, val accepted: Boolean)
+internal data class ManagedConnectionSubmission(val networkId: Int, val accepted: Boolean)

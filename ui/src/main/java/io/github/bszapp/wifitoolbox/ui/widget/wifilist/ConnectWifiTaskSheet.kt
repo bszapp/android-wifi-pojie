@@ -43,21 +43,24 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiFailureFlags
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiStage
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTaskConfig
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTaskInput
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTaskType
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTarget
-import io.github.bszapp.wifitoolbox.contract.task.HandshakeAttemptsExceededFlag
-import io.github.bszapp.wifitoolbox.contract.task.HandshakeTimeoutFlag
+import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionFailureConditions as ConnectWifiFailureFlags
+import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionStage as ConnectWifiStage
+import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionConfig as ConnectWifiTaskConfig
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectWifiTaskInput
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectWifiTaskPayload
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectWifiTaskProgress
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectWifiTaskType
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectWifiTarget
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.connectWifi
+import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedHandshakeAttemptsCondition as HandshakeAttemptsExceededFlag
+import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedHandshakeTimeoutCondition as HandshakeTimeoutFlag
 import io.github.bszapp.wifitoolbox.contract.task.TaskExecutionState
 import io.github.bszapp.wifitoolbox.contract.task.TaskLogEntry
 import io.github.bszapp.wifitoolbox.contract.task.TaskLogState
 import io.github.bszapp.wifitoolbox.contract.task.TaskProgress
 import io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot
 import io.github.bszapp.wifitoolbox.contract.task.TaskStartRequest
-import io.github.bszapp.wifitoolbox.contract.task.TrackedTaskState
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionTrackedTask
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -164,7 +167,7 @@ internal fun ConnectWifiTaskSheetTaskPreview() {
     PreviewSheetHost {
         ConnectWifiTaskSheet(
             content = ConnectWifiSheetContent.Task,
-            trackedTask = TrackedTaskState(
+            trackedTask = ConnectionTrackedTask(
                 snapshot = TaskSnapshot(
                     taskId = 5,
                     request = TaskStartRequest.connectWifi(
@@ -185,7 +188,7 @@ internal fun ConnectWifiTaskSheetTaskPreview() {
                         ),
                     ),
                     state = TaskExecutionState.RUNNING,
-                    progress = TaskProgress.ConnectWifi(
+                    progress = ConnectWifiTaskProgress(
                         stage = ConnectWifiStage.WPA_HANDSHAKE_2_OF_4,
                     ),
                 ),
@@ -213,7 +216,7 @@ internal fun ConnectWifiTaskSheetTaskPreview() {
 @Composable
 internal fun ConnectWifiTaskSheet(
     content: ConnectWifiSheetContent,
-    trackedTask: TrackedTaskState?,
+    trackedTask: ConnectionTrackedTask?,
     isSubmitting: Boolean,
     dismissRequested: Boolean,
     onSubmit: (ConnectWifiSheetSubmission) -> Unit,
@@ -259,9 +262,9 @@ internal fun ConnectWifiTaskSheet(
 
     val taskContent = content as? ConnectWifiSheetContent.Task
     val snapshot = trackedTask?.snapshot
-    val progress = snapshot?.progress as? TaskProgress.ConnectWifi
+    val progress = snapshot?.progress as? ConnectWifiTaskProgress
     val taskType = (
-        snapshot?.request?.payload as? io.github.bszapp.wifitoolbox.contract.task.TaskRequestPayload.ConnectWifi
+        snapshot?.request?.payload as? ConnectWifiTaskPayload
         )?.request?.input?.type ?: when (inputContent) {
         is ConnectWifiSheetContent.Configuration -> ConnectWifiTaskType.USE_SAVED_NETWORK
         is ConnectWifiSheetContent.Network -> ConnectWifiTaskType.CONNECT_TO_NETWORK
@@ -1014,7 +1017,7 @@ private fun ConnectWifiTaskLogContent(
 @Composable
 private fun ConnectWifiSheetActions(
     step: ConnectWifiSheetStep,
-    progress: TaskProgress.ConnectWifi?,
+    progress: ConnectWifiTaskProgress?,
     isSubmitting: Boolean,
     formState: ConnectWifiConfigurationFormState,
     inputContent: ConnectWifiSheetContent?,

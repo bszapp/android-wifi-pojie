@@ -1,38 +1,34 @@
 package io.github.bszapp.wifitoolbox.ui.model
 
 import io.github.bszapp.wifitoolbox.contract.task.TaskExecutionState
-import io.github.bszapp.wifitoolbox.contract.task.TaskRequestPayload
 import io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot
 import io.github.bszapp.wifitoolbox.contract.wifilist.WifiMode
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.UsbMonitorTaskPayload
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectWifiTaskPayload
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPbcTaskPayload
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPinTaskPayload
 
-/** 仅供界面使用的有效模式，不写回各ViewModel保存的子模式。 */
+/** 仅供界面使用的有效模式，不写回服务保存的网卡模式。 */
 internal data class WifiListDisplayMode(
     val mode: WifiMode,
-    val submode: NormalWifiSubmode,
     val taskRunning: Boolean,
 )
 
 internal fun resolveWifiListDisplayMode(
     mode: WifiMode?,
-    submode: NormalWifiSubmode,
     currentTask: TaskSnapshot?,
 ): WifiListDisplayMode {
     val running = currentTask?.takeIf { it.state == TaskExecutionState.RUNNING }
-        ?: return WifiListDisplayMode(mode ?: WifiMode.NORMAL, submode, taskRunning = false)
+        ?: return WifiListDisplayMode(mode ?: WifiMode.NORMAL, taskRunning = false)
     return when (running.request.payload) {
-        is TaskRequestPayload.SecurityAudit, is TaskRequestPayload.PskSecurityAudit -> WifiListDisplayMode(
-            WifiMode.NORMAL, NormalWifiSubmode.SECURITY_AUDIT, taskRunning = true,
+        is ConnectWifiTaskPayload,
+        is WpsPbcTaskPayload,
+        is WpsPinTaskPayload -> WifiListDisplayMode(
+            WifiMode.NORMAL, taskRunning = true,
         )
-        is TaskRequestPayload.WpsSecurityAudit -> WifiListDisplayMode(
-            WifiMode.NORMAL, NormalWifiSubmode.SECURITY_AUDIT, taskRunning = true,
+        UsbMonitorTaskPayload -> WifiListDisplayMode(
+            WifiMode.MONITOR, taskRunning = true,
         )
-        is TaskRequestPayload.ConnectWifi,
-        is TaskRequestPayload.WpsPbc,
-        is TaskRequestPayload.WpsPin -> WifiListDisplayMode(
-            WifiMode.NORMAL, NormalWifiSubmode.SCAN, taskRunning = true,
-        )
-        TaskRequestPayload.UsbMonitor -> WifiListDisplayMode(
-            WifiMode.MONITOR, submode, taskRunning = true,
-        )
+        else -> WifiListDisplayMode(mode ?: WifiMode.NORMAL, taskRunning = true)
     }
 }

@@ -1959,7 +1959,9 @@ def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
                         supplicant = None
                     pin_result = _run_wps_request(request, interface, event_writer, session_state)
                     cleanup_completed = pin_result.get('cleanupCompleted') is True
-                    exit_code = 0 if pin_result.get('success') else 1
+                    # WPS协议结果由结构化字段表达。函数正常返回说明本次命令已完成，
+                    # 即使对端在凭据已捕获后报告WPS失败，也必须让上层解码完整结果。
+                    exit_code = 0
                 elif operation in ('scan', 'state'):
                     pin_result = _scan_request(interface, operation == 'scan')
                     exit_code = 0

@@ -1,0 +1,310 @@
+package io.github.bszapp.wifitoolbox.service.world.modules.cardManager
+
+import io.github.bszapp.wifitoolbox.service.*
+import io.github.bszapp.wifitoolbox.service.world.flow.managed.*
+
+import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionStage
+import io.github.bszapp.wifitoolbox.contract.world.flow.WorldNetwork
+import io.github.bszapp.wifitoolbox.contract.world.flow.toWorldLinkInfo
+import io.github.bszapp.wifitoolbox.contract.wifilist.WifiState
+import io.github.bszapp.wifitoolbox.contract.wifilist.connection
+import io.github.bszapp.wifitoolbox.contract.wifilist.isScanning
+import io.github.bszapp.wifitoolbox.contract.wifilist.scanResults
+import io.github.bszapp.wifitoolbox.contract.wifilist.wpsDeviceInfo
+import io.github.bszapp.wifitoolbox.service.wifilog.WifiLogAnalyzer
+import io.github.bszapp.wifitoolbox.service.wifilog.WifiLogEvent
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
+import kotlin.math.min
+
+/** MANAGED线路的统一运行时；调用模块只能提交通用请求并接收通用事件。 */
+internal class WorldManagedConnections(
+    private val router: WorldRouter,
+    private val managers: WorldSupplicantPool,
+    private val androidApi: () -> AndroidApi,
+    private val analyzer: WifiLogAnalyzer,
+    private val systemState: () -> WifiState?,
+    private val startSystemScan: () -> Unit,
+    dispatch: (() -> Unit) -> Unit,
+) : ManagedFlowBackend, AutoCloseable {
+    private val systemPermit = Semaphore(1, true)
+    private val systemWorker by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AndroidManagedConnectionWorker(androidApi(), analyzer)
+    }
+
+    override fun accepts(endpoint: Long): Boolean = router.validManagedEndpoint(endpoint)
+
+    override fun state(endpoint: Long): ManagedState? = state(endpoint, includeResults = true)
+
+    fun state(endpoint: Long, includeResults: Boolean): ManagedState? {
+        check(router.validManagedEndpoint(endpoint)) { "MANAGED输入已移除" }
+        return if (router.systemManagedEndpoint(endpoint)) systemBackendState(includeResults)
+        else managers.state(endpoint)
+    }
+
+    override fun execute(endpoint: Long, request: ManagedRequest, sink: ManagedEventSink): ManagedResult {
+        check(router.validManagedEndpoint(endpoint)) { "MANAGED输入已移除" }
+        return if (router.systemManagedEndpoint(endpoint)) executeSystem(request, sink)
+        else managers.execute(endpoint, request, sink)
+    }
+
+    override fun cancelWps(endpoint: Long): Boolean =
+        if (router.systemManagedEndpoint(endpoint)) false else managers.cancelWps(endpoint)
+
+    fun validLocalMac(address: String): Boolean = managers.validAddress(address)
+
+    private fun executeSystem(request: ManagedRequest, sink: ManagedEventSink): ManagedResult {
+        systemPermit.acquire()
+        try {
+            sink.ensureRunning()
+            return when (request) {
+                ManagedRequest.ReadState -> ManagedResult.State(systemBackendState(true))
+                ManagedRequest.Scan -> {
+                    startSystemScan()
+                    ManagedResult.State(systemBackendState(true))
+                }
+                is ManagedRequest.Disconnect -> {
+                    val accepted = request.connectionId?.let(androidApi()::disconnectCurrentNetwork)
+                        ?: androidApi().disconnectWifi()
+                    check(accepted) { "系统未接受断开请求" }
+                    ManagedResult.Accepted
+                }
+                is ManagedRequest.Wps -> error("当前MANAGED输入不支持WPS")
+                is ManagedRequest.Connect -> if (request.value.handshakeOnly) {
+                    executeSystemAuditConnect(request.value, sink)
+                } else {
+                    executeSystemConnection(request.value, sink)
+                }
+            }
+        } finally {
+            systemPermit.release()
+        }
+    }
+
+    private fun executeSystemAuditConnect(request: ManagedConnectRequest, sink: ManagedEventSink): ManagedResult.Connection {
+        var prepared = false
+        val result = try {
+            systemWorker.performTaskLogic(
+                request.ssid, request.credential, request, sink,
+            ) { prepared = true }
+        } finally {
+            if (request.retainConnection) systemWorker.retainConnection()
+            else runCatching { systemWorker.cleanConnection(sink) }
+        }
+        return ManagedResult.Connection(
+            outcome = result,
+            ssid = request.ssid,
+            configurationPrepared = prepared,
+            rejectionDescription = systemWorker.rejectionDescription,
+        )
+    }
+
+    private fun executeSystemConnection(
+        request: ManagedConnectRequest,
+        sink: ManagedEventSink,
+    ): ManagedResult.Connection {
+        val signals = LinkedBlockingQueue<Pair<WifiLogEvent, Long>>()
+        val subscription = analyzer.subscribe { event ->
+            signals.offer(event to android.os.SystemClock.elapsedRealtime())
+        }
+        var temporary: TemporaryWifiNetworkRequest? = null
+        var networkId = request.savedNetworkId
+        var configurationPrepared = request.mode == ManagedConnectionMode.SAVED
+        try {
+            sink.connectionState(stageState(ManagedConnectionStage.ROUTER_COMMUNICATION))
+            sink.userLog("进入阶段：与路由器建立通信")
+            sink.ensureRunning()
+            when (request.mode) {
+                ManagedConnectionMode.SAVED -> {
+                    check(networkId >= 0) { "已保存网络缺少networkId" }
+                    sink.userLog("开始使用 Android networkId=${networkId} 连接 Wi-Fi：${request.ssid}")
+                    check(androidApi().connectWifiByNetworkId(networkId)) { "系统未接受已保存网络连接请求" }
+                }
+                ManagedConnectionMode.NEW -> if (request.retainConfiguration) {
+                    networkId = if (request.credential.isEmpty()) androidApi().saveOpenWifiNetwork(request.ssid)
+                    else androidApi().saveWifiNetwork(request.ssid, request.credential)
+                    configurationPrepared = true
+                    sink.userLog("已保存网络配置：networkId=$networkId，开始连接")
+                    check(androidApi().connectWifiByNetworkId(networkId)) { "系统未接受网络连接请求" }
+                } else {
+                    temporary = androidApi().requestTemporaryWifiNetwork(
+                        request.ssid,
+                        request.credential,
+                        allowRemoveExisting = request.replaceExisting,
+                    ).also { handle ->
+                        networkId = handle.networkId
+                        configurationPrepared = true
+                        sink.userLog(if (handle.removedExistingConfiguration) {
+                            "已删除原 Wi-Fi 配置并新建测试配置，networkId=${handle.networkId}"
+                        } else {
+                            "未找到原 Wi-Fi 配置，已新建测试配置，networkId=${handle.networkId}"
+                        })
+                    }
+                }
+            }
+            val started = android.os.SystemClock.elapsedRealtime()
+            val deadline = started + request.timeoutMillis
+            var handshakeStarted: Long? = null
+            var handshakeCount = 0
+            while (true) {
+                sink.ensureRunning()
+                val handshakeDeadline = handshakeStarted?.let { start ->
+                    request.handshakeTimeoutMillis?.let { start + it }
+                }
+                val nextDeadline = min(deadline, handshakeDeadline ?: deadline)
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now >= nextDeadline) {
+                    return ManagedResult.Connection(
+                        outcome = if (handshakeDeadline != null && handshakeDeadline <= deadline) {
+                            sink.userLog("连接失败：WPA 握手超时 ${request.handshakeTimeoutMillis}ms")
+                            ManagedConnectionOutcome.FAILED
+                        } else {
+                            sink.userLog("连接失败：任务总超时 ${request.timeoutMillis}ms")
+                            ManagedConnectionOutcome.TIMEOUT
+                        },
+                        ssid = request.ssid,
+                        connectionId = networkId,
+                        configurationPrepared = configurationPrepared,
+                    )
+                }
+                val signal = signals.poll((nextDeadline - now).coerceIn(1L, 100L), TimeUnit.MILLISECONDS)
+                    ?: continue
+                val event = signal.first
+                if (event.ssid != request.ssid) {
+                    if (temporary != null) continue
+                    sink.userLog("WPA 原文：${event.rawLine}")
+                    sink.userLog("连接失败：收到其他 Wi-Fi 的分析事件，目标=${request.ssid}，实际=${event.ssid}")
+                    return ManagedResult.Connection(
+                        ManagedConnectionOutcome.ERROR, request.ssid, networkId, configurationPrepared,
+                    )
+                }
+                sink.userLog("WPA 原文：${event.rawLine}")
+                when (event) {
+                    is WifiLogEvent.AssociationStarted -> Unit
+                    is WifiLogEvent.RouterAssociated -> sink.userLog("已与路由器建立连接，MAC=${event.bssid}")
+                    is WifiLogEvent.Handshake1Of4 -> {
+                        if (handshakeStarted == null) handshakeStarted = signal.second
+                        sink.connectionState(stageState(ManagedConnectionStage.WPA_HANDSHAKE_1_OF_4))
+                        sink.userLog("进入阶段：WPA 握手 1/4")
+                    }
+                    is WifiLogEvent.Handshake2Of4 -> {
+                        handshakeCount++
+                        sink.connectionState(stageState(ManagedConnectionStage.WPA_HANDSHAKE_2_OF_4))
+                        sink.userLog("进入阶段：WPA 握手 2/4")
+                        sink.userLog("握手次数：$handshakeCount/${request.maxHandshakeAttempts ?: "null"}")
+                        if (request.maxHandshakeAttempts?.let { handshakeCount > it } == true) {
+                            sink.userLog("连接失败：WPA 握手次数超过最大次数 ${request.maxHandshakeAttempts}")
+                            return ManagedResult.Connection(
+                                ManagedConnectionOutcome.FAILED, request.ssid, networkId, configurationPrepared,
+                            )
+                        }
+                    }
+                    is WifiLogEvent.Handshake3Of4 -> {
+                        sink.connectionState(stageState(ManagedConnectionStage.WPA_HANDSHAKE_3_OF_4))
+                        sink.userLog("进入阶段：WPA 握手 3/4")
+                    }
+                    is WifiLogEvent.Handshake4Of4 -> {
+                        sink.connectionState(stageState(ManagedConnectionStage.WPA_HANDSHAKE_4_OF_4))
+                        sink.userLog("进入阶段：WPA 握手 4/4")
+                    }
+                    is WifiLogEvent.KeyNegotiationCompleted -> {
+                        sink.connectionState(ManagedConnectionState(
+                            ManagedConnectionStateType.SUCCEEDED,
+                            ManagedConnectionStage.WPA_HANDSHAKE_4_OF_4,
+                            4,
+                            event.bssid,
+                            receivedAtElapsed = android.os.SystemClock.elapsedRealtime(),
+                        ))
+                        sink.userLog("连接成功：密钥协商完成，MAC=${event.bssid}，SSID=${request.ssid}")
+                        if (!request.retainConnection) sink.userLog("测试连通性成功，立即断开临时网络")
+                        return ManagedResult.Connection(
+                            ManagedConnectionOutcome.SUCCESS, request.ssid, networkId, configurationPrepared,
+                        )
+                    }
+                    is WifiLogEvent.PasswordError -> if (request.passwordError) {
+                        sink.userLog("连接失败：密码错误")
+                        return ManagedResult.Connection(
+                            ManagedConnectionOutcome.FAILED, request.ssid, networkId, configurationPrepared,
+                        )
+                    } else sink.userLog("检测到密码错误，当前配置未将其设为终止条件")
+                    is WifiLogEvent.HandshakeFailed -> {
+                        sink.userLog("连接失败：WPA 四次握手失败")
+                        return ManagedResult.Connection(
+                            ManagedConnectionOutcome.FAILED, request.ssid, networkId, configurationPrepared,
+                        )
+                    }
+                    is WifiLogEvent.AssociationRejected -> {
+                        val reason = event.reason?.let { "，原因=$it" }.orEmpty()
+                        sink.userLog("连接失败：路由器拒绝接入$reason")
+                        return ManagedResult.Connection(
+                            ManagedConnectionOutcome.REJECTED,
+                            request.ssid,
+                            networkId,
+                            configurationPrepared,
+                            event.reason,
+                        )
+                    }
+                    is WifiLogEvent.Disconnected -> sink.userLog(
+                        "连接过程中发生断开" +
+                            event.bssid?.let { "，MAC=$it" }.orEmpty() +
+                            event.reason?.let { "，原因=$it" }.orEmpty(),
+                    )
+                }
+            }
+        } finally {
+            subscription.close()
+            temporary?.let { handle ->
+                try {
+                    handle.close()
+                    sink.userLog("已断开测试连接并删除测试配置")
+                } catch (error: Throwable) {
+                    sink.userLog("清理测试连接配置失败：${error.message ?: error.javaClass.name}")
+                    throw error
+                }
+            }
+        }
+    }
+
+    private fun stageState(stage: ManagedConnectionStage): ManagedConnectionState {
+        val step = when (stage) {
+            ManagedConnectionStage.WPA_HANDSHAKE_1_OF_4 -> 1
+            ManagedConnectionStage.WPA_HANDSHAKE_2_OF_4 -> 2
+            ManagedConnectionStage.WPA_HANDSHAKE_3_OF_4 -> 3
+            ManagedConnectionStage.WPA_HANDSHAKE_4_OF_4 -> 4
+            else -> null
+        }
+        return ManagedConnectionState(
+            if (step == null) ManagedConnectionStateType.ASSOCIATION_STARTED else ManagedConnectionStateType.HANDSHAKE,
+            stage, step, receivedAtElapsed = android.os.SystemClock.elapsedRealtime(),
+        )
+    }
+
+    private fun systemBackendState(includeResults: Boolean): ManagedState {
+        val state = systemState()
+        val available = (state as? WifiState.System)?.data is
+            io.github.bszapp.wifitoolbox.contract.wifilist.SystemScanData.Enabled
+        val link = if (available && includeResults) state?.connection?.toWorldLinkInfo() else null
+        return ManagedState(
+            available = available,
+            scanResults = if (!available || !includeResults) emptyList() else state?.scanResults.orEmpty().map { item ->
+                WorldNetwork(
+                    item.SSID.orEmpty(), item.BSSID.orEmpty(), item.frequency, item.level,
+                    item.capabilities.orEmpty(), item.wpsDeviceInfo(), item.channelWidth, item.centerFreq0, item.centerFreq1,
+                )
+            },
+            scanning = available && state?.isScanning == true,
+            link = link,
+            supportsWps = false,
+            supportsLocalMac = false,
+        )
+    }
+
+    private val silentSink = object : ManagedEventSink {
+        override fun ensureRunning() = Unit
+        override fun userLog(text: String, time: Long) = Unit
+    }
+
+    override fun close() = Unit
+}
+

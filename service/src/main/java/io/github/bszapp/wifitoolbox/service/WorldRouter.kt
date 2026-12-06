@@ -11,6 +11,7 @@ import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
 import io.github.bszapp.wifitoolbox.contract.world.WorldWire
 import io.github.bszapp.wifitoolbox.contract.world.inputCount
 import io.github.bszapp.wifitoolbox.contract.world.outputCount
+import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleKindAt
 import java.util.UUID
 
 internal data class ManagerInput(val name: String, val mode: Int)
@@ -50,11 +51,11 @@ internal class WorldRouter {
     private var bottomInterfaceAccess = false
     private var androidSourceAvailable = false
 
-    private val androidId = addModule(ModuleKind.ANDROID, x = 0, y = 120)
-    private val scanId = addModule(ModuleKind.SCANNER, x = 540, y = 0)
-    private val defaultSplitterId = addModule(ModuleKind.SPLITTER, x = 540, y = 250)
-    private val connectionId = addModule(ModuleKind.CONNECTION, x = 810, y = 0)
-    private val auditId = addModule(ModuleKind.AUDIT, x = 810, y = 430)
+    private val androidId = addModule(io.github.bszapp.wifitoolbox.contract.world.modules.androidNetwork.AndroidNetworkKind, x = 0, y = 120)
+    private val scanId = addModule(io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerKind, x = 540, y = 0)
+    private val defaultSplitterId = addModule(io.github.bszapp.wifitoolbox.contract.world.WorldSplitterKind, x = 540, y = 250)
+    private val connectionId = addModule(io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionKind, x = 810, y = 0)
+    private val auditId = addModule(io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.SecurityAuditKind, x = 810, y = 430)
     private var scannerOutputs = emptySet<Long>()
     private var pendingScanFeedback = false
     private var currentSnapshot: WorldSnapshot
@@ -73,6 +74,12 @@ internal class WorldRouter {
     fun snapshot(): WorldSnapshot {
         ensureOpen()
         return currentSnapshot
+    }
+
+    @Synchronized
+    fun module(worldId: String, moduleId: Long): WorldModule {
+        ensureWorld(worldId)
+        return requireNotNull(modules[moduleId]) { "模块已移除" }
     }
 
     private fun connectionUuid(edgeId: Long): String = UUID.nameUUIDFromBytes(
@@ -98,7 +105,11 @@ internal class WorldRouter {
         ensureWorld(worldId)
         require(moduleId in modules) { "模块已移除" }
         return edges.values.asSequence()
-            .filter { it.from.moduleId == moduleId && bindings[it.id]?.type == type }
+            .filter { edge ->
+                val binding = bindings[edge.id]
+                binding?.source?.moduleId == moduleId && binding.type == type &&
+                    modules[edge.to.moduleId]?.kind?.isWorldSplitter() != true
+            }
             .sortedWith(compareBy<Edge> { it.from.index }.thenBy { it.id })
             .map { connectionUuid(it.id) }
             .toList()
@@ -183,7 +194,7 @@ internal class WorldRouter {
             val x = sibling?.x ?: generateSequence(-270) { it - 270 }.first { column ->
                 modules.values.none { it.x == column }
             }
-            val id = addModule(ModuleKind.INTERFACE, name, x, sibling?.y ?: 0)
+            val id = addModule(io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceKind, name, x, sibling?.y ?: 0)
             modules[id] = modules.getValue(id).copy(radio = iface.phy)
             interfaces[name] = id
         }
@@ -205,8 +216,8 @@ internal class WorldRouter {
             if (current != null && automaticManagedBranchValid(name, current)) return@forEachIndexed
             if (current != null) removeAutomaticManagedBranch(name)
             val y = 560 + index * 180
-            val manager = addModule(ModuleKind.CARD_MANAGER, x = 0, y = y)
-            val splitter = addModule(ModuleKind.SPLITTER, x = 540, y = y)
+            val manager = addModule(io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerKind, x = 0, y = y)
+            val splitter = addModule(io.github.bszapp.wifitoolbox.contract.world.WorldSplitterKind, x = 540, y = y)
             automaticManagedBranches[name] = AutomaticManagedBranch(manager, splitter)
             connectNext(requireNotNull(interfaces[name]), manager)
             connectNext(manager, splitter)
@@ -225,7 +236,7 @@ internal class WorldRouter {
             }
             if (current != null) removeAutomaticMonitorBranch(phy)
             val y = 560 + wlanNames.size * 180 + index * 180
-            val capture = addModule(ModuleKind.CAPTURE, x = 540, y = y)
+            val capture = addModule(io.github.bszapp.wifitoolbox.contract.world.modules.capture.CaptureKind, x = 540, y = y)
             automaticMonitorBranches[phy] = AutomaticMonitorBranch(name, capture)
             connectNext(requireNotNull(automaticManagedBranches[name]).manager, capture)
         }
@@ -233,8 +244,8 @@ internal class WorldRouter {
 
     private fun automaticManagedBranchValid(name: String, branch: AutomaticManagedBranch): Boolean {
         val source = interfaces[name] ?: return false
-        return modules[branch.manager]?.kind == ModuleKind.CARD_MANAGER &&
-            modules[branch.splitter]?.kind == ModuleKind.SPLITTER &&
+        return modules[branch.manager]?.kind == io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerKind &&
+            modules[branch.splitter]?.kind?.isWorldSplitter() == true &&
             hasEdge(source, branch.manager) && hasEdge(branch.manager, branch.splitter) &&
             hasEdge(branch.splitter, connectionId) &&
             hasEdge(branch.splitter, auditId)
@@ -242,7 +253,7 @@ internal class WorldRouter {
 
     private fun automaticMonitorBranchValid(branch: AutomaticMonitorBranch): Boolean {
         val manager = automaticManagedBranches[branch.interfaceName]?.manager ?: return false
-        return modules[branch.capture]?.kind == ModuleKind.CAPTURE && hasEdge(manager, branch.capture)
+        return modules[branch.capture]?.kind == io.github.bszapp.wifitoolbox.contract.world.modules.capture.CaptureKind && hasEdge(manager, branch.capture)
     }
 
     private fun hasEdge(from: Long, to: Long): Boolean =
@@ -274,7 +285,7 @@ internal class WorldRouter {
         ensureWorld(worldId)
         when (operation) {
             0 -> {
-                val kind = ModuleKind.entries.getOrNull(firstPort) ?: error("无效的模块类型")
+                val kind = worldModuleKindAt(firstPort)
                 require(!kind.external) { "外置模块由系统提供" }
                 addModule(kind, x = first.toInt(), y = second.toInt())
             }
@@ -305,7 +316,7 @@ internal class WorldRouter {
     fun interfaceName(worldId: String, moduleId: Long): String {
         ensureWorld(worldId)
         val module = requireNotNull(modules[moduleId]) { "网卡映射已移除" }
-        require(module.kind == ModuleKind.INTERFACE) { "不是外置网卡映射" }
+        require(module.kind == io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceKind) { "不是外置网卡映射" }
         return module.name
     }
 
@@ -329,20 +340,13 @@ internal class WorldRouter {
     }
 
     @Synchronized
-    fun auditReady(worldId: String, moduleId: Long): Boolean {
-        ensureWorld(worldId)
-        val module = requireNotNull(modules[moduleId]) { "模块已移除" }
-        return module.kind == ModuleKind.AUDIT && module.recipe == WorldRecipe.AUDIT
-    }
-
-    @Synchronized
     fun validMonitorEndpoint(endpoint: Long): Boolean =
-        modules[endpoint]?.kind == ModuleKind.CARD_MANAGER && usableManagers[endpoint]?.mode == 6
+        modules[endpoint]?.kind == io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerKind && usableManagers[endpoint]?.mode == 6
 
     @Synchronized
     fun validManagedEndpoint(endpoint: Long): Boolean = when {
         endpoint == androidId -> androidSourceAvailable
-        modules[endpoint]?.kind == ModuleKind.CARD_MANAGER -> usableManagers[endpoint]?.mode == 2
+        modules[endpoint]?.kind == io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerKind -> usableManagers[endpoint]?.mode == 2
         else -> false
     }
 
@@ -381,8 +385,8 @@ internal class WorldRouter {
         require(from.index in 0 until source.kind.outputCount()) { "输出端口不存在" }
         require(to.index in 0 until sink.kind.inputCount()) { "输入端口不存在" }
         require(edges.values.none { it.from == from || it.to == to }) { "连接点已使用" }
-        if (source.kind == ModuleKind.INTERFACE && sink.kind == ModuleKind.CARD_MANAGER) {
-            require(edges.values.none { it.from.moduleId == source.id && modules[it.to.moduleId]?.kind == ModuleKind.CARD_MANAGER }) {
+        if (source.kind == io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceKind && sink.kind == io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerKind) {
+            require(edges.values.none { it.from.moduleId == source.id && modules[it.to.moduleId]?.kind == io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerKind }) {
                 "这个网卡接口已经连接网卡管理器"
             }
         }
@@ -417,10 +421,10 @@ internal class WorldRouter {
 
         modules.forEach { (id, module) ->
             when (module.kind) {
-                ModuleKind.ANDROID -> if (androidSourceAvailable) {
+                io.github.bszapp.wifitoolbox.contract.world.modules.androidNetwork.AndroidNetworkKind -> if (androidSourceAvailable) {
                     publish(id, FlowType.MANAGED, id, "系统API")
                 }
-                ModuleKind.INTERFACE -> publish(id, FlowType.INTERFACE, sourceName = module.name)
+                io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceKind -> publish(id, FlowType.INTERFACE, sourceName = module.name)
                 else -> Unit
             }
         }
@@ -434,24 +438,24 @@ internal class WorldRouter {
             if (bindings.putIfAbsent(edge.id, binding) != null) continue
             val sink = modules.getValue(edge.to.moduleId)
             // 多输入扫描控制器等到全部上游到达后再决定输出。
-            if (sink.kind == ModuleKind.SCANNER || sink.kind.panel) continue
+            if (sink.kind == io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerKind || sink.kind.panel) continue
             val mode = binding.managerMode ?: interfaceModes[modules[binding.backend]?.name]
             val recipe = sink.kind.recipes.firstOrNull { it.matches(mapOf(binding.type to 1), mode) } ?: continue
-            if (sink.kind == ModuleKind.SPLITTER) {
+            if (sink.kind.isWorldSplitter()) {
                 for (child in outgoing[sink.id].orEmpty()) {
                     queue.add(child to binding)
                 }
             } else if (recipe.output != null && emitted.add(sink.id)) {
                 when (sink.kind) {
-                    ModuleKind.CARD_MANAGER -> {
+                    io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerKind -> {
                         val name = binding.sourceName ?: continue
                         val managerMode = interfaceModes[name] ?: continue
                         if (usableManagers[sink.id] != ManagerInput(name, managerMode)) continue
                         when (recipe) {
-                            WorldRecipe.MANAGER -> {
+                            io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerManagedRecipe -> {
                                 publish(sink.id, FlowType.MANAGED, sink.id, name, managerMode)
                             }
-                            WorldRecipe.MONITOR_MANAGER -> {
+                            io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerMonitorRecipe -> {
                                 publish(sink.id, FlowType.MONITOR, sink.id, name, managerMode)
                             }
                             else -> Unit
@@ -462,22 +466,36 @@ internal class WorldRouter {
             }
         }
         // 扫描流只可被功能页消费。直接送入另一个扫描控制器的输出在下一轮参与其配方。
+        fun deliverScanEdge(edge: Edge, binding: Binding, visited: MutableSet<Long>) {
+            if (!visited.add(edge.id)) return
+            bindings[edge.id] = binding
+            val sink = modules.getValue(edge.to.moduleId)
+            if (sink.kind.isWorldSplitter()) {
+                outgoing[sink.id].orEmpty().forEach { child -> deliverScanEdge(child, binding, visited) }
+            }
+        }
         fun deliverScans(sources: Set<Long>) {
+            val visited = mutableSetOf<Long>()
             for (source in sources) for (edge in outgoing[source].orEmpty()) {
-                bindings[edge.id] = Binding(WorldPort(source, edge.from.index), FlowType.SCAN, source,
+                deliverScanEdge(
+                    edge,
+                    Binding(WorldPort(source, edge.from.index), FlowType.SCAN, source),
+                    visited,
                 )
             }
         }
-        val scanners = modules.values.filter { it.kind == ModuleKind.SCANNER }
+        val scanners = modules.values.filter { it.kind == io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerKind }
         val previous = scannerOutputs.intersect(scanners.mapTo(hashSetOf()) { it.id })
         deliverScans(previous)
         val scannerInputs = scanners.associate { it.id to inputCounts(it.id) }
-        val matchedScanners = scannerInputs.filterValues { WorldRecipe.SCAN.matches(it, null) }.keys
+        val matchedScanners = scannerInputs.filterValues { io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerRecipe.matches(it, null) }.keys
         val next = matchedScanners
-        for (source in previous) outgoing[source].orEmpty().forEach { bindings.remove(it.id) }
+        bindings.entries.removeAll { (_, binding) ->
+            binding.type == FlowType.SCAN && binding.source.moduleId in previous
+        }
         scannerOutputs = next
         deliverScans(next)
-        pendingScanFeedback = scanners.any { WorldRecipe.SCAN.matches(inputCounts(it.id), null) != (it.id in matchedScanners) }
+        pendingScanFeedback = scanners.any { io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerRecipe.matches(inputCounts(it.id), null) != (it.id in matchedScanners) }
 
         val errors = mutableMapOf<Long, String>()
         for ((id, module) in modules.toMap()) {
@@ -486,8 +504,8 @@ internal class WorldRouter {
             val mode = input?.let { interfaceModes[modules[it.backend]?.name] }
             val recipes = module.kind.recipes
             val recipe = when (module.kind) {
-                ModuleKind.ANDROID -> WorldRecipe.SYSTEM.takeIf { androidSourceAvailable }
-                ModuleKind.SCANNER -> WorldRecipe.SCAN.takeIf { id in matchedScanners }
+                io.github.bszapp.wifitoolbox.contract.world.modules.androidNetwork.AndroidNetworkKind -> io.github.bszapp.wifitoolbox.contract.world.modules.androidNetwork.AndroidNetworkSystemRecipe.takeIf { androidSourceAvailable }
+                io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerKind -> io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerRecipe.takeIf { id in matchedScanners }
                 else -> recipes.firstOrNull { it.matches(counts, mode) }
             }
             val error = managerErrors[id]
@@ -499,10 +517,10 @@ internal class WorldRouter {
             }
             val reason = when {
                 error != null -> error
-                module.kind == ModuleKind.INTERFACE -> interfaceModes[module.name]?.let {
+                module.kind == io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceKind -> interfaceModes[module.name]?.let {
                     when (it) { 2 -> "managed模式"; 6 -> "monitor模式"; else -> "系统接口类型$it" }
                 }
-                module.kind == ModuleKind.CARD_MANAGER && recipe != null && id !in usableManagers -> "网卡管理会话启动中"
+                module.kind == io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerKind && recipe != null && id !in usableManagers -> "网卡管理会话启动中"
                 status == ModuleStatus.BLOCKED && FlowType.INTERFACE in counts && recipes.any { it.interfaceMode != null } -> "网卡模式不符合配方"
                 status == ModuleStatus.BLOCKED -> "输入不符合配方，" + counts.entries.joinToString("，") { it.key.label + "数量" + it.value }
                 else -> null
@@ -517,7 +535,7 @@ internal class WorldRouter {
         }
         return WorldSnapshot(
             id, revision, modules.values.toList(), userWires + mappedWires,
-            errors, emptyList(),
+            errors,
         )
     }
 }

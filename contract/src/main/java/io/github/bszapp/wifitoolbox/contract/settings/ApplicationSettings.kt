@@ -1,5 +1,7 @@
 package io.github.bszapp.wifitoolbox.contract.settings
 
+import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleSettings
+
 class ThemeSettings : SettingGroup("theme") {
     val colorMode = EnumStringSetting(
         key = "colorMode",
@@ -30,12 +32,10 @@ class ThemeSettings : SettingGroup("theme") {
 
 class ApplicationSettings : RootSettings() {
     val theme = ThemeSettings()
-    val pskSecurityAudit = PskSecurityAuditSettings()
     val logPanel = AuditLogPanelConfigSetting()
 
     override val children: List<SettingItem> = listOf(
         theme,
-        pskSecurityAudit,
         logPanel,
-    )
+    ) + worldModuleSettings()
 }

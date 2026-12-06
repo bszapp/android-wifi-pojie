@@ -2,12 +2,12 @@
 
 package qa
 
-import io.github.bszapp.wifitoolbox.contract.task.AuditRecord
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiStage
-import io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditConfig
-import io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditNetworkInput
-import io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditNetworkState
-import io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditTaskInput
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.AuditRecord
+import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionStage as ConnectWifiStage
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.PskSecurityAuditConfig
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.PskSecurityAuditNetworkInput
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.PskSecurityAuditNetworkState
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.PskSecurityAuditTaskInput
 import io.github.bszapp.wifitoolbox.contract.task.TaskExecutionState
 import io.github.bszapp.wifitoolbox.contract.task.TaskLogEntry
 import io.github.bszapp.wifitoolbox.contract.task.TaskLogState
@@ -16,10 +16,10 @@ import io.github.bszapp.wifitoolbox.contract.task.TaskRequestPayload
 import io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot
 import io.github.bszapp.wifitoolbox.contract.task.TaskStartRequest
 import io.github.bszapp.wifitoolbox.contract.task.TrackedTaskState
-import io.github.bszapp.wifitoolbox.contract.task.WpsSecurityAuditConfig
-import io.github.bszapp.wifitoolbox.contract.task.WpsSecurityAuditPhase
-import io.github.bszapp.wifitoolbox.contract.task.WpsSecurityAuditTaskInput
-import io.github.bszapp.wifitoolbox.contract.task.WpsSecurityAuditTarget
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.WpsSecurityAuditConfig
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.WpsSecurityAuditPhase
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.WpsSecurityAuditTaskInput
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.WpsSecurityAuditTarget
 import io.github.bszapp.wifitoolbox.ui.model.MergedWifiGroup
 
 /** 已连接 ChinaNet-Home 的分组（连接页 WifiDetailSheet 首图常用）。 */
@@ -146,10 +146,10 @@ fun qaPskSecurityAuditTracked(): TrackedTaskState {
         snapshot = TaskSnapshot(
             taskId = 9L,
             request = TaskStartRequest(
-                TaskRequestPayload.PskSecurityAudit(PskSecurityAuditTaskInput(PskSecurityAuditConfig(), inputs[0])),
+                PskSecurityAuditRequest(PskSecurityAuditTaskInput(PskSecurityAuditConfig(), inputs[0])),
             ),
             state = TaskExecutionState.RUNNING,
-            progress = TaskProgress.PskSecurityAudit(
+            progress = PskSecurityAuditProgress(
                 revision = 183L,
                 networkCount = 5,
                 config = PskSecurityAuditConfig(),
@@ -234,10 +234,10 @@ fun qaWpsAuditTracked(): TrackedTaskState {
         snapshot = TaskSnapshot(
             taskId = 12L,
             request = TaskStartRequest(
-                TaskRequestPayload.WpsSecurityAudit(WpsSecurityAuditTaskInput(WpsSecurityAuditConfig(), targets)),
+                WpsSecurityAuditRequest(WpsSecurityAuditTaskInput(WpsSecurityAuditConfig(), targets)),
             ),
             state = TaskExecutionState.RUNNING,
-            progress = TaskProgress.WpsSecurityAudit(
+            progress = WpsSecurityAuditProgress(
                 revision = 2L,
                 networkCount = 2,
                 config = WpsSecurityAuditConfig(),

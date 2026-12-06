@@ -37,9 +37,6 @@ import io.github.bszapp.wifitoolbox.ui.navigation.Route
 import io.github.bszapp.wifitoolbox.ui.navigation.rememberNavigator
 import io.github.bszapp.wifitoolbox.ui.theme.ColorMode
 import io.github.bszapp.wifitoolbox.ui.theme.LocalColorMode
-import io.github.bszapp.wifitoolbox.ui.screen.old.ListPageContent
-import io.github.bszapp.wifitoolbox.ui.screen.UsbMonitorTaskContentPreview
-import io.github.bszapp.wifitoolbox.ui.screen.UsbMonitorTaskContentWaitingPreview
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.ConnectWifiTaskSheetConfigPreview
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.ConnectWifiTaskSheetTaskPreview
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.MonitorCaptureClearSheetPreview
@@ -47,9 +44,9 @@ import io.github.bszapp.wifitoolbox.ui.widget.wifilist.MonitorCaptureSheetPrevie
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.MonitorDeviceDetailSheetHandshakeTestPreview
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.MonitorDeviceDetailSheetPreview
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.MonitorModeSheetPreview
-import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.PskSecurityAuditHistoryContent
-import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.PskSecurityAuditTaskSheet
-import io.github.bszapp.wifitoolbox.ui.psksecurityaudit.WpsSecurityAuditTaskSheet
+import io.github.bszapp.wifitoolbox.ui.world.modules.securityAudit.PskSecurityAuditHistoryContent
+import io.github.bszapp.wifitoolbox.ui.world.modules.securityAudit.PskSecurityAuditTaskSheet
+import io.github.bszapp.wifitoolbox.ui.world.modules.securityAudit.WpsSecurityAuditTaskSheet
 import io.github.bszapp.wifitoolbox.ui.hashcat.HashcatScreenActions
 import io.github.bszapp.wifitoolbox.ui.hashcat.HashcatScreenContent
 import io.github.bszapp.wifitoolbox.ui.hashcat.HashcatSheetPage
@@ -100,8 +97,6 @@ private val qaScenes = listOf(
     "sheet-wps-pbc",
     "sheet-wps-pin-input",
     "sheet-wps-pin-task",
-    "sheet-usb",
-    "sheet-usb-waiting",
     "sheet-device-detail",
     "sheet-device-handshake-test",
     "sheet-wifi-detail",
@@ -159,24 +154,15 @@ private fun QaListPage(
     auditBatch: io.github.bszapp.wifitoolbox.contract.task.TrackedTaskState? = null,
     currentTask: io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot? = null,
 ) {
-    ListPageContent(
-        state = qaListPageState(wifiState, modeState, submode, auditTasks)
-            .copy(currentTask = currentTask),
-        actions = QaListPageActions(),
-        wifiListContent = { modifier, listState, contentPadding, _, _ ->
-            WifiListContent(
-                state = qaWifiListPageState(
-                    wifiState, modeState, submode,
-                    auditTasks = auditTasks,
-                    auditBatch = auditBatch,
-                    currentTask = currentTask,
-                ),
-                actions = QaWifiListPageActions(),
-                modifier = modifier,
-                listState = listState,
-                contentPadding = contentPadding,
-            )
-        },
+    WifiListContent(
+        state = qaWifiListPageState(
+            wifiState, modeState, submode,
+            auditTasks = auditTasks,
+            auditBatch = auditBatch,
+            currentTask = currentTask,
+        ),
+        actions = QaWifiListPageActions(),
+        modifier = Modifier.fillMaxSize(),
     )
 }
 
@@ -240,8 +226,6 @@ private fun qaSceneContent(name: String) {
         "sheet-wps-pbc" -> WpsPbcTaskSheetPreview()
         "sheet-wps-pin-input" -> WpsPinInputSheetPreview()
         "sheet-wps-pin-task" -> WpsPinTaskSheetPreview()
-        "sheet-usb" -> UsbMonitorTaskContentPreview()
-        "sheet-usb-waiting" -> UsbMonitorTaskContentWaitingPreview()
         "sheet-device-detail" -> MonitorDeviceDetailSheetPreview()
         "sheet-device-handshake-test" -> MonitorDeviceDetailSheetHandshakeTestPreview()
         "sheet-wifi-detail" -> PreviewSheetHost {

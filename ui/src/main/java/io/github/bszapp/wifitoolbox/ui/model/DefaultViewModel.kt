@@ -5,18 +5,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.bszapp.wifitoolbox.contract.AppControllerProvider
 import io.github.bszapp.wifitoolbox.contract.IAppController
-import io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot
-import io.github.bszapp.wifitoolbox.contract.task.TaskStartRequest
-import io.github.bszapp.wifitoolbox.contract.task.TaskUpdateRequest
-import io.github.bszapp.wifitoolbox.contract.task.TaskExecutionState
-import io.github.bszapp.wifitoolbox.contract.task.TaskRequestPayload
-import io.github.bszapp.wifitoolbox.contract.task.WpsPbcTaskInput
-import io.github.bszapp.wifitoolbox.contract.task.TrackedTaskState
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTarget
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTaskConfig
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTaskInput
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTaskType
-import io.github.bszapp.wifitoolbox.ui.model.task.TaskTracker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -38,7 +26,6 @@ class DefaultViewModel(app: Application) : AndroidViewModel(app) {
     val appLogs = controller.appLogs
     val terminals = controller.terminals
     val tasks = controller.tasks
-    val pskSecurityAudit by lazy { PskSecurityAuditUiState(app, controller, viewModelScope) }
     val containerState = controller.containers.state
     val wifiQrCamera = controller.wifiQrCamera
     private val _scannedWifiNetwork = MutableStateFlow<WifiQrNetwork?>(null)
@@ -61,35 +48,6 @@ class DefaultViewModel(app: Application) : AndroidViewModel(app) {
         scope = viewModelScope,
         assets = app.assets,
     ) }
-    private val taskTracker = TaskTracker(controller.tasks, viewModelScope)
-    val currentTask: StateFlow<TaskSnapshot?> = taskTracker.currentTask
-    val displayedTask: StateFlow<TrackedTaskState?> = taskTracker.trackedTask
-    private val _wpsPinForm = MutableStateFlow<WpsPinFormState?>(null)
-    val wpsPinForm: StateFlow<WpsPinFormState?> = _wpsPinForm
-
-    fun openWpsPin(ssid: String) { _wpsPinForm.value = WpsPinFormState(ssid) }
-    fun dismissWpsPinForm() { _wpsPinForm.value = _wpsPinForm.value?.copy(visible = false) }
-    fun wpsPinFormDismissed() { if (_wpsPinForm.value?.visible == false) _wpsPinForm.value = null }
-    fun startWpsPin(pin: String, localMac: String, interfaceName: String) {
-        val form = _wpsPinForm.value ?: return
-        if (form.submitting) return
-        _wpsPinForm.value = form.copy(submitting = true)
-        viewModelScope.launch {
-            try {
-                startTask(TaskStartRequest.wpsPin(form.ssid, pin, localMac.trim().takeIf { it.isNotEmpty() }, interfaceName))
-                _wpsPinForm.value = _wpsPinForm.value?.copy(visible = false)
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // 启动失败由 App.TaskController 的统一错误广播报告，保留输入表单。
-            } finally { _wpsPinForm.value = _wpsPinForm.value?.copy(submitting = false) }
-        }
-    }
-
-    fun connectCapturedWpsNetwork(network: io.github.bszapp.wifitoolbox.contract.task.WpsCapturedNetwork) {
-        acceptWifiQrNetwork(WifiQrNetwork(network.ssid, network.password))
-    }
-
     private val confirmationDialogManager =
         UiConfirmationDialogManager(viewModelScope)
     val confirmationDialogs = confirmationDialogManager.dialogs
@@ -122,78 +80,6 @@ class DefaultViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
-
-    private var nextConnectWifiSheetCloseRequestId = 1L
-    private val _connectWifiSheetCloseRequest =
-        MutableStateFlow<ConnectWifiSheetCloseRequest?>(null)
-    val connectWifiSheetCloseRequest:
-        StateFlow<ConnectWifiSheetCloseRequest?> =
-        _connectWifiSheetCloseRequest
-
-    suspend fun startTask(request: TaskStartRequest): Long = taskTracker.startTask(request)
-
-    suspend fun startWpsPbcTask(input: WpsPbcTaskInput): Long {
-        val running = tasks.state.value.tasks.values.filter {
-            it.snapshot.state == TaskExecutionState.RUNNING && it.snapshot.request.payload is TaskRequestPayload.WpsPbc
-        }.maxByOrNull { it.snapshot.taskId }
-        if (running != null) {
-            displayTask(running.snapshot.taskId)
-            return running.snapshot.taskId
-        }
-        return startTask(TaskStartRequest.wpsPbc(input))
-    }
-
-    suspend fun startUsbMonitorTask(): Long = startTask(TaskStartRequest.usbMonitor())
-
-    fun stopUsbMonitorTask() {
-        currentTask.value?.takeIf {
-            it.request.payload is io.github.bszapp.wifitoolbox.contract.task.TaskRequestPayload.UsbMonitor
-        }?.let { controller.tasks.stopTask(it.taskId) }
-    }
-
-    suspend fun startSavedNetworkConnectTask(
-        networkId: Int,
-        type: ConnectWifiTaskType,
-        config: ConnectWifiTaskConfig,
-    ): Long = startTask(
-        TaskStartRequest.connectWifi(
-            input = ConnectWifiTaskInput(
-                type = type,
-                target = ConnectWifiTarget.SavedNetwork(networkId),
-            ),
-            config = config,
-        ),
-    )
-
-    suspend fun startTemporaryNetworkConnectTask(
-        ssid: String,
-        password: String,
-        config: ConnectWifiTaskConfig,
-    ): Long = startTask(
-        TaskStartRequest.connectWifi(
-            input = ConnectWifiTaskInput(
-                type = ConnectWifiTaskType.CONNECT_TO_NETWORK,
-                target = ConnectWifiTarget.TemporaryNetwork(ssid, password),
-            ),
-            config = config,
-        ),
-    )
-
-    suspend fun startNetworkCardConnectTask(
-        ssid: String,
-        passwords: List<String>,
-        mac: String?,
-        name: String?,
-        config: ConnectWifiTaskConfig,
-    ): Long = startTask(
-        TaskStartRequest.connectWifi(
-            input = ConnectWifiTaskInput(
-                type = ConnectWifiTaskType.CONNECT_TO_NETWORK,
-                target = ConnectWifiTarget.NetworkCard(ssid, passwords, mac, name),
-            ),
-            config = config,
-        ),
-    )
 
     fun showConfirmationDialog(
         title: String,
@@ -230,48 +116,6 @@ class DefaultViewModel(app: Application) : AndroidViewModel(app) {
     fun confirmationDialogDismissFinished(dialogId: Long) {
         confirmationDialogManager.onDismissFinished(dialogId)
     }
-
-    fun confirmSavedConfigurationConnectivityTest(
-        sheetInstanceId: String,
-        ssid: String,
-        password: String,
-        config: ConnectWifiTaskConfig,
-    ) {
-        showConfirmationDialog(
-            title = "确认开始测试",
-            content = "该网络存在已保存配置。开始后会永久删除原配置，测试结束时只删除测试配置，不会恢复原配置。确定继续？",
-            confirmButtonText = "开始",
-            onConfirmed = {
-                runCatching {
-                    startTemporaryNetworkConnectTask(
-                        ssid = ssid,
-                        password = password,
-                        config = config,
-                    )
-                }.onSuccess {
-                    _connectWifiSheetCloseRequest.value =
-                        ConnectWifiSheetCloseRequest(
-                            id = nextConnectWifiSheetCloseRequestId++,
-                            sheetInstanceId = sheetInstanceId,
-                        )
-                }
-            },
-        )
-    }
-
-    fun consumeConnectWifiSheetCloseRequest(requestId: Long) {
-        if (_connectWifiSheetCloseRequest.value?.id == requestId) {
-            _connectWifiSheetCloseRequest.value = null
-        }
-    }
-
-    fun displayTask(taskId: Long) = taskTracker.track(taskId)
-
-    fun stopDisplayedTask() = taskTracker.stopTrackedTask()
-
-    fun updateDisplayedTask(update: TaskUpdateRequest) = taskTracker.updateTrackedTask(update)
-
-    fun closeDisplayedTask() = taskTracker.clearTracking()
 
     fun installContainer() = controller.containers.install()
     fun updateContainer() = controller.containers.update()

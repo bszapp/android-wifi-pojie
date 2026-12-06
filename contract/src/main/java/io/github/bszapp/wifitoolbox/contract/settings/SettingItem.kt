@@ -147,6 +147,9 @@ abstract class SettingGroup(
 abstract class RootSettings : SettingGroup("root") {
     protected abstract override val children: List<SettingItem>
 
+    fun setting(key: String): SettingItem =
+        requireNotNull(children.firstOrNull { it.key == key }) { "设置项未注册：$key" }
+
     fun toRootJson(lastVersion: Long): JSONObject = JSONObject().apply {
         put("lastVersion", lastVersion)
         children.forEach { child ->

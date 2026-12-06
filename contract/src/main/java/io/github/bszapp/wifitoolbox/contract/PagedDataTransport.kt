@@ -62,6 +62,19 @@ object PagedDataTransport {
         } finally { parcel.recycle() }
     }
 
+    /** 通用模块事务只恢复Parcelable，不识别具体模块消息类型。 */
+    fun decode(fd: ParcelFileDescriptor): Parcelable {
+        val data = readBytes(fd)
+        val parcel = Parcel.obtain()
+        return try {
+            parcel.unmarshall(data, 0, data.size)
+            parcel.setDataPosition(0)
+            requireNotNull(parcel.readParcelable(PagedDataTransport::class.java.classLoader)) {
+                "分页数据为空"
+            }
+        } finally { parcel.recycle() }
+    }
+
     fun <T : Parcelable> decodeList(fd: ParcelFileDescriptor, type: Class<T>): List<T> {
         val data = readBytes(fd)
         val parcel = Parcel.obtain()

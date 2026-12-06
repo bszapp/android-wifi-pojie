@@ -8,18 +8,13 @@ import io.github.bszapp.wifitoolbox.contract.container.ContainerState;
 import io.github.bszapp.wifitoolbox.contract.androidapi.AndroidApiRequest;
 import io.github.bszapp.wifitoolbox.contract.androidapi.AndroidApiResponse;
 import io.github.bszapp.wifitoolbox.contract.startup.StartupInfo;
-import io.github.bszapp.wifitoolbox.contract.task.TaskStartRequest;
-import io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot;
-import io.github.bszapp.wifitoolbox.contract.task.TaskUpdateRequest;
 import io.github.bszapp.wifitoolbox.service.IMainServiceCallback;
 import io.github.bszapp.wifitoolbox.service.IServiceLogCallback;
 import io.github.bszapp.wifitoolbox.service.ITerminalManagerCallback;
-import io.github.bszapp.wifitoolbox.service.ITaskManagerCallback;
+import io.github.bszapp.wifitoolbox.service.ITaskLogCallback;
 import io.github.bszapp.wifitoolbox.service.IContainerSystemCallback;
 import io.github.bszapp.wifitoolbox.service.IHashcatCallback;
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatLaunch;
-import io.github.bszapp.wifitoolbox.contract.world.WorldConnectionStart;
-import io.github.bszapp.wifitoolbox.contract.world.WorldWpsStart;
 
 interface IMainService {
     void initializeStartupInfo(in StartupInfo startupInfo);
@@ -80,19 +75,11 @@ interface IMainService {
     void registerTerminalManagerCallback(ITerminalManagerCallback cb);
     void unregisterTerminalManagerCallback(ITerminalManagerCallback cb);
 
-    long startTask(in TaskStartRequest request);
-    boolean stopTask(long taskId);
-    boolean updateTask(long taskId, in TaskUpdateRequest update);
-    long getCurrentTaskId();
-    TaskSnapshot getTaskSnapshot(long taskId);
-    ParcelFileDescriptor getWpsCapturedNetworks(long taskId, int fromIndex);
-    long[] getTaskLogRange(long taskId);
-    ParcelFileDescriptor getTaskLogs(long taskId, long fromIdInclusive, long toIdInclusive);
-    long[] getGlobalTaskLogRange();
-    ParcelFileDescriptor getGlobalTaskLogs(long fromIdInclusive, long toIdInclusive);
+    long[] getTaskLogRange();
+    ParcelFileDescriptor getTaskLogs(long fromIdInclusive, long toIdInclusive);
     oneway void clearTaskLogs();
-    void registerTaskManagerCallback(ITaskManagerCallback cb);
-    void unregisterTaskManagerCallback(ITaskManagerCallback cb);
+    void registerTaskLogCallback(ITaskLogCallback cb);
+    void unregisterTaskLogCallback(ITaskLogCallback cb);
 
     void startHashcat(in HashcatLaunch request, in ParcelFileDescriptor inputs);
     String startHashcatSpeedTest(in ParcelFileDescriptor program);
@@ -122,54 +109,15 @@ interface IMainService {
 
     // 追加在末尾，保持已有事务编号；仅在确认服务版本不旧后调用。
     long getContainerVersionCode();
-    // 字典只走流，事务编号追加；网络快照按最多 100 项分页。
-    long runPskSecurityAudit(in TaskStartRequest request, in ParcelFileDescriptor dictionary);
-    long joinPskSecurityAuditPool(in TaskStartRequest request);
-    ParcelFileDescriptor getPskSecurityAuditNetworks(long taskId, int fromIndex);
-    long[] getPskSecurityAuditTaskIds(int offset);
     // width / height / sensorOrientation；只传 Surface 句柄，不传视频字节。
     int[] getRearCameraConfiguration();
     void startCameraPreview(String sessionId, in Surface preview, in Surface analysis, ICameraPreviewCallback callback);
     void stopCameraPreview(String sessionId);
     void toggleSmartInterfaces();
-    // 旧批量顶层任务事务保留编号；新服务拒绝调用，避免创建多个通用任务。
-    long[] runPskSecurityAuditGroup(in TaskStartRequest request, in ParcelFileDescriptor dictionary, int taskCount);
-    long[] joinPskSecurityAuditPoolGroup(in TaskStartRequest request, int taskCount);
-    // 新事务只返回一个顶层弱密码检测任务 ID；taskCount 是内部测试记录数。
-    long runPskSecurityAuditRecords(in TaskStartRequest request, in ParcelFileDescriptor dictionary, int taskCount);
-    long joinPskSecurityAuditRecords(in TaskStartRequest request, int taskCount);
     void setMonitorFrequency(int frequencyMhz, boolean hopping);
     @nullable ParcelFileDescriptor getWorldSnapshot(String knownWorld, long revision);
     void editWorld(String world, int operation, long first, int firstPort, long second, int secondPort);
     void worldAction(String world, long module, int action, String argument, String value);
-    @nullable String requestWorldScan(String world, long module);
-    ParcelFileDescriptor getWorldScan(String world, long module);
-    ParcelFileDescriptor getWorldManagedInputs(String world, long module);
-    ParcelFileDescriptor getWorldCapture(String world, long module);
-    long getWorldCaptureNonHandshakeBytes(String world, long module);
-    ParcelFileDescriptor exportWorldCapture(String world, long module);
-    ParcelFileDescriptor exportWorldCaptureRecord(String world, long module, String bssid, String device, String handshake, String disconnection, in String[] subtypes);
-    ParcelFileDescriptor getWorldCaptureRecords(String world, long module, long session, in long[] ranges, String filter);
-    ParcelFileDescriptor getWorldRecordUpdates(String world, long module, long after);
-    ParcelFileDescriptor searchWorldRecords(String world, long module, long session, String keyword, long after, long through);
-    ParcelFileDescriptor getWorldCaptureDetail(String world, long module, long session, String bssid, String mac, String record, long cursor, String channel);
-    ParcelFileDescriptor getWorldCaptureChanges(String world, long module, long session, long revision);
-    void startWorldConnection(String world, long module, in WorldConnectionStart request);
-    ParcelFileDescriptor getWorldTasks(String world, long module);
-    void stopWorldTask(String world, long module, long task);
-    void startWorldWps(String world, long module, in WorldWpsStart request);
-    long runWorldAuditPasswords(String world, long module, in TaskStartRequest request,
-        in ParcelFileDescriptor dictionary, int taskCount);
-    long joinWorldAuditPasswords(String world, long module, in TaskStartRequest request, int taskCount);
-    long runWorldAuditPins(String world, long module, in TaskStartRequest request);
-    long getWorldAuditCurrentTaskId(String world, long module);
-    long[] getWorldAuditTaskIds(String world, long module, int offset);
-    TaskSnapshot getWorldAuditTaskSnapshot(String world, long module, long task);
-    ParcelFileDescriptor getWorldAuditRecords(String world, long module, long task, int fromIndex);
-    long[] getWorldAuditLogRange(String world, long module, long task);
-    ParcelFileDescriptor getWorldAuditLogs(String world, long module, long task,
-        long fromIdInclusive, long toIdInclusive);
-    boolean stopWorldAuditTask(String world, long module, long task);
-    boolean updateWorldAuditTask(String world, long module, long task, in TaskUpdateRequest update);
-    ParcelFileDescriptor getWorldTask(String world, long module, long task);
+    ParcelFileDescriptor transactWorldModule(String world, long module,
+        in ParcelFileDescriptor request, in @nullable ParcelFileDescriptor attachment);
 }

@@ -40,14 +40,16 @@ import io.github.bszapp.wifitoolbox.contract.task.TaskExecutionState
 import io.github.bszapp.wifitoolbox.contract.task.TaskLogEntry
 import io.github.bszapp.wifitoolbox.contract.task.TaskLogState
 import io.github.bszapp.wifitoolbox.contract.task.TaskProgress
-import io.github.bszapp.wifitoolbox.contract.task.TaskRequestPayload
 import io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot
 import io.github.bszapp.wifitoolbox.contract.task.TaskStartRequest
-import io.github.bszapp.wifitoolbox.contract.task.TrackedTaskState
-import io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeProgress
-import io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeStage
-import io.github.bszapp.wifitoolbox.contract.task.WpsPacketDirection
-import io.github.bszapp.wifitoolbox.contract.task.WpsPbcTaskInput
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionTrackedTask
+import io.github.bszapp.wifitoolbox.contract.world.flow.WpsHandshakeProgress
+import io.github.bszapp.wifitoolbox.contract.world.flow.WpsHandshakeStage
+import io.github.bszapp.wifitoolbox.contract.world.flow.WpsPacketDirection
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPbcTaskInput
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPbcTaskPayload
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPbcTaskProgress
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.wpsPbc
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -128,12 +130,12 @@ internal fun WpsPbcInputSheet(show: Boolean, isStarting: Boolean, availableInter
 internal fun WpsPbcTaskSheetPreview() {
     PreviewSheetHost {
         WpsPbcTaskSheet(
-            trackedTask = TrackedTaskState(
+            trackedTask = ConnectionTrackedTask(
                 snapshot = TaskSnapshot(
                     taskId = 4,
                     request = TaskStartRequest.wpsPbc(),
                     state = TaskExecutionState.RUNNING,
-                    progress = TaskProgress.WpsPbc(
+                    progress = WpsPbcTaskProgress(
                         continuousCapture = true,
                         autoSaveToDevice = true,
                         useIncompleteProtocol = true,
@@ -169,7 +171,7 @@ internal fun WpsPbcTaskSheetPreview() {
 
 @Composable
 internal fun WpsPbcTaskSheet(
-    trackedTask: TrackedTaskState?,
+    trackedTask: ConnectionTrackedTask?,
     isStarting: Boolean,
     onContinuousCaptureChange: (Boolean) -> Unit,
     onAutoSaveToDeviceChange: (Boolean) -> Unit,
@@ -180,7 +182,7 @@ internal fun WpsPbcTaskSheet(
 ) {
     var showSheet by remember { mutableStateOf(true) }
     val snapshot = trackedTask?.snapshot
-    val progress = snapshot?.progress as? TaskProgress.WpsPbc
+    val progress = snapshot?.progress as? WpsPbcTaskProgress
     val running = isStarting || snapshot == null || snapshot.state == TaskExecutionState.RUNNING
     val pagerState = rememberPagerState(pageCount = { 2 })
     val scope = rememberCoroutineScope()
@@ -201,7 +203,7 @@ internal fun WpsPbcTaskSheet(
                 .padding(bottom = bottomPadding + 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            (snapshot?.request?.payload as? TaskRequestPayload.WpsPbc)?.input?.let {
+            (snapshot?.request?.payload as? WpsPbcTaskPayload)?.input?.let {
                 Text("使用网卡：${it.interfaceName}", style = MiuixTheme.textStyles.body2)
             }
             TabRow(
@@ -264,8 +266,8 @@ internal fun WpsPbcTaskSheet(
 }
 
 @Composable
-private fun WpsCapturedNetworksPage(task: TrackedTaskState?) {
-    val progress = task?.snapshot?.progress as? TaskProgress.WpsPbc
+private fun WpsCapturedNetworksPage(task: ConnectionTrackedTask?) {
+    val progress = task?.snapshot?.progress as? WpsPbcTaskProgress
     val networks = task?.capturedNetworks.orEmpty()
     when {
         progress == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -299,7 +301,7 @@ private fun WpsCapturedNetworksPage(task: TrackedTaskState?) {
 }
 
 @Composable
-internal fun WpsTaskLogsPage(task: TrackedTaskState?) {
+internal fun WpsTaskLogsPage(task: ConnectionTrackedTask?) {
     val entries = task?.logs?.entries.orEmpty()
     val listState = rememberLazyListState()
     val latestId = entries.lastOrNull()?.taskLineId

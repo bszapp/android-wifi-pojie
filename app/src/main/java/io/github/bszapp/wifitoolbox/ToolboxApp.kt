@@ -25,7 +25,7 @@ import io.github.bszapp.wifitoolbox.launcher.RuntimeUpdateController
 import io.github.bszapp.wifitoolbox.logs.ServiceLogController
 import io.github.bszapp.wifitoolbox.logs.AppLogController
 import io.github.bszapp.wifitoolbox.terminal.TerminalController
-import io.github.bszapp.wifitoolbox.task.old.TaskController
+import io.github.bszapp.wifitoolbox.task.TaskLogController
 import io.github.bszapp.wifitoolbox.navigation.PredictiveBackController
 import io.github.bszapp.wifitoolbox.settings.SettingsManager
 import io.github.bszapp.wifitoolbox.wifilist.old.WifiListController
@@ -65,7 +65,7 @@ class ToolboxApp : Application(), IAppController {
     private lateinit var serviceLogController: ServiceLogController
     private lateinit var appLogController: AppLogController
     private lateinit var terminalController: TerminalController
-    private lateinit var taskController: TaskController
+    private lateinit var taskController: TaskLogController
     private lateinit var hashcatController: io.github.bszapp.wifitoolbox.hashcat.HashcatTaskController
     private lateinit var containerController: ContainerController
     private lateinit var wifiQrCameraController: io.github.bszapp.wifitoolbox.camera.WifiQrCameraController
@@ -138,7 +138,7 @@ class ToolboxApp : Application(), IAppController {
     override val terminals: TerminalController
         get() = terminalController
 
-    override val tasks: TaskController
+    override val tasks: TaskLogController
         get() = taskController
 
     override val hashcat: io.github.bszapp.wifitoolbox.contract.hashcat.IHashcatController
@@ -205,7 +205,7 @@ class ToolboxApp : Application(), IAppController {
         predictiveBackController = PredictiveBackController(
             application = this,
         ).also { it.start() }
-        worldController = io.github.bszapp.wifitoolbox.world.WorldController(appScope, this, settings) { error ->
+        worldController = io.github.bszapp.wifitoolbox.world.WorldController(appScope, this) { error ->
             publishError("App.World", "读取路由世界", error, null)
         }
         wifiListController = WifiListController(
@@ -219,11 +219,8 @@ class ToolboxApp : Application(), IAppController {
             scope = appScope,
             reportError = ::publishError,
         )
-        taskController = TaskController(
-            context = this,
-            settingsManager = settings,
+        taskController = TaskLogController(
             scope = appScope,
-            reportError = ::publishError,
         )
         hashcatController = io.github.bszapp.wifitoolbox.hashcat.HashcatTaskController(this, appScope, ::publishError)
         containerController = ContainerController(

@@ -352,7 +352,7 @@ internal fun WorldRouteCanvas(
                 paint.strokeWidth = 1f
                 canvas.drawRoundRect(r.left, r.top, r.right, r.bottom, 12f, 12f, paint)
                 label(node.module.title(), r.left + 12f, r.top + 24f, 14f, ink, bold = true)
-                val status = node.module.status.label + if (node.module.id in world.lockedModules) "，持有分流锁" else ""
+                val status = node.module.status.label
                 val statusColor = when (node.module.status) {
                     ModuleStatus.ERROR, ModuleStatus.BLOCKED -> errorColor
                     ModuleStatus.WORKING -> accent

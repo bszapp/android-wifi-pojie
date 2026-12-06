@@ -1,6 +1,6 @@
 package io.github.bszapp.wifitoolbox.service
 
-import android.net.wifi.ScanResult
+import io.github.bszapp.wifitoolbox.service.world.flow.managed.*
 import android.os.SystemClock
 import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
@@ -24,20 +24,20 @@ import java.util.concurrent.atomic.AtomicReference
 internal class WorldFlowManager(
     private val router: WorldRouter,
 ) : AutoCloseable {
-    private lateinit var managedBackend: WorldManagedConnections
-    private lateinit var monitorBackend: WorldMonitorBackend
+    private val managedBackends = mutableListOf<ManagedFlowBackend>()
+    private val monitorBackends = mutableListOf<MonitorFlowBackend>()
     private var scanProvider: ((Long) -> ScanFlow)? = null
     private val managedFlows = mutableMapOf<Pair<Long, String>, ManagedProxy>()
     private val executor = Executors.newCachedThreadPool { task ->
         Thread(task, "world-flow-operation").apply { isDaemon = true }
     }
 
-    fun attachManagedBackend(value: WorldManagedConnections) {
-        managedBackend = value
+    fun attachManagedBackend(value: ManagedFlowBackend) {
+        managedBackends += value
     }
 
-    fun attachMonitorBackend(value: WorldMonitorBackend) {
-        monitorBackend = value
+    fun attachMonitorBackend(value: MonitorFlowBackend) {
+        monitorBackends += value
     }
 
     fun attachScanProvider(value: (Long) -> ScanFlow) {
@@ -87,14 +87,29 @@ internal class WorldFlowManager(
 
     private fun managedState(module: Long, connectionUuid: String): ManagedState {
         val endpoint = router.connectionProvider(router.id, module, connectionUuid, FlowType.MANAGED)
-        return runCatching { managedBackend.state(endpoint) }.getOrNull()
+        return runCatching { managedBackend(endpoint).state(endpoint) }.getOrNull()
             ?: ManagedState(false, false, emptyList(), null, false, false)
     }
+
+    private fun managedBackend(endpoint: Long): ManagedFlowBackend =
+        managedBackends.singleOrNull { it.accepts(endpoint) }
+            ?: error("MANAGED提供端不可用")
+
+    private fun monitorBackend(endpoint: Long): MonitorFlowBackend =
+        monitorBackends.singleOrNull { it.accepts(endpoint) }
+            ?: error("MONITOR提供端不可用")
 
     private inner class ManagedProxy(
         private val module: Long,
         private val connectionUuid: String,
     ) : ManagedFlow {
+        override val upstreamName: String
+            get() = router.connectionSourceName(
+                router.id,
+                module,
+                connectionUuid,
+                FlowType.MANAGED,
+            )
         private val mutableState = MutableStateFlow(managedState(module, connectionUuid))
         override val state: StateFlow<ManagedState> = mutableState.asStateFlow()
 
@@ -104,6 +119,8 @@ internal class WorldFlowManager(
 
         override fun <Result> execute(command: ManagedCommand<Result>): ManagedOperation<Result> {
             val endpoint = router.connectionProvider(router.id, module, connectionUuid, FlowType.MANAGED)
+            val backend = managedBackend(endpoint)
+            val source = upstreamName
             val submittedAt = SystemClock.elapsedRealtime()
             return BufferedManagedOperation(
                 executor = executor,
@@ -111,14 +128,15 @@ internal class WorldFlowManager(
                     router.connectionProvider(router.id, module, connectionUuid, FlowType.MANAGED) == endpoint
                 },
                 cancelBackend = {
-                    if (command is ManagedCommand.Wps) managedBackend.cancelWps(endpoint)
+                    if (command is ManagedCommand.Wps) backend.cancelWps(endpoint)
                 },
             ) { sink ->
                 val backendStartedAt = SystemClock.elapsedRealtime()
                 if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
                     Log.d(
                         "WorldAuditPerfTest",
-                        "flow.begin input=$connectionUuid endpoint=$endpoint command=${command.javaClass.simpleName} " +
+                            "flow.begin input=$connectionUuid source=$source endpoint=$endpoint " +
+                            "command=${command.javaClass.simpleName} " +
                             "executorQueueMs=${backendStartedAt - submittedAt}",
                     )
                 }
@@ -126,12 +144,12 @@ internal class WorldFlowManager(
                     @Suppress("UNCHECKED_CAST")
                     when (command) {
                         ManagedCommand.Scan -> {
-                            managedBackend.execute(endpoint, ManagedRequest.Scan, sink)
+                            backend.execute(endpoint, ManagedRequest.Scan, sink)
                             refresh()
                             Unit
                         }
                         is ManagedCommand.Connect -> {
-                            val result = managedBackend.execute(
+                            val result = backend.execute(
                                 endpoint,
                                 ManagedRequest.Connect(command.request),
                                 sink,
@@ -140,7 +158,7 @@ internal class WorldFlowManager(
                             result
                         }
                         is ManagedCommand.Disconnect -> {
-                            managedBackend.execute(
+                            backend.execute(
                                 endpoint,
                                 ManagedRequest.Disconnect(command.connectionId),
                                 sink,
@@ -148,7 +166,7 @@ internal class WorldFlowManager(
                             refresh()
                             Unit
                         }
-                        is ManagedCommand.Wps -> managedBackend.execute(
+                        is ManagedCommand.Wps -> backend.execute(
                             endpoint,
                             ManagedRequest.Wps(command.request),
                             sink,
@@ -158,7 +176,8 @@ internal class WorldFlowManager(
                     if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
                         Log.d(
                             "WorldAuditPerfTest",
-                            "flow.end input=$connectionUuid endpoint=$endpoint command=${command.javaClass.simpleName} " +
+                            "flow.end input=$connectionUuid source=$source endpoint=$endpoint " +
+                            "command=${command.javaClass.simpleName} " +
                                 "backendMs=${SystemClock.elapsedRealtime() - backendStartedAt} " +
                                 "totalMs=${SystemClock.elapsedRealtime() - submittedAt}",
                         )
@@ -198,24 +217,17 @@ internal class WorldFlowManager(
         }
 
         private fun readMonitorState(): MonitorState {
-            val source = runCatching { monitorBackend.state(endpoint) }.getOrNull()
+            val source = runCatching { monitorBackend(endpoint).state(endpoint) }.getOrNull()
                 ?: return MonitorState(emptyList(), null)
-            val setting = source.frequency?.let { frequency ->
-                MonitorChannelSetting(
-                    primaryMhz = frequency,
-                    width = ScanResult.CHANNEL_WIDTH_20MHZ,
-                    center0Mhz = frequency,
-                    center1Mhz = 0,
-                )
-            }
-            return MonitorState(source.channels, setting)
+            return MonitorState(source.channels, source.channel)
         }
 
         override suspend fun setReceiving(enabled: Boolean): FlowCommandResult = runCatching {
             ensureValid()
+            val backend = monitorBackend(endpoint)
             if (enabled && subscription == null) {
-                monitorBackend.initialize(endpoint)
-                subscription = monitorBackend.subscribe(endpoint, object : WorldMonitorBackend.Sink {
+                backend.initialize(endpoint)
+                subscription = backend.subscribe(endpoint, object : MonitorFlowBackend.Sink {
                     override fun frame(header: ByteArray, bytes: ByteArray, offset: Int, length: Int) {
                         if (closed.get()) return
                         val record = PcapRecord(header.copyOf(), bytes.copyOfRange(offset, offset + length))
@@ -234,12 +246,16 @@ internal class WorldFlowManager(
 
         override suspend fun setChannel(value: MonitorChannelSetting): FlowCommandResult = runCatching {
             ensureValid()
-            monitorBackend.setFrequency(
+            val backend = monitorBackend(endpoint)
+            val applied = backend.setFrequency(
                 endpoint,
                 value.primaryMhz,
-                ChannelLayout(value.primaryMhz, value.width, value.center0Mhz, value.center1Mhz),
+                value,
             )
-            mutableState.value = MonitorState(monitorBackend.state(endpoint).channels, value)
+            mutableState.value = MonitorState(
+                backend.state(endpoint).channels,
+                applied,
+            )
         }.fold(
             onSuccess = { FlowCommandResult(true, null) },
             onFailure = { FlowCommandResult(false, it.message ?: it.javaClass.simpleName) },
@@ -292,7 +308,7 @@ private class BufferedManagedOperation<Result>(
                         channel.trySend(ManagedEvent.ConnectionProgress(value))
                     }
 
-                    override fun wpsProgress(value: io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeProgress) {
+                    override fun wpsProgress(value: io.github.bszapp.wifitoolbox.contract.world.flow.WpsHandshakeProgress) {
                         channel.trySend(ManagedEvent.WpsProgress(value))
                     }
                 })

@@ -40,7 +40,10 @@ sealed interface Route : NavKey, Parcelable {
     data object WpaHashcat : Route
 
     @Parcelize
-    data object PskSecurityAuditHistory : Route
+    data class PskSecurityAuditHistory(
+        val world: String,
+        val module: Long,
+    ) : Route
 
     @Parcelize
     data class HashcatRun(val handshake: String) : Route

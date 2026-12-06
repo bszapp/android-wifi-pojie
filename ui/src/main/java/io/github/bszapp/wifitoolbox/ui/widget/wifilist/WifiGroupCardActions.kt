@@ -36,10 +36,8 @@ fun WifiGroupCardActions(
     isConnected: Boolean,
     buttonContainerColor: Color?,
     buttonContentColor: Color?,
-    auditMode: Boolean = false,
-    auditRunning: Boolean = false,
-    onAppendAudit: (() -> Unit)? = null,
-    auditStopAll: Boolean = false,
+    primaryAction: WifiListAction? = null,
+    menuActions: List<WifiListAction> = emptyList(),
     monitorMode: Boolean = false,
     onConnect: () -> Unit = {},
     onAppendConnection: (() -> Unit)? = null,
@@ -62,16 +60,16 @@ fun WifiGroupCardActions(
                 icon = null,
                 title = null,
                 items = buildList {
-                    if (auditMode && auditRunning && onAppendAudit != null) add(
+                    menuActions.forEach { action -> add(
                         MenuItemConfig(
-                            title = "追加任务",
-                            icon = Icons.Outlined.PlayArrow,
+                            title = action.text,
+                            icon = action.icon,
                             onCheckedChange = {
                                 menuExpanded = false
-                                onAppendAudit()
+                                action.onClick()
                             },
                         )
-                    )
+                    ) }
                     if (allowWpsPin && group.ssid.isNotBlank() && (routedPin || group.networks.any { it.supportsWps() })) add(
                         MenuItemConfig(
                             title = if (routedPin) "使用WPS PIN配对" else "使用PIN获取密码",
@@ -185,20 +183,17 @@ fun WifiGroupCardActions(
 
     }
 
-    // auditRunning + auditStopAll 时按钮文案改为"停止全部"，块级停止由展开区承担。
     ActionButtonGroupWithMenu(
         buttonConfig = ActionButtonConfig(
             icon = when {
                 monitorMode -> Icons.Outlined.Info
-                auditMode && auditRunning -> Icons.Outlined.Stop
-                auditMode -> Icons.Outlined.PlayArrow
+                primaryAction != null -> primaryAction.icon
                 isConnected -> Icons.Outlined.LinkOff
                 else -> Icons.Outlined.Link
             },
             text = when {
                 monitorMode -> "详情"
-                auditMode && auditRunning -> if (auditStopAll) "停止全部" else "停止"
-                auditMode -> "运行"
+                primaryAction != null -> primaryAction.text
                 isConnected -> "断开"
                 else -> "连接"
             },
@@ -206,7 +201,7 @@ fun WifiGroupCardActions(
             contentColor = buttonContentColor,
             onClick = when {
                 monitorMode -> onOpenDetail
-                auditMode -> onConnect
+                primaryAction != null -> primaryAction.onClick
                 isConnected -> onDisconnect
                 else -> onConnect
             },

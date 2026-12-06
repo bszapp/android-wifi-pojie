@@ -2,9 +2,9 @@
 
 package io.github.bszapp.wifitoolbox.ui.widget.wifilist
 
-import io.github.bszapp.wifitoolbox.contract.world.WorldLinkInfo
-import io.github.bszapp.wifitoolbox.contract.world.WorldManagedInputState
-import io.github.bszapp.wifitoolbox.contract.world.toWorldLinkInfo
+import io.github.bszapp.wifitoolbox.contract.world.flow.WorldLinkInfo
+import io.github.bszapp.wifitoolbox.contract.world.flow.WorldManagedInputState
+import io.github.bszapp.wifitoolbox.contract.world.flow.toWorldLinkInfo
 import android.net.wifi.ScanResult
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiInfo

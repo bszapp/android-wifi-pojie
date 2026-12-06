@@ -44,11 +44,9 @@ object WorldTransport {
             out.writeUTF(snapshot.worldId)
             out.writeLong(snapshot.revision)
             out.writeInt(snapshot.modules.size)
-            val locked = snapshot.lockedModules.toSet()
             for ((index, module) in snapshot.modules.withIndex()) {
                 item(module, "模块[${index + 1}/${snapshot.modules.size}] ID=${module.id} 类型=${module.kind}")
                 out.writeUTF(snapshot.errors[module.id].orEmpty())
-                out.writeBoolean(module.id in locked)
             }
             out.writeInt(snapshot.wires.size)
             snapshot.wires.forEachIndexed { index, wire ->
@@ -90,7 +88,6 @@ object WorldTransport {
                 val revision = input.readLong()
                 trace = "接收 世界=${world.take(36).filter { it in '0'..'9' || it in 'a'..'f' || it == '-' }} 修订=$revision"
                 val errors = mutableMapOf<Long, String>()
-                val locked = mutableListOf<Long>()
                 stage = "模块数"
                 val moduleCount = input.readInt()
                 Log.i(TAG, "$trace 模块数=$moduleCount 下一偏移=${counted.offset}")
@@ -101,8 +98,6 @@ object WorldTransport {
                         add(module)
                         stage = "$entry ID=${module.id} 状态文本"
                         input.readUTF().takeIf { it.isNotEmpty() }?.let { errors[module.id] = it }
-                        stage = "$entry 锁状态"
-                        if (input.readBoolean()) locked.add(module.id)
                         Log.d(TAG, "$trace $entry ID=${module.id} 类型=${module.kind} 下一偏移=${counted.offset}")
                     }
                 }
@@ -120,7 +115,7 @@ object WorldTransport {
                 stage = "流结尾"
                 check(input.read() == -1) { "世界快照含有多余数据" }
                 Log.i(TAG, "$trace 读取完成 字节数=${counted.offset}")
-                WorldSnapshot(world, revision, modules, wires, errors, locked)
+                WorldSnapshot(world, revision, modules, wires, errors)
             }
         } catch (error: Exception) {
             Log.e(TAG, "$trace 读取失败 阶段=$stage 已读字节数=${counted.offset}", error)

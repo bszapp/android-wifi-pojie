@@ -1,9 +1,11 @@
 package io.github.bszapp.wifitoolbox.service
 
-import io.github.bszapp.wifitoolbox.contract.task.WpsHandshakeProgress
+import io.github.bszapp.wifitoolbox.service.world.flow.managed.*
+
+import io.github.bszapp.wifitoolbox.contract.world.flow.WpsHandshakeProgress
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChannel
-import io.github.bszapp.wifitoolbox.contract.world.WorldLinkInfo
-import io.github.bszapp.wifitoolbox.contract.world.WorldNetwork
+import io.github.bszapp.wifitoolbox.contract.world.flow.WorldLinkInfo
+import io.github.bszapp.wifitoolbox.contract.world.flow.WorldNetwork
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.coroutineScope
@@ -15,15 +17,6 @@ internal sealed interface WorldFlow
 internal data class InterfaceFlow(
     val interfaceName: String,
 ) : WorldFlow
-
-internal data class ManagedState(
-    val available: Boolean,
-    val scanning: Boolean,
-    val scanResults: List<WorldNetwork>,
-    val link: WorldLinkInfo?,
-    val supportsWps: Boolean,
-    val supportsLocalMac: Boolean,
-)
 
 internal sealed interface ManagedCommand<out Result> {
     data object Scan : ManagedCommand<Unit>
@@ -59,6 +52,7 @@ internal suspend fun <Result> ManagedOperation<Result>.awaitEvents(
 }
 
 internal interface ManagedFlow : WorldFlow {
+    val upstreamName: String
     val state: StateFlow<ManagedState>
     fun <Result> execute(command: ManagedCommand<Result>): ManagedOperation<Result>
 }

@@ -28,20 +28,7 @@ data class TaskLogState(
     val entries: List<TaskLogEntry> = emptyList(),
 )
 
-data class TrackedTaskState(
-    val snapshot: TaskSnapshot,
-    val logs: TaskLogState,
-    val capturedNetworks: List<WpsCapturedNetwork> = emptyList(),
-    val auditNetworks: List<AuditRecord> = emptyList(),
-    /** 日志面板的显示起点，仅用于本地展示，不裁剪任务日志。 */
-    val logPanelMinIndex: Long = 0L,
+data class TaskLogControllerState(
+    val globalLogs: TaskLogState = TaskLogState(scopeTaskId = 0L),
 )
 
-data class TaskControllerState(
-    val currentTaskId: Long? = null,
-    val tasks: Map<Long, TrackedTaskState> = emptyMap(),
-    val globalLogs: TaskLogState = TaskLogState(scopeTaskId = 0L),
-) {
-    val currentTask: TaskSnapshot?
-        get() = currentTaskId?.let { tasks[it]?.snapshot }
-}

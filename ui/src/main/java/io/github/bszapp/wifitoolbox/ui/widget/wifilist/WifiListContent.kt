@@ -51,17 +51,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.github.bszapp.wifitoolbox.contract.task.AuditHistoryRecord
-import io.github.bszapp.wifitoolbox.contract.task.AuditRecord
-import io.github.bszapp.wifitoolbox.contract.task.AuditRecordKind
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTaskConfig
-import io.github.bszapp.wifitoolbox.contract.task.ConnectWifiTaskType
-import io.github.bszapp.wifitoolbox.contract.task.PskSecurityAuditNetworkState
-import io.github.bszapp.wifitoolbox.contract.task.TaskExecutionState
-import io.github.bszapp.wifitoolbox.contract.task.TaskProgress
+import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionConfig as ConnectWifiTaskConfig
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectWifiTaskType
 import io.github.bszapp.wifitoolbox.contract.task.TaskRequestPayload
 import io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot
-import io.github.bszapp.wifitoolbox.contract.task.TrackedTaskState
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionTrackedTask
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorDevice
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorHandshakeCaptureQuality
 import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorHandshakeStatus
@@ -82,7 +76,6 @@ import io.github.bszapp.wifitoolbox.ui.component.TagStyle
 import io.github.bszapp.wifitoolbox.ui.component.WifiIcon
 import io.github.bszapp.wifitoolbox.ui.model.MergedWifiGroup
 import io.github.bszapp.wifitoolbox.ui.model.MonitorHandshakeTestUiState
-import io.github.bszapp.wifitoolbox.ui.model.NormalWifiSubmode
 import io.github.bszapp.wifitoolbox.ui.model.resolveWifiListDisplayMode
 import io.github.bszapp.wifitoolbox.ui.model.WifiDeviceAssessment
 import io.github.bszapp.wifitoolbox.ui.model.WifiQrNetwork
@@ -107,17 +100,21 @@ data class WifiListPageState(
     val modeState: WifiModeState? = null,
     val handshakeTest: MonitorHandshakeTestUiState = MonitorHandshakeTestUiState(),
     val currentTask: TaskSnapshot? = null,
-    val submode: NormalWifiSubmode = NormalWifiSubmode.SCAN,
-    val auditBatch: TrackedTaskState? = null,
-    val auditTasks: List<TrackedTaskState> = emptyList(),
-    val auditHistory: List<AuditHistoryRecord> = emptyList(),
-    val displayedTask: TrackedTaskState? = null,
+    val extension: WifiListPageExtension? = null,
+    val displayedTask: ConnectionTrackedTask? = null,
     val connectWifiSheetCloseRequest: ConnectWifiSheetCloseRequest? = null,
     val scannedWifiNetwork: WifiQrNetwork? = null,
 )
 
-/** 列表页动作接口：薄壳把它映射到 DefaultViewModel，Fake 数据侧可空实现。 */
+/** 所有列表使用方共有的任务面板操作。 */
 interface WifiListPageActions {
+    fun displayTask(taskId: Long)
+    fun stopDisplayedTask()
+    fun closeDisplayedTask()
+}
+
+/** 默认网络列表拥有的系统WiFi、连接、WPS及抓包详情能力。 */
+interface WifiListDefaultActions : WifiListPageActions {
     fun setWifiEnabled(enabled: Boolean)
     fun disconnectCurrentNetwork(networkId: Int)
     fun updateWifiConfig(networkId: Int, patch: WifiConfigPatch)
@@ -149,24 +146,13 @@ interface WifiListPageActions {
         config: ConnectWifiTaskConfig,
     )
 
-    fun displayTask(taskId: Long)
     fun consumeWifiQrNetwork()
     fun consumeConnectWifiSheetCloseRequest(requestId: Long)
-    fun auditOpenNetwork(ssid: String, saved: Boolean, append: Boolean = false)
-    fun auditOpenWpsNetwork(ssid: String, saved: Boolean, accessPoints: List<ScanResult>)
-    fun auditStopNetwork(ssid: String, mac: String?)
-    fun auditStopDictionaryNetwork(ssid: String)
-    fun auditStopGroup(ssid: String, groupId: String)
-    fun auditStopRecord(recordId: String)
-    fun auditAddMember(ssid: String, groupId: String)
-    fun auditManualNetwork()
     fun openWpsPin(ssid: String)
     fun clearMonitorHandshakeTestResult()
     fun exportMonitorDevicePcap(bssid: String, deviceMac: String, subtypeIds: Set<String>): String
     fun testMonitorHandshake(bssid: String, deviceMac: String, handshakeId: String, password: String)
     fun exportMonitorHandshakePcap(bssid: String, deviceMac: String, handshakeId: String): String
-    fun stopDisplayedTask()
-    fun closeDisplayedTask()
 }
 
 private const val CONFIRMATION_DIALOG_TEST_DELAY_MILLIS = 1_000L
@@ -181,39 +167,20 @@ fun WifiListContent(
     onSaveHc22000: (content: String, fileName: String) -> Unit = { _, _ -> },
     onInlineConnectTaskChanged: (Long?) -> Unit = {},
 ) {
+    val defaultActions = actions as? WifiListDefaultActions
     val wifiState = state.wifiState
     val deviceAssessments = state.deviceAssessments
     val savedWifiList = state.savedWifiList
     val modeState = state.modeState
     val handshakeTest = state.handshakeTest
     val currentTask = state.currentTask
-    val displayMode = resolveWifiListDisplayMode(modeState?.mode, state.submode, currentTask)
-    val submode = displayMode.submode
-    val auditBatch = state.auditBatch
-    val auditTasks = state.auditTasks
-    val auditHistory = state.auditHistory
+    val displayMode = resolveWifiListDisplayMode(modeState?.mode, currentTask)
+    val pageExtension = state.extension
     val displayedTask = state.displayedTask
     val connectWifiSheetCloseRequest = state.connectWifiSheetCloseRequest
     val capturedAccessPoints = modeState?.monitorStatistics?.accessPoints.orEmpty()
     val selectedMode = displayMode.mode
-    val auditMode = selectedMode == WifiMode.NORMAL &&
-        submode != NormalWifiSubmode.SCAN
-    val latestAuditTask = auditTasks.maxByOrNull { it.snapshot.taskId }
-    val latestAuditResults = remember(latestAuditTask?.auditNetworks) {
-        val records = latestAuditTask?.auditNetworks.orEmpty()
-        val successfulPools = records.filterIsInstance<AuditRecord.Dictionary>()
-            .filter { it.state == PskSecurityAuditNetworkState.SUCCEEDED }
-            .mapTo(mutableSetOf()) { it.ssid to (it.groupId ?: it.id) }
-        records.filter { record ->
-            when (record.state) {
-                PskSecurityAuditNetworkState.SUCCEEDED -> record.password != null
-                PskSecurityAuditNetworkState.ERROR -> true
-                PskSecurityAuditNetworkState.STOPPED -> record !is AuditRecord.Dictionary ||
-                    (record.ssid to (record.groupId ?: record.id)) !in successfulPools
-                else -> false
-            }
-        }.groupBy { it.ssid }.mapValues { (_, results) -> results.maxBy { it.updatedAt } }
-    }
+    val extensionMode = pageExtension != null
     val scannedWifiNetwork = state.scannedWifiNetwork
     var selectedSsid by rememberSaveable { mutableStateOf<String?>(null) }
     var showWifiDetailSheet by rememberSaveable { mutableStateOf(false) }
@@ -224,6 +191,7 @@ fun WifiListContent(
     val scope = rememberCoroutineScope()
     LaunchedEffect(scannedWifiNetwork) {
         scannedWifiNetwork?.let { network ->
+            val supported = defaultActions ?: return@let
             dismissConnectSheet = false
             connectSheetContent = ConnectWifiSheetContent.Network(
                 ssid = network.ssid,
@@ -231,7 +199,7 @@ fun WifiListContent(
                 allowNetworkCardTest = selectedMode == WifiMode.NORMAL,
                 initialPassword = network.password,
             )
-            actions.consumeWifiQrNetwork()
+            supported.consumeWifiQrNetwork()
         }
     }
     val connectSheetInstanceId = remember(connectSheetContent != null) {
@@ -240,11 +208,12 @@ fun WifiListContent(
 
     LaunchedEffect(connectWifiSheetCloseRequest?.id) {
         connectWifiSheetCloseRequest?.let { request ->
+            val supported = defaultActions ?: return@let
             if (request.sheetInstanceId == connectSheetInstanceId) {
                 dismissConnectSheet = true
                 isSubmittingTask = false
             }
-            actions.consumeConnectWifiSheetCloseRequest(request.id)
+            supported.consumeConnectWifiSheetCloseRequest(request.id)
         }
     }
 
@@ -259,29 +228,27 @@ fun WifiListContent(
     val capturedMetadata = remember(capturedAccessPoints) {
         capturedAccessPoints.map { it.copy(devices = emptyList()) }
     }
-    val dictionaryAuditNetworks = auditTasks.filter { it.snapshot.state == TaskExecutionState.RUNNING }
-        .flatMap { it.auditNetworks }.filterIsInstance<AuditRecord.Dictionary>().filter { it.active }
-    val runningAuditNetworks = auditTasks.filter { it.snapshot.state == TaskExecutionState.RUNNING }
-        .flatMap { it.auditNetworks }.filter { it.active }
-    val groups = remember(scanResults, savedNetworks, connection, capturedMetadata, selectedMode, auditMode, runningAuditNetworks) {
+    val prioritizedNetworkIds = pageExtension?.prioritizedNetworkIds.orEmpty()
+    val groups = remember(scanResults, savedNetworks, connection, capturedMetadata, selectedMode,
+        extensionMode, prioritizedNetworkIds) {
         val scanned = MergedWifiGroup.buildFrom(
             results = scanResults,
             savedWifiList = savedNetworks,
             connection = connection,
             capturedAccessPoints = if (selectedMode == WifiMode.MONITOR) capturedMetadata else emptyList(),
         )
-        if (!auditMode) scanned else {
-            val missing = runningAuditNetworks.filter { entry -> scanned.none { it.ssid == entry.ssid } }
-                .distinctBy { it.ssid }.map { entry ->
-                MergedWifiGroup(entry.ssid, emptyList(), savedNetworks.filter { it.SSID?.removeSurrounding("\"") == entry.ssid }, null, null)
+        if (!extensionMode) scanned else {
+            val missing = prioritizedNetworkIds.filter { id -> scanned.none { it.ssid == id } }
+                .distinct().map { id ->
+                MergedWifiGroup(id, emptyList(), savedNetworks.filter { it.SSID?.removeSurrounding("\"") == id }, null, null)
             }
             val all = scanned + missing
-            runningAuditNetworks.distinctBy { it.ssid }.mapNotNull { entry -> all.firstOrNull { it.ssid == entry.ssid } } +
-                scanned.filter { group -> runningAuditNetworks.none { it.ssid == group.ssid } }
+            prioritizedNetworkIds.distinct().mapNotNull { id -> all.firstOrNull { it.ssid == id } } +
+                scanned.filter { group -> group.ssid !in prioritizedNetworkIds }
         }
     }.distinctBy { it.ssid }
-    LaunchedEffect(auditMode, runningAuditNetworks.size) {
-        if (auditMode && runningAuditNetworks.isNotEmpty()) listState.animateScrollToItem(0)
+    LaunchedEffect(extensionMode, prioritizedNetworkIds.size) {
+        if (extensionMode && prioritizedNetworkIds.isNotEmpty()) listState.animateScrollToItem(0)
     }
     val handshakeDevicesBySsid = remember(capturedAccessPoints, selectedMode) {
         if (selectedMode != WifiMode.MONITOR) {
@@ -332,11 +299,11 @@ fun WifiListContent(
 
     Column(modifier = modifier.fillMaxSize()) {
         when {
-            !auditMode && (wifiState as? WifiState.System)?.data is SystemScanData.Disabled -> WifiDisabledContent(
-                onEnableWifi = { actions.setWifiEnabled(true) },
+            !extensionMode && (wifiState as? WifiState.System)?.data is SystemScanData.Disabled -> WifiDisabledContent(
+                onEnableWifi = { defaultActions?.setWifiEnabled(true) },
             )
 
-            wifiState.hasData || auditMode -> LazyColumn(
+            wifiState.hasData || extensionMode -> LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = contentPadding,
@@ -349,13 +316,7 @@ fun WifiListContent(
                 }
                 groups.forEach { group ->
                     item(key = group.ssid) {
-                        val dictMemberGroups = dictionaryAuditNetworks.filter { it.ssid == group.ssid }
-                            .groupBy { it.groupId ?: it.id }.values
-                            .filter { members -> members.any { it.active } }
-                        val wpsRecords = runningAuditNetworks.filterIsInstance<AuditRecord.Wps>()
-                            .filter { it.ssid == group.ssid }
-                        val auditActive = auditMode && (dictMemberGroups.isNotEmpty() || wpsRecords.isNotEmpty())
-                        val hasAuditHistory = auditMode && auditHistory.any { it.ssid == group.ssid }
+                        val itemExtension = pageExtension?.item(group)
                         Column(Modifier.animateItem()) {
                         WifiGroupCard(
                                 group = group,
@@ -363,61 +324,38 @@ fun WifiListContent(
                                 handshakeDeviceCount = handshakeDevicesBySsid[group.ssid] ?: 0,
                                 discoveredHiddenNameCount =
                                     discoveredHiddenNameCount.takeIf { group.ssid.isBlank() } ?: 0,
-                                auditMode = auditMode,
-                                hasAuditHistory = hasAuditHistory,
-                                auditRunning = auditActive,
-                                auditResult = latestAuditResults[group.ssid].takeIf { auditMode },
-                                onAppendAudit = if (auditActive) ({
-                                    actions.auditOpenNetwork(group.ssid, group.savedWifiList.isNotEmpty(), append = true)
-                                }) else null,
-                                auditStopAll = wpsRecords.size + dictMemberGroups.size > 1,
-                                allowWpsPin = selectedMode == WifiMode.NORMAL && submode == NormalWifiSubmode.SCAN,
+                                extension = itemExtension,
+                                allowWpsPin = selectedMode == WifiMode.NORMAL && !extensionMode,
                                 monitorMode = selectedMode == WifiMode.MONITOR,
                                 onClick = {
                                     selectedSsid = group.ssid
                                     showWifiDetailSheet = true
                                 },
                                 onConnect = {
-                                    if (auditMode) {
-                                        if (auditActive) {
-                                            wpsRecords.forEach { actions.auditStopRecord(it.id) }
-                                            if (dictMemberGroups.isNotEmpty()) actions.auditStopDictionaryNetwork(group.ssid)
-                                        } else actions.auditOpenNetwork(group.ssid, group.savedWifiList.isNotEmpty())
-                                        return@WifiGroupCard
-                                    }
-                                    dismissConnectSheet = false
-                                    connectSheetContent = ConnectWifiSheetContent.Network(
-                                        ssid = group.ssid,
-                                        hasSavedConfiguration = group.savedWifiList.isNotEmpty(),
-                                        allowNetworkCardTest = selectedMode == WifiMode.NORMAL,
-                                    )
-                                },
-                                onWpsPin = { actions.openWpsPin(group.ssid) },
-                                onDisconnect = {
-                                    group.connection?.networkId?.let(actions::disconnectCurrentNetwork)
-                                },
-                                onUpdateConfig = { networkId, patch ->
-                                    actions.updateWifiConfig(networkId, patch)
-                                },
-                                footer = if (auditActive) {
-                                    {
-                                        if (wpsRecords.isNotEmpty()) WpsAuditInlines(records = wpsRecords) { record ->
-                                            actions.auditStopRecord(record.id)
-                                        }
-                                        if (dictMemberGroups.isNotEmpty()) DictionaryAuditInlineGroups(
-                                            groups = dictMemberGroups,
-                                            onStopGroup = { groupId -> actions.auditStopGroup(group.ssid, groupId) },
-                                            onAddMember = { ssid, groupId -> actions.auditAddMember(ssid, groupId) },
-                                            onRemoveMember = { recordId -> actions.auditStopRecord(recordId) },
+                                    if (defaultActions != null) {
+                                        dismissConnectSheet = false
+                                        connectSheetContent = ConnectWifiSheetContent.Network(
+                                            ssid = group.ssid,
+                                            hasSavedConfiguration = group.savedWifiList.isNotEmpty(),
+                                            allowNetworkCardTest = selectedMode == WifiMode.NORMAL,
                                         )
                                     }
-                                } else null,
+                                },
+                                onWpsPin = { defaultActions?.openWpsPin(group.ssid) },
+                                onDisconnect = {
+                                    group.connection?.networkId?.let { defaultActions?.disconnectCurrentNetwork(it) }
+                                },
+                                onUpdateConfig = { networkId, patch ->
+                                    defaultActions?.updateWifiConfig(networkId, patch)
+                                },
+                                footer = itemExtension?.footer,
                         )
                         }
                     }
                 }
-                if (auditMode) item(key = "audit-manual-ssid") {
-                    TextButton("手动输入网络名称", actions::auditManualNetwork, Modifier.fillMaxWidth())
+                pageExtension?.bottomAction?.let { action -> item(key = "extension-bottom-action") {
+                    TextButton(action.text, action.onClick, Modifier.fillMaxWidth())
+                }
                 }
             }
             else -> Box(modifier = Modifier.fillMaxSize())
@@ -448,11 +386,11 @@ fun WifiListContent(
                     device = device,
                     savedNetworks = savedNetworks,
                     handshakeTest = handshakeTest,
-                    onClearHandshakeTestResult = actions::clearMonitorHandshakeTestResult,
+                    onClearHandshakeTestResult = { defaultActions?.clearMonitorHandshakeTestResult() },
                     onDismiss = { showWifiDetailSheet = false },
-                    onExport = { actions.exportMonitorDevicePcap(bssid, mac, it) },
-                    onTestHandshake = { id, password -> actions.testMonitorHandshake(bssid, mac, id, password) },
-                    onExportHandshake = { id -> actions.exportMonitorHandshakePcap(bssid, mac, id) },
+                    onExport = { defaultActions?.exportMonitorDevicePcap(bssid, mac, it).orEmpty() },
+                    onTestHandshake = { id, password -> defaultActions?.testMonitorHandshake(bssid, mac, id, password) },
+                    onExportHandshake = { id -> defaultActions?.exportMonitorHandshakePcap(bssid, mac, id).orEmpty() },
                     onSaveHc22000 = onSaveHc22000,
                     renderSheet = false,
                 )
@@ -461,6 +399,7 @@ fun WifiListContent(
     }
 
     connectSheetContent?.let { content ->
+        val supported = defaultActions ?: return@let
         ConnectWifiTaskSheet(
             content = content,
             trackedTask = displayedTask?.takeIf { it.snapshot.taskId == inlineConnectTaskId },
@@ -478,7 +417,7 @@ fun WifiListContent(
                         delay(
                             CONFIRMATION_DIALOG_TEST_DELAY_MILLIS,
                         )
-                        actions.confirmSavedConfigurationConnectivityTest(
+                        supported.confirmSavedConfigurationConnectivityTest(
                             sheetInstanceId = connectSheetInstanceId,
                             ssid = network.ssid,
                             password = savedConfigurationTest.password,
@@ -493,7 +432,7 @@ fun WifiListContent(
                                 val configuration = content as? ConnectWifiSheetContent.Configuration
                                 if (configuration != null) {
                                     runCatching {
-                                        actions.startSavedNetworkConnectTask(
+                                        supported.startSavedNetworkConnectTask(
                                             networkId = configuration.networkId,
                                             type = ConnectWifiTaskType.USE_SAVED_NETWORK,
                                             config = submission.config,
@@ -509,7 +448,7 @@ fun WifiListContent(
                                 val network = content as? ConnectWifiSheetContent.Network
                                 if (network != null) {
                                     runCatching {
-                                        actions.startTemporaryNetworkConnectTask(
+                                        supported.startTemporaryNetworkConnectTask(
                                             ssid = network.ssid,
                                             password = submission.password,
                                             config = submission.config,
@@ -525,7 +464,7 @@ fun WifiListContent(
                                 val network = content as? ConnectWifiSheetContent.Network
                                 if (network != null) {
                                     runCatching {
-                                        actions.startNetworkCardConnectTask(
+                                        supported.startNetworkCardConnectTask(
                                             ssid = network.ssid,
                                             passwords = submission.passwords,
                                             mac = submission.mac,
@@ -543,7 +482,7 @@ fun WifiListContent(
                                 val network = content as? ConnectWifiSheetContent.Network
                                 if (network != null) {
                                     runCatching {
-                                        actions.saveWifiNetwork(network.ssid, submission.password)
+                                        supported.saveWifiNetwork(network.ssid, submission.password)
                                     }.onSuccess {
                                         dismissConnectSheet = true
                                     }
@@ -553,11 +492,11 @@ fun WifiListContent(
                                 val network = content as? ConnectWifiSheetContent.Network
                                 if (network != null) {
                                     runCatching {
-                                        val networkId = actions.saveWifiNetwork(
+                                        val networkId = supported.saveWifiNetwork(
                                             network.ssid,
                                             submission.password,
                                         )
-                                        actions.startSavedNetworkConnectTask(
+                                        supported.startSavedNetworkConnectTask(
                                             networkId = networkId,
                                             type = ConnectWifiTaskType.CONNECT_TO_NETWORK,
                                             config = submission.config,
@@ -713,7 +652,7 @@ private fun MonitorDevice.hasCompleteSuccessfulHandshake(): Boolean = handshakes
         record.captureQuality == MonitorHandshakeCaptureQuality.COMPLETE
 }
 
-private enum class WifiGroupTagKind { HISTORY, CONNECTED, WPS, PIN, WPS_RISK, ACCESS_POINTS, SAVED, HANDSHAKES, HIDDEN_NAMES }
+private enum class WifiGroupTagKind { EXTENSION, CONNECTED, WPS, PIN, WPS_RISK, ACCESS_POINTS, SAVED, HANDSHAKES, HIDDEN_NAMES }
 
 private data class WifiGroupTag(
     val kind: WifiGroupTagKind,
@@ -730,12 +669,7 @@ internal fun WifiGroupCard(
     assessments: List<WifiDeviceAssessment>,
     handshakeDeviceCount: Int,
     discoveredHiddenNameCount: Int,
-    auditMode: Boolean = false,
-    hasAuditHistory: Boolean = false,
-    auditRunning: Boolean = false,
-    auditResult: AuditRecord? = null,
-    onAppendAudit: (() -> Unit)? = null,
-    auditStopAll: Boolean = false,
+    extension: WifiListItemExtension? = null,
     allowWpsPin: Boolean = false,
     monitorMode: Boolean = false,
     modifier: Modifier = Modifier,
@@ -772,7 +706,9 @@ internal fun WifiGroupCard(
     )
 
     val tags = buildList {
-        if (hasAuditHistory) add(WifiGroupTag(WifiGroupTagKind.HISTORY, "有历史"))
+        extension?.labels.orEmpty().forEach { label ->
+            add(WifiGroupTag(WifiGroupTagKind.EXTENSION, label.text, label.style, label.icon))
+        }
         if (isConnected) add(WifiGroupTag(WifiGroupTagKind.CONNECTED, "已连接"))
         if (group.networks.any { it.supportsWps() }) add(WifiGroupTag(WifiGroupTagKind.WPS, "WPS"))
         if (group.networks.any { it.supportsWpsPin() }) add(WifiGroupTag(WifiGroupTagKind.PIN, "PIN", TagStyle.Secondary))
@@ -828,7 +764,7 @@ internal fun WifiGroupCard(
                         softWrap = true,
                     )
                     tags.forEach { tag ->
-                        key(tag.kind) {
+                        key(tag.kind, tag.text) {
                             when (tag.kind) {
                                 WifiGroupTagKind.CONNECTED -> Row(verticalAlignment = Alignment.CenterVertically) {
                                     Spacer(Modifier.width(4.dp))
@@ -859,16 +795,12 @@ internal fun WifiGroupCard(
                     lineHeight = 16.sp,
                     color = contentColor.copy(alpha = 0.7f),
                 )
-                auditResult?.let { result ->
+                extension?.status?.let { status ->
                     Text(
-                        text = when (result.state) {
-                            PskSecurityAuditNetworkState.SUCCEEDED -> "连接成功：${result.password}"
-                            PskSecurityAuditNetworkState.STOPPED -> "执行中断(index=${result.lastAttemptIndex})"
-                            else -> "执行异常，请查看输出"
-                        },
+                        text = status.text,
                         style = MiuixTheme.textStyles.footnote1,
                         lineHeight = 16.sp,
-                        color = if (result.state == PskSecurityAuditNetworkState.SUCCEEDED)
+                        color = if (status.positive)
                             MiuixTheme.colorScheme.primary else Color.Black,
                     )
                 }
@@ -878,9 +810,8 @@ internal fun WifiGroupCard(
             WifiGroupCardActions(
                 group = group,
                 isConnected = isConnected,
-                auditMode = auditMode,
-                auditRunning = auditRunning,
-                onAppendAudit = onAppendAudit,
+                primaryAction = extension?.primaryAction,
+                menuActions = extension?.menuActions.orEmpty(),
                 buttonContainerColor = MiuixTheme.colorScheme.primary.takeIf { isConnected },
                 buttonContentColor = MiuixTheme.colorScheme.onPrimary.takeIf { isConnected },
                 onConnect = onConnect,
