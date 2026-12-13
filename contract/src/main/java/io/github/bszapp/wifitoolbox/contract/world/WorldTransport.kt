@@ -32,8 +32,8 @@ object WorldTransport {
     }
 
     fun graph(snapshot: WorldSnapshot) = PipeTransport.open(writers, "世界快照") { stream ->
-        val trace = "发送 世界=${snapshot.worldId} 修订=${snapshot.revision}"
-        Log.i(TAG, "$trace 模块数=${snapshot.modules.size} 连线数=${snapshot.wires.size}")
+        val trace = "发送 修订=${snapshot.revision}"
+        Log.i(TAG, "$trace 模块数=${snapshot.modules.size} 连接数=${snapshot.connections.size}")
         DataOutputStream(stream.buffered()).use { out ->
             fun item(value: Parcelable, entry: String) {
                 val bytes = PagedDataTransport.bytes(value)
@@ -41,16 +41,15 @@ object WorldTransport {
                 out.writeInt(bytes.size)
                 out.write(bytes)
             }
-            out.writeUTF(snapshot.worldId)
             out.writeLong(snapshot.revision)
             out.writeInt(snapshot.modules.size)
             for ((index, module) in snapshot.modules.withIndex()) {
                 item(module, "模块[${index + 1}/${snapshot.modules.size}] ID=${module.id} 类型=${module.kind}")
                 out.writeUTF(snapshot.errors[module.id].orEmpty())
             }
-            out.writeInt(snapshot.wires.size)
-            snapshot.wires.forEachIndexed { index, wire ->
-                item(wire, "连线[${index + 1}/${snapshot.wires.size}] ID=${wire.id}")
+            out.writeInt(snapshot.connections.size)
+            snapshot.connections.forEachIndexed { index, connection ->
+                item(connection, "连接[${index + 1}/${snapshot.connections.size}] ID=${connection.id}")
             }
             out.size()
         }.also { size ->
@@ -61,7 +60,7 @@ object WorldTransport {
     fun readGraph(handle: ParcelFileDescriptor): WorldSnapshot {
         val counted = GraphInput(ParcelFileDescriptor.AutoCloseInputStream(handle).buffered())
         var trace = "接收"
-        var stage = "世界标识"
+        var stage = "修订号"
         return try {
             DataInputStream(counted).use { input ->
                 fun <T : Parcelable> item(type: Class<T>, entry: String): T {
@@ -83,10 +82,8 @@ object WorldTransport {
                         requireNotNull(type.cast(parcel.readParcelable<Parcelable>(type.classLoader)))
                     } finally { parcel.recycle() }
                 }
-                val world = input.readUTF()
-                stage = "修订号"
                 val revision = input.readLong()
-                trace = "接收 世界=${world.take(36).filter { it in '0'..'9' || it in 'a'..'f' || it == '-' }} 修订=$revision"
+                trace = "接收 修订=$revision"
                 val errors = mutableMapOf<Long, String>()
                 stage = "模块数"
                 val moduleCount = input.readInt()
@@ -101,21 +98,21 @@ object WorldTransport {
                         Log.d(TAG, "$trace $entry ID=${module.id} 类型=${module.kind} 下一偏移=${counted.offset}")
                     }
                 }
-                stage = "连线数"
-                val wireCount = input.readInt()
-                Log.i(TAG, "$trace 连线数=$wireCount 下一偏移=${counted.offset}")
-                val wires = buildList {
-                    repeat(wireCount.also { require(it >= 0) }) { index ->
-                        val entry = "连线[${index + 1}/$wireCount]"
-                        val wire = item(WorldWire::class.java, entry)
-                        add(wire)
-                        Log.d(TAG, "$trace $entry ID=${wire.id} 下一偏移=${counted.offset}")
+                stage = "连接数"
+                val connectionCount = input.readInt()
+                Log.i(TAG, "$trace 连接数=$connectionCount 下一偏移=${counted.offset}")
+                val connections = buildList {
+                    repeat(connectionCount.also { require(it >= 0) }) { index ->
+                        val entry = "连接[${index + 1}/$connectionCount]"
+                        val connection = item(WorldConnection::class.java, entry)
+                        add(connection)
+                        Log.d(TAG, "$trace $entry ID=${connection.id} 下一偏移=${counted.offset}")
                     }
                 }
                 stage = "流结尾"
                 check(input.read() == -1) { "世界快照含有多余数据" }
                 Log.i(TAG, "$trace 读取完成 字节数=${counted.offset}")
-                WorldSnapshot(world, revision, modules, wires, errors)
+                WorldSnapshot(revision, modules, connections, errors)
             }
         } catch (error: Exception) {
             Log.e(TAG, "$trace 读取失败 阶段=$stage 已读字节数=${counted.offset}", error)

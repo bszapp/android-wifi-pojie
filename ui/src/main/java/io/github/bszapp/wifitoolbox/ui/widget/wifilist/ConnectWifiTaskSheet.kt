@@ -675,15 +675,17 @@ private fun ConnectWifiConfigurationContent(
                             },
                         )
                     }
-                    OperationTypeRow(
-                        title = "仅保存",
-                        summary = "保存网络配置并关闭自动加入",
-                        selected = formState.operation == ConnectWifiOperation.SAVE_ONLY,
-                        onClick = {
-                            formState.operation = ConnectWifiOperation.SAVE_ONLY
-                            formState.validationMessage = null
-                        },
-                    )
+                    if (!content.routed) {
+                        OperationTypeRow(
+                            title = "仅保存",
+                            summary = "保存网络配置并关闭自动加入",
+                            selected = formState.operation == ConnectWifiOperation.SAVE_ONLY,
+                            onClick = {
+                                formState.operation = ConnectWifiOperation.SAVE_ONLY
+                                formState.validationMessage = null
+                            },
+                        )
+                    }
                     OperationTypeRow(
                         title = if (savesOnConnect) "保存并连接" else "连接",
                         summary = if (!content.routed) "保存网络配置后运行连接任务" else if (savesOnConnect) "保存配置并连接此网络" else "通过所选managed控制流连接",

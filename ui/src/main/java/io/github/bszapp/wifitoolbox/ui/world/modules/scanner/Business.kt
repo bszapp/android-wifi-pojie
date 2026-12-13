@@ -13,6 +13,6 @@ internal fun ScannerRouteActions(
     busy: Boolean,
     submit: (WorldAction, String, String) -> Unit,
 ) {
-    TextButton(text = "扫描", enabled = !busy && module.recipe == ScannerRecipe,
+    TextButton(text = if (busy) "扫描中" else "扫描", enabled = !busy && module.recipe == ScannerRecipe,
         onClick = { submit(ScannerScanAction, "", "") })
 }

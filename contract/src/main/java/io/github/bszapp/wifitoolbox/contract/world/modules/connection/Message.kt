@@ -1,7 +1,6 @@
 package io.github.bszapp.wifitoolbox.contract.world.modules.connection
 
 import android.os.Parcelable
-import io.github.bszapp.wifitoolbox.contract.wifilist.WifiConfigPatch
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldManagedInputState
 import kotlinx.parcelize.Parcelize
 
@@ -22,22 +21,6 @@ class ConnectionReadManagedInputs : Parcelable
 
 @Parcelize
 class ConnectionReadSavedNetworks : Parcelable
-
-@Parcelize
-data class ConnectionSaveNetwork(
-    val name: String,
-    val password: String,
-    val expectedId: Int,
-) : Parcelable
-
-@Parcelize
-data class ConnectionChangeSavedNetwork(
-    val id: Int,
-    val patch: WifiConfigPatch,
-) : Parcelable
-
-@Parcelize
-data class ConnectionForgetSavedNetwork(val id: Int) : Parcelable
 
 @Parcelize
 class ConnectionReadSystemWifi : Parcelable

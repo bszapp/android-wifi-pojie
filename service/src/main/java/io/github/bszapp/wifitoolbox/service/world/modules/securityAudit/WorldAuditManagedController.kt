@@ -51,9 +51,7 @@ internal interface ManagedAuditController : AutoCloseable {
 
 /** 漏洞检测模块按每条MANAGED输入线独立持有调度会话。 */
 internal class WorldAuditManagedController(
-    private val module: Long,
-    private val router: WorldRouter,
-    private val flows: WorldFlowManager,
+    private val flows: WorldModuleFlows,
     private val androidApi: () -> AndroidApi,
 ) : ManagedAuditController {
     private inner class InputSession(val connectionUuid: String) {
@@ -63,8 +61,8 @@ internal class WorldAuditManagedController(
     private val sessions = ConcurrentHashMap<String, InputSession>()
 
     override fun inputs(): List<ManagedAuditInput> =
-        flows.inputUuids(router.id, module, FlowType.MANAGED).mapIndexed { index, connectionUuid ->
-        val flow = flows.managedFlow(router.id, module, connectionUuid)
+        managedInputIds().mapIndexed { index, connectionUuid ->
+        val flow = flows.managedFlow(SecurityAuditInputPort.id, connectionUuid)
         val state = flow.state.value
         ManagedAuditInput(
             id = connectionUuid,
@@ -77,24 +75,28 @@ internal class WorldAuditManagedController(
     }
 
     override fun contains(inputId: String): Boolean =
-        inputId in flows.inputUuids(router.id, module, FlowType.MANAGED)
+        inputId in managedInputIds()
+
+    private fun managedInputIds(): List<String> = flows.inputs(SecurityAuditInputPort.id)
+        .filter { it.type == FlowType.MANAGED }
+        .map { it.id }
 
     override fun validatePasswordEnvironment() {
         inputs().forEach { input ->
-            check(flows.managedFlow(router.id, module, input.id).state.value.available) { "MANAGED输入尚未就绪" }
+            check(flows.managedFlow(SecurityAuditInputPort.id, input.id).state.value.available) { "MANAGED输入尚未就绪" }
         }
     }
 
     override fun validateWpsEnvironment() {
         if (inputs().none(ManagedAuditInput::supportsWps)) return
         inputs().filter(ManagedAuditInput::supportsWps).forEach { input ->
-            check(flows.managedFlow(router.id, module, input.id).state.value.supportsWps) { "所选MANAGED输入不支持WPS" }
+            check(flows.managedFlow(SecurityAuditInputPort.id, input.id).state.value.supportsWps) { "所选MANAGED输入不支持WPS" }
         }
     }
 
     private fun resolve(inputId: String): Pair<ManagedFlow, InputSession> {
         check(contains(inputId)) { "漏洞检测模块的MANAGED输入已移除" }
-        val flow = flows.managedFlow(router.id, module, inputId)
+        val flow = flows.managedFlow(SecurityAuditInputPort.id, inputId)
         val session = sessions.compute(inputId) { _, existing ->
             when {
                 existing == null -> InputSession(inputId)

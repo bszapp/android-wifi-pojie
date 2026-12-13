@@ -3,22 +3,22 @@ package io.github.bszapp.wifitoolbox.contract.world.modules.connection
 import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.WorldRecipe
+import io.github.bszapp.wifitoolbox.contract.world.WorldFlowRequirement
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModuleContract
+import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePort
+import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
 
 object ConnectionModule : WorldModuleContract {
     override val kind = ConnectionKind
     override val recipes = listOf(ConnectionDisplayRecipe, ConnectionConnectRecipe)
-    override val inputCount = Int.MAX_VALUE
-    override val outputCount = 0
+    override val ports = listOf(ConnectionInputPort)
     override val actions = setOf(
         ConnectionScanAction,
         ConnectAction,
         ConnectSavedAction,
-        ConnectReplaceAction,
         TestConnectionAction,
         DisconnectAction,
-        ForgetNetworkAction,
         WpsPbcAction,
         WpsPinAction,
         WpsCancelAction,
@@ -29,19 +29,25 @@ object ConnectionModule : WorldModuleContract {
     )
 }
 
+val ConnectionInputPort = WorldModulePort("inputs", WorldModulePortDirection.INPUT)
+
 val ConnectionKind = ModuleKind("connection", "网络连接", panel = true)
-val ConnectionDisplayRecipe = WorldRecipe("connection.display", ConnectionKind, FlowType.SCAN)
+val ConnectionDisplayRecipe = WorldRecipe(
+    "connection.display", ConnectionKind,
+    requirements = listOf(WorldFlowRequirement(FlowType.SCAN)),
+)
 val ConnectionConnectRecipe = WorldRecipe(
-    "connection.connect", ConnectionKind, FlowType.SCAN,
-    extra = FlowType.MANAGED, extraMaximum = Int.MAX_VALUE,
+    "connection.connect", ConnectionKind,
+    requirements = listOf(
+        WorldFlowRequirement(FlowType.SCAN),
+        WorldFlowRequirement(FlowType.MANAGED, maximum = Int.MAX_VALUE),
+    ),
 )
 val ConnectionScanAction = WorldAction("connection.scan")
 val ConnectAction = WorldAction("connection.connect")
 val ConnectSavedAction = WorldAction("connection.connectSaved")
-val ConnectReplaceAction = WorldAction("connection.connectReplace")
 val TestConnectionAction = WorldAction("connection.test")
 val DisconnectAction = WorldAction("connection.disconnect")
-val ForgetNetworkAction = WorldAction("connection.forget")
 val WpsPbcAction = WorldAction("connection.wpsPbc")
 val WpsPinAction = WorldAction("connection.wpsPin")
 val WpsCancelAction = WorldAction("connection.wpsCancel")

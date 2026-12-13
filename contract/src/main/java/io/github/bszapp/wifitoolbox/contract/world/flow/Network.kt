@@ -28,7 +28,7 @@ data class WorldLinkInfo(
 
 @Parcelize
 data class WorldManagedInputState(
-    val inputId: Long,
+    val inputId: String,
     val inputIndex: Int,
     val name: String,
     val available: Boolean,

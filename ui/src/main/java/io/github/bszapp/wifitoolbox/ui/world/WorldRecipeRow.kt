@@ -11,9 +11,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Android
-import androidx.compose.material.icons.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeviceHub
 import androidx.compose.material.icons.rounded.Memory
@@ -30,6 +30,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
+import io.github.bszapp.wifitoolbox.contract.world.WorldFlowRequirement
 import io.github.bszapp.wifitoolbox.contract.world.WorldRecipe
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
@@ -49,20 +50,46 @@ internal fun WorldRecipeRow(recipe: WorldRecipe, active: Boolean) {
                 6 -> "monitor"
                 else -> null
             }
-            RecipeSlot(recipe.primary, Modifier.weight(1f), emptyLabel = "无输入",
-                quantity = if (recipe.maximum == Int.MAX_VALUE) "1+" else "1", mode = mode)
-            recipe.extra?.let { extra ->
-                Icon(Icons.Rounded.Add, "加", Modifier.padding(top = 15.dp).size(16.dp),
-                    tint = colors.onSurfaceVariantSummary)
-                RecipeSlot(extra, Modifier.weight(1f), emptyLabel = "无输入", quantity = "1")
+            if (recipe.requirements.isEmpty()) {
+                RecipeSlot(null, Modifier.weight(1f), emptyLabel = "无输入", mode = mode)
+            } else {
+                recipe.requirements.forEachIndexed { index, requirement ->
+                    if (index > 0) {
+                        Icon(Icons.Rounded.Add, "加", Modifier.padding(top = 15.dp).size(16.dp),
+                            tint = colors.onSurfaceVariantSummary)
+                    }
+                    RecipeSlot(
+                        requirement.type,
+                        Modifier.weight(1f),
+                        emptyLabel = "无输入",
+                        quantity = requirement.quantityLabel(),
+                        mode = mode.takeIf { index == 0 },
+                    )
+                }
             }
-            Icon(Icons.Rounded.ArrowForward, "输出", Modifier.padding(top = 13.dp).size(20.dp),
+            Icon(Icons.AutoMirrored.Rounded.ArrowForward, "输出", Modifier.padding(top = 13.dp).size(20.dp),
                 tint = if (active) colors.primary else colors.onSurfaceVariantSummary)
-            RecipeSlot(recipe.output, Modifier.weight(1f), emptyLabel = "无输出")
+            if (recipe.outputs.isEmpty()) {
+                RecipeSlot(null, Modifier.weight(1f), emptyLabel = "无输出")
+            } else {
+                recipe.outputs.forEachIndexed { index, output ->
+                    if (index > 0) {
+                        Icon(Icons.Rounded.Add, "加", Modifier.padding(top = 15.dp).size(16.dp),
+                            tint = colors.onSurfaceVariantSummary)
+                    }
+                    RecipeSlot(output, Modifier.weight(1f), emptyLabel = "无输出")
+                }
+            }
         }
         if (active) Icon(Icons.Rounded.CheckCircle, "当前配方",
             Modifier.align(Alignment.TopEnd).padding(4.dp).size(16.dp), tint = colors.primary)
     }
+}
+
+private fun WorldFlowRequirement.quantityLabel(): String = when {
+    maximum == Int.MAX_VALUE -> minimum.toString() + "+"
+    minimum == maximum -> minimum.toString()
+    else -> minimum.toString() + "-" + maximum
 }
 
 @Composable

@@ -3,14 +3,16 @@ package io.github.bszapp.wifitoolbox.contract.world.modules.capture
 import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.WorldRecipe
+import io.github.bszapp.wifitoolbox.contract.world.WorldFlowRequirement
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModuleContract
+import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePort
+import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
 
 object CaptureModule : WorldModuleContract {
     override val kind = CaptureKind
     override val recipes = listOf(CaptureRecipe)
-    override val inputCount = Int.MAX_VALUE
-    override val outputCount = 0
+    override val ports = listOf(CaptureInputPort)
     override val actions = setOf(
         RecordAction,
         StopRecordingAction,
@@ -24,9 +26,12 @@ object CaptureModule : WorldModuleContract {
     )
 }
 
+val CaptureInputPort = WorldModulePort("monitor", WorldModulePortDirection.INPUT)
+
 val CaptureKind = ModuleKind("capture", "监听模式", panel = true)
 val CaptureRecipe = WorldRecipe(
-    "capture.capture", CaptureKind, FlowType.MONITOR, maximum = Int.MAX_VALUE,
+    "capture.capture", CaptureKind,
+    requirements = listOf(WorldFlowRequirement(FlowType.MONITOR, maximum = Int.MAX_VALUE)),
 )
 val RecordAction = WorldAction("capture.record")
 val StopRecordingAction = WorldAction("capture.stopRecording")

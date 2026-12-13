@@ -3,8 +3,11 @@ package io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit
 import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.WorldRecipe
+import io.github.bszapp.wifitoolbox.contract.world.WorldFlowRequirement
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModuleContract
+import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePort
+import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
 import io.github.bszapp.wifitoolbox.contract.settings.AuditLogPanelConfig
 import io.github.bszapp.wifitoolbox.contract.settings.SettingItem
 import io.github.bszapp.wifitoolbox.contract.task.TaskUpdateRequest
@@ -44,15 +47,19 @@ interface ISecurityAuditTaskController {
 object SecurityAuditModule : WorldModuleContract {
     override val kind = SecurityAuditKind
     override val recipes = listOf(SecurityAuditRecipe)
-    override val inputCount = Int.MAX_VALUE
-    override val outputCount = 0
+    override val ports = listOf(SecurityAuditInputPort)
     override val actions = setOf(SecurityAuditScanAction)
     override fun settings(): List<SettingItem> = listOf(PskSecurityAuditSettings())
 }
 
+val SecurityAuditInputPort = WorldModulePort("inputs", WorldModulePortDirection.INPUT)
+
 val SecurityAuditKind = ModuleKind("securityAudit", "漏洞检测", panel = true)
 val SecurityAuditRecipe = WorldRecipe(
-    "securityAudit.audit", SecurityAuditKind, FlowType.SCAN,
-    extra = FlowType.MANAGED, extraMinimum = 0, extraMaximum = Int.MAX_VALUE,
+    "securityAudit.audit", SecurityAuditKind,
+    requirements = listOf(
+        WorldFlowRequirement(FlowType.SCAN, minimum = 0, maximum = Int.MAX_VALUE),
+        WorldFlowRequirement(FlowType.MANAGED, minimum = 0, maximum = Int.MAX_VALUE),
+    ),
 )
 val SecurityAuditScanAction = WorldAction("securityAudit.scan")

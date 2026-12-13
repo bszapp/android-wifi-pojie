@@ -10,6 +10,7 @@ import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WorldConnectionStart
 import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionTaskSlot
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionInputPort
 import io.github.bszapp.wifitoolbox.contract.world.WorldTaskPhase
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import kotlinx.coroutines.runBlocking
@@ -19,9 +20,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** 网络连接模块只持有自身任务状态，并通过MANAGED线路提交通用请求。 */
 internal class WorldConnectionTasks(
-    private val router: WorldRouter,
-    private val flows: WorldFlowManager,
-    private val tasks: (Long) -> WorldModuleTasks,
+    private val flows: WorldModuleFlows,
+    private val module: Long,
+    private val tasks: WorldModuleTasks,
 ) : AutoCloseable {
     private data class Key(val module: Long, val connectionUuid: String)
     private class Active(
@@ -42,20 +43,16 @@ internal class WorldConnectionTasks(
         Thread(job, "world-connection-task").apply { isDaemon = true }
     }
 
-    fun start(world: String, module: Long, input: WorldConnectionStart) {
-        val snapshot = router.snapshot()
-        require(world == snapshot.worldId && snapshot.modules.any {
-            it.id == module && it.kind == io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionKind
-        }) { "连接模块已移除" }
-        val selected = selectInput(world, module, input.managedInputId)
+    fun start(input: WorldConnectionStart) {
+        val selected = selectInput(input.managedInputId)
         val address = input.localMac.trim()
         if (address.isNotEmpty()) require(validLocalMac(address)) { "本机MAC必须为有效的单播地址" }
-        val store = tasks(module)
+        val store = tasks
         require(!store.active()) { "当前模块已有运行中的任务" }
         val title = when (input.action) {
             io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectSavedAction -> "使用已保存配置连接"
             io.github.bszapp.wifitoolbox.contract.world.modules.connection.TestConnectionAction -> "测试连通性"
-            io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectAction, io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectReplaceAction -> "连接网络"
+            io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectAction -> "连接网络"
             else -> error("无效的任务类型")
         }
         store.begin(
@@ -80,13 +77,12 @@ internal class WorldConnectionTasks(
             ),
         )
         try {
-            val flow = flows.managedFlow(router.id, task.key.module, task.key.connectionUuid)
+            val flow = flows.managedFlow(ConnectionInputPort.id, task.key.connectionUuid)
             val operation = flow.execute(ManagedCommand.Connect(ManagedConnectRequest(
                 mode = if (input.action == io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectSavedAction) ManagedConnectionMode.SAVED else ManagedConnectionMode.NEW,
                 ssid = input.ssid,
                 credential = input.credential,
                 savedNetworkId = input.networkId,
-                replaceExisting = input.replaceExisting || input.action == io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectReplaceAction,
                 localMac = input.localMac.takeIf(String::isNotBlank),
                 deviceName = input.deviceName.trim().takeIf(String::isNotBlank),
                 timeoutMillis = config.timeoutMillis,
@@ -95,7 +91,7 @@ internal class WorldConnectionTasks(
                 passwordError = config.failureFlags.passwordError,
                 handshakeOnly = false,
                 retainConnection = input.action != io.github.bszapp.wifitoolbox.contract.world.modules.connection.TestConnectionAction,
-                retainConfiguration = input.action != io.github.bszapp.wifitoolbox.contract.world.modules.connection.TestConnectionAction,
+                retainConfiguration = false,
             )))
             task.operation = operation
             val result = runBlocking {
@@ -139,14 +135,19 @@ internal class WorldConnectionTasks(
         }
     }
 
-    private fun selectInput(world: String, module: Long, inputId: Long): String {
-        val inputs = flows.inputUuids(world, module, FlowType.MANAGED)
-        val selected = if (inputId >= 0L) {
-            runCatching { flows.connectionUuid(world, module, inputId, FlowType.MANAGED) }.getOrNull()
-                ?.takeIf { it in inputs }
-        } else inputs.firstOrNull { flows.managedFlow(world, module, it).state.value.available }
+    private fun selectInput(inputId: String): String {
+        val inputs = managedInputIds()
+        val selected = if (inputId.isNotEmpty()) {
+            inputId.takeIf { it in inputs }
+        } else inputs.firstOrNull {
+            flows.managedFlow(ConnectionInputPort.id, it).state.value.available
+        }
         return selected ?: error("所选MANAGED输入已移除")
     }
+
+    private fun managedInputIds(): List<String> = flows.inputs(ConnectionInputPort.id)
+        .filter { it.type == FlowType.MANAGED }
+        .map { it.id }
 
     private fun finish(task: Active, phase: WorldTaskPhase, stage: String) {
         synchronized(lock) {
@@ -157,16 +158,16 @@ internal class WorldConnectionTasks(
 
     fun observe() = Unit
 
-    fun stopTask(module: Long, taskId: Long): Boolean {
-        val current = tasks(module).task(taskId) ?: return false
+    fun stopTask(taskId: Long): Boolean {
+        val current = tasks.task(taskId) ?: return false
         if (current.slot != ConnectionTaskSlot || current.phase != WorldTaskPhase.RUNNING) return false
         return stopWhere({ it.key.module == module }, "手动停止")
     }
 
-    fun removeModule(module: Long) = stopWhere({ it.key.module == module }, "模块已移除")
+    fun removeModule() = stopWhere({ it.key.module == module }, "模块已移除")
 
     fun detachInvalid() = stopWhere({ task ->
-        runCatching { flows.managedFlow(router.id, task.key.module, task.key.connectionUuid) }.isFailure
+        task.key.connectionUuid !in managedInputIds()
     }, "连接输入已变更")
 
     private fun stopWhere(predicate: (Active) -> Boolean, stage: String): Boolean {
@@ -180,12 +181,12 @@ internal class WorldConnectionTasks(
         return matches.isNotEmpty()
     }
 
-    fun disconnect(world: String, module: Long, ssid: String, inputId: Long?) {
+    fun disconnect(ssid: String, inputId: String?) {
         val normalized = ssid.removeSurrounding("\"")
-        val inputs = flows.inputUuids(world, module, FlowType.MANAGED).filter { connectionUuid ->
-            val state = flows.managedFlow(world, module, connectionUuid).state.value
+        val inputs = managedInputIds().filter { connectionUuid ->
+            val state = flows.managedFlow(ConnectionInputPort.id, connectionUuid).state.value
             when {
-                inputId != null -> flows.wireId(world, module, connectionUuid) == inputId
+                inputId != null -> connectionUuid == inputId
                 normalized.isNotEmpty() -> state.link?.ssid?.removeSurrounding("\"") == normalized
                 else -> !state.link?.ssid.isNullOrBlank()
             }
@@ -200,7 +201,7 @@ internal class WorldConnectionTasks(
             it.thread?.interrupt()
         }
         inputs.forEach { connectionUuid ->
-            val flow = flows.managedFlow(world, module, connectionUuid)
+            val flow = flows.managedFlow(ConnectionInputPort.id, connectionUuid)
             runBlocking {
                 flow.execute(ManagedCommand.Disconnect(flow.state.value.link?.savedId)).await()
             }

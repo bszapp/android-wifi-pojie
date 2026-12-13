@@ -115,15 +115,6 @@ fun WifiGroupCardActions(
         )
 
         group.savedWifiList.forEach { config ->
-            // 启用配置：status 为 ENABLED 或 CURRENT 均属于启用状态
-            val isEnabled = config.status == WifiConfiguration.Status.ENABLED
-                    || config.status == WifiConfiguration.Status.CURRENT
-
-            // 自动连接：API 30+ 才有 allowAutojoin 字段；读不到就返回 null，不显示该项。
-            val isAutoJoin = if (supportsAutoJoin) {
-                config.getAllowAutojoinOrNull()
-            } else null
-
             add(
                 MenuGroupConfig(
                     title = "已保存的配置#${config.networkId}",
@@ -136,20 +127,24 @@ fun WifiGroupCardActions(
                                 onConnectSaved(config.networkId)
                             },
                         ))
-                        add(
-                            MenuItemConfig(
+                        if (onManageConfig != null) {
+                            // 启用配置：status 为 ENABLED 或 CURRENT 均属于启用状态
+                            val isEnabled = config.status == WifiConfiguration.Status.ENABLED ||
+                                config.status == WifiConfiguration.Status.CURRENT
+                            // 自动连接：API 30+ 才有 allowAutojoin 字段；读不到就不显示。
+                            val isAutoJoin = if (supportsAutoJoin) {
+                                config.getAllowAutojoinOrNull()
+                            } else null
+                            add(MenuItemConfig(
                                 title = "管理此配置",
                                 icon = Icons.Outlined.EditNote,
                                 onCheckedChange = {
                                     menuExpanded = false
-                                    onManageConfig?.invoke(config.networkId)
+                                    onManageConfig(config.networkId)
                                 },
-                            )
-                        )
-                        if (isAutoJoin != null) {
-                            // 自动连接
-                            add(
-                                MenuItemConfig(
+                            ))
+                            if (isAutoJoin != null) {
+                                add(MenuItemConfig(
                                     title = "自动连接",
                                     icon = Icons.Outlined.AutoFixHigh,
                                     checked = isAutoJoin,
@@ -159,12 +154,9 @@ fun WifiGroupCardActions(
                                             WifiConfigPatch(autoJoin = newVal)
                                         )
                                     },
-                                )
-                            )
-                        }
-                        // 启用配置
-                        add(
-                            MenuItemConfig(
+                                ))
+                            }
+                            add(MenuItemConfig(
                                 title = "启用配置",
                                 icon = Enable24,
                                 checked = isEnabled,
@@ -174,8 +166,8 @@ fun WifiGroupCardActions(
                                         WifiConfigPatch(enabled = newVal)
                                     )
                                 },
-                            )
-                        )
+                            ))
+                        }
                     }
                 )
             )

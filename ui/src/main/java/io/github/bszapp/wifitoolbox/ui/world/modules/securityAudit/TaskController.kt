@@ -3,6 +3,7 @@ package io.github.bszapp.wifitoolbox.ui.world.modules.securityAudit
 import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.*
 
 import android.content.Context
+import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.settings.AuditLogPanelConfig
 import io.github.bszapp.wifitoolbox.contract.settings.ISettingsManager
@@ -20,7 +21,6 @@ internal class SecurityAuditTaskController(
     context: Context,
     private val settings: ISettingsManager,
     private val scope: CoroutineScope,
-    private val world: String,
     private val module: Long,
     private val controller: IWorldController,
     private val reportError: (Throwable) -> Unit,
@@ -84,7 +84,6 @@ internal class SecurityAuditTaskController(
             val id = PskSecurityAuditDictionaryTransport.open(dictionary).use { descriptor ->
                 PagedDataTransport.decode(
                     controller.transact(
-                        world,
                         module,
                         SecurityAuditRunPasswords(request, taskCount),
                         descriptor,
@@ -105,7 +104,7 @@ internal class SecurityAuditTaskController(
         withContext(Dispatchers.IO) {
             val request = TaskStartRequest(PskSecurityAuditRequest(input))
             PagedDataTransport.decode(
-                controller.transact(world, module, SecurityAuditJoinPasswords(request, taskCount)),
+                controller.transact(module, SecurityAuditJoinPasswords(request, taskCount)),
                 SecurityAuditLong::class.java,
             ).value.also { refresh.tryEmit(Unit) }
         }
@@ -116,33 +115,48 @@ internal class SecurityAuditTaskController(
     private suspend fun startWpsSecurityAudit(request: TaskStartRequest): Long = withContext(Dispatchers.IO) {
         require(request.payload is WpsSecurityAuditRequest) { "漏洞检测模块只接受PIN检测任务" }
         PagedDataTransport.decode(
-            controller.transact(world, module, SecurityAuditRunPins(request)),
+            controller.transact(module, SecurityAuditRunPins(request)),
             SecurityAuditLong::class.java,
         ).value.also { refresh.tryEmit(Unit) }
     }
 
     override fun stopTask(taskId: Long) {
         scope.launch(Dispatchers.IO) {
+            Log.d(STOP_TEST_TAG, "ui.stop.send module=$module task=$taskId")
             runCatching {
-                PagedDataTransport.decode(
-                    controller.transact(world, module, SecurityAuditStopTask(taskId)),
+                val accepted = PagedDataTransport.decode(
+                    controller.transact(module, SecurityAuditStopTask(taskId)),
                     SecurityAuditBoolean::class.java,
                 ).value
+                Log.d(STOP_TEST_TAG, "ui.stop.result module=$module task=$taskId accepted=$accepted")
+                check(accepted) { "停止任务失败：任务${taskId}不存在" }
             }
-                .onFailure(reportError)
+                .onFailure { error ->
+                    Log.e(STOP_TEST_TAG, "ui.stop.failure module=$module task=$taskId", error)
+                    reportError(error)
+                }
             refresh.tryEmit(Unit)
         }
     }
 
     override fun updateTask(taskId: Long, update: TaskUpdateRequest) {
         scope.launch(Dispatchers.IO) {
+            val updateType = update.payload.javaClass.simpleName
+            Log.d(STOP_TEST_TAG, "ui.update.send module=$module task=$taskId type=$updateType")
             runCatching {
-                PagedDataTransport.decode(
-                    controller.transact(world, module, SecurityAuditUpdateTask(taskId, update)),
+                val accepted = PagedDataTransport.decode(
+                    controller.transact(module, SecurityAuditUpdateTask(taskId, update)),
                     SecurityAuditBoolean::class.java,
                 ).value
+                Log.d(STOP_TEST_TAG,
+                    "ui.update.result module=$module task=$taskId type=$updateType accepted=$accepted")
+                check(accepted) { "任务操作失败：任务${taskId}不存在或操作已经无法执行" }
             }
-                .onFailure(reportError)
+                .onFailure { error ->
+                    Log.e(STOP_TEST_TAG,
+                        "ui.update.failure module=$module task=$taskId type=$updateType", error)
+                    reportError(error)
+                }
             refresh.tryEmit(Unit)
         }
     }
@@ -165,7 +179,7 @@ internal class SecurityAuditTaskController(
             var offset = 0
             while (true) {
                 val page = PagedDataTransport.decode(
-                    controller.transact(world, module, SecurityAuditReadTaskIds(offset)),
+                    controller.transact(module, SecurityAuditReadTaskIds(offset)),
                     SecurityAuditLongs::class.java,
                 ).values
                 addAll(page.toList())
@@ -178,7 +192,7 @@ internal class SecurityAuditTaskController(
         val changedRecords = linkedSetOf<Long>()
         for (id in ids) {
             val snapshot = PagedDataTransport.decode(
-                controller.transact(world, module, SecurityAuditReadTask(id)),
+                controller.transact(module, SecurityAuditReadTask(id)),
                 TaskSnapshot::class.java,
             )
             val old = previous.tasks[id]
@@ -198,7 +212,7 @@ internal class SecurityAuditTaskController(
         auditRevisions.keys.retainAll(ids.toSet())
         auditHistoryRevisions.keys.retainAll(ids.toSet())
         val current = PagedDataTransport.decode(
-            controller.transact(world, module, SecurityAuditReadCurrentTask()),
+            controller.transact(module, SecurityAuditReadCurrentTask()),
             SecurityAuditLong::class.java,
         ).value.takeIf { it > 0L }
         _state.value = SecurityAuditTaskControllerState(currentTaskId = current, tasks = tasks)
@@ -222,7 +236,7 @@ internal class SecurityAuditTaskController(
         var total: Int
         do {
             val page = PagedDataTransport.decode(
-                controller.transact(world, module, SecurityAuditReadRecords(task, result.size)),
+                controller.transact(module, SecurityAuditReadRecords(task, result.size)),
                 AuditRecordPage::class.java,
             )
             if (revision != null && revision != page.revision) return readRecords(task)
@@ -243,7 +257,7 @@ internal class SecurityAuditTaskController(
 
     private suspend fun readLogs(task: Long, previous: TaskLogState?): TaskLogState {
         var values = PagedDataTransport.decode(
-            controller.transact(world, module, SecurityAuditReadLogRange(task)),
+            controller.transact(module, SecurityAuditReadLogRange(task)),
             SecurityAuditLongs::class.java,
         ).values
         require(values.size == 4) { "任务日志范围字段数非法" }
@@ -254,7 +268,6 @@ internal class SecurityAuditTaskController(
         var from = local.lastOrNull()?.taskLineId?.plus(1) ?: oldest
         while (from <= latest) {
             val batch = TaskLogTransport.decode(controller.transact(
-                world,
                 module,
                 SecurityAuditReadLogs(task, from, min(from + 499, latest)),
             ))
@@ -266,5 +279,9 @@ internal class SecurityAuditTaskController(
             from = batch.entries.last().taskLineId + 1
         }
         return TaskLogState(task, values[0], oldest, latest, values[3].toInt(), local)
+    }
+
+    private companion object {
+        const val STOP_TEST_TAG = "WorldAuditStopTest"
     }
 }

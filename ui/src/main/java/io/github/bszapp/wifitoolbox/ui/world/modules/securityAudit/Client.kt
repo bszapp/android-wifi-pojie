@@ -11,7 +11,6 @@ import kotlinx.coroutines.CoroutineScope
 
 internal class SecurityAuditClient(
     private val controller: IWorldController,
-    private val world: String,
     private val module: Long,
 ) {
     fun tasks(
@@ -23,29 +22,28 @@ internal class SecurityAuditClient(
         context,
         settings,
         scope,
-        world,
         module,
         controller,
         reportError,
     )
 
     suspend fun scan(): WorldScan = PagedDataTransport.decode(
-        controller.transact(world, module, SecurityAuditReadScan()),
+        controller.transact(module, SecurityAuditReadScan()),
         WorldScan::class.java,
     )
 
     suspend fun managedInputs() = PagedDataTransport.decode(
-        controller.transact(world, module, SecurityAuditReadManagedInputs()),
+        controller.transact(module, SecurityAuditReadManagedInputs()),
         SecurityAuditManagedInputs::class.java,
     ).values
 
     suspend fun savedNetworks() = PagedDataTransport.decode(
-        controller.transact(world, module, SecurityAuditReadSavedNetworks()),
+        controller.transact(module, SecurityAuditReadSavedNetworks()),
         SavedWifiList::class.java,
     ).networks
 
     suspend fun requestScan(): String? = PagedDataTransport.decode(
-        controller.transact(world, module, SecurityAuditRequestScan()),
+        controller.transact(module, SecurityAuditRequestScan()),
         SecurityAuditScanResult::class.java,
     ).error
 }

@@ -52,21 +52,21 @@ internal fun WorldRoutesScreen(controller: IWorldController, bottom: Dp) {
     val snapshot by controller.snapshot.collectAsStateWithLifecycle()
     val state = snapshot
     val commands = rememberWorldCommands()
-    var focusAt by remember(state?.worldId) { mutableStateOf<Offset?>(null) }
-    var addAt by remember(state?.worldId) { mutableStateOf<Offset?>(null) }
-    var moduleId by remember(state?.worldId) { mutableStateOf<Long?>(null) }
-    var wireId by remember(state?.worldId) { mutableStateOf<Long?>(null) }
+    var focusAt by remember { mutableStateOf<Offset?>(null) }
+    var addAt by remember { mutableStateOf<Offset?>(null) }
+    var moduleId by remember { mutableStateOf<Long?>(null) }
+    var connectionId by remember { mutableStateOf<String?>(null) }
 
     Scaffold(topBar = { TopAppBar(title = "路由") }) { padding ->
         Box(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding(), bottom = bottom)) {
             if (state == null) {
                 BasicComponent(title = "正在读取路由世界")
-            } else key(state.worldId) {
+            } else {
                 WorldRouteCanvas(
                     world = state, busy = commands.busy, focusAt = focusAt, onFocusHandled = { focusAt = null },
-                    onAdd = { addAt = it }, onModule = { moduleId = it }, onWire = { wireId = it },
-                    onConnect = { from, to -> commands.run { controller.wire(state.worldId, from, to) } },
-                    onMove = { id, point -> commands.run { controller.move(state.worldId, id, point.x.roundToInt(), point.y.roundToInt()) } },
+                    onAdd = { addAt = it }, onModule = { moduleId = it }, onConnection = { connectionId = it },
+                    onConnect = { from, to -> commands.run { controller.connect(listOf(from, to)) } },
+                    onMove = { id, point -> commands.run { controller.move(id, point.x.roundToInt(), point.y.roundToInt()) } },
                 )
             }
         }
@@ -85,31 +85,35 @@ internal fun WorldRoutesScreen(controller: IWorldController, bottom: Dp) {
                 io.github.bszapp.wifitoolbox.ui.world.modules.worldModuleUi(selected.kind).RouteActions(
                     selected, commands.busy,
                     { action, argument, value ->
-                        commands.run { controller.action(state.worldId, selected.id, action, argument, value) }
+                        commands.run { controller.action(selected.id, action, argument, value) }
                     },
                     {
                         moduleId = null
-                        commands.run { controller.remove(state.worldId, selected.id) }
+                        commands.run { controller.remove(selected.id) }
                     },
                 )
                 if (!selected.kind.external) {
                     TextButton(text = "删除模块", enabled = !commands.busy, onClick = {
-                        commands.run { controller.remove(state.worldId, selected.id); moduleId = null }
+                        commands.run { controller.remove(selected.id); moduleId = null }
                     })
                 }
             }
         }
     }
-    val wire = state?.wires?.find { it.id == wireId }
-    if (state != null && wire != null) {
-        val from = state.modules.first { it.id == wire.from.moduleId }
-        val to = state.modules.first { it.id == wire.to.moduleId }
-        WindowDialog(show = true, title = wire.type?.label ?: "空类型", onDismissRequest = { wireId = null }) {
+    val connection = state?.connections?.find { it.id == connectionId }
+    if (state != null && connection != null) {
+        val fromPort = connection.ports.firstOrNull { it.side == WorldPortSide.RIGHT } ?: connection.ports.firstOrNull()
+        val toPort = connection.ports.firstOrNull { it.side == WorldPortSide.LEFT && it != fromPort }
+            ?: connection.ports.firstOrNull { it != fromPort }
+        val from = fromPort?.let { port -> state.modules.find { it.id == port.moduleId } }
+        val to = toPort?.let { port -> state.modules.find { it.id == port.moduleId } }
+        val title = connection.types.joinToString("+") { it.label }.ifEmpty { "空类型" }
+        WindowDialog(show = true, title = title, onDismissRequest = { connectionId = null }) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(text = "从" + from.title() + "到" + to.title())
-                if (wire.readOnly) Text(text = "系统只读映射")
+                if (from != null && to != null) Text(text = "从" + from.title() + "到" + to.title())
+                if (connection.readOnly) Text(text = "系统只读映射")
                 else TextButton(text = "拔线", enabled = !commands.busy, onClick = {
-                    commands.run { controller.unwire(state.worldId, wire.id); wireId = null }
+                    commands.run { controller.disconnect(connection.id); connectionId = null }
                 })
             }
         }
@@ -122,7 +126,7 @@ internal fun WorldRoutesScreen(controller: IWorldController, bottom: Dp) {
                     val position = addAt
                     addAt = null
                     if (position != null && state != null) commands.run {
-                        controller.add(state.worldId, kind, position.x.roundToInt(), position.y.roundToInt())
+                        controller.add(kind, position.x.roundToInt(), position.y.roundToInt())
                         focusAt = position
                     }
                 })
@@ -139,14 +143,13 @@ internal fun WorldFunctionsScreen(
 ) {
     val snapshot by controller.snapshot.collectAsStateWithLifecycle()
     val state = snapshot
-    var selectedId by rememberSaveable(state?.worldId) { mutableStateOf<Long?>(null) }
+    var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
     var qrOwner by rememberSaveable { mutableStateOf<Long?>(null) }
-    var qrWorld by rememberSaveable { mutableStateOf<String?>(null) }
     val modules = state?.modules.orEmpty().filter { it.kind.panel }
     val selected = modules.find { it.id == selectedId } ?: modules.firstOrNull()
     LaunchedEffect(selected?.id) { selectedId = selected?.id }
-    LaunchedEffect(qr, state?.worldId, modules.map { it.id }) {
-        if (qr != null && state != null && (qrWorld != state.worldId || modules.none { it.id == qrOwner })) consumeQr()
+    LaunchedEffect(qr, modules.map { it.id }) {
+        if (qr != null && modules.none { it.id == qrOwner }) consumeQr()
     }
     val navigation: @Composable () -> Unit = {
         WorldFeatureMenu(modules.map { entry ->
@@ -159,13 +162,12 @@ internal fun WorldFunctionsScreen(
         }
         return
     }
-    key(state.worldId, selected.id, selected.recipe) {
+    key(selected.id, selected.recipe) {
         io.github.bszapp.wifitoolbox.ui.world.modules.worldModuleUi(selected.kind).Content(
             controller, state, selected, navigation, bottom, active,
-            qr.takeIf { qrWorld == state.worldId && qrOwner == selected.id }, consumeQr,
+            qr.takeIf { qrOwner == selected.id }, consumeQr,
         ) {
                 qrOwner = selected.id
-                qrWorld = state.worldId
                 onScanQr()
         }
     }

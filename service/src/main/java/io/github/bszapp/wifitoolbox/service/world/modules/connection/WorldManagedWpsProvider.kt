@@ -1,6 +1,6 @@
 package io.github.bszapp.wifitoolbox.service.world.modules.connection
 
-import io.github.bszapp.wifitoolbox.service.WorldFlowManager
+import io.github.bszapp.wifitoolbox.service.WorldModuleFlows
 import io.github.bszapp.wifitoolbox.service.ManagedCommand
 import io.github.bszapp.wifitoolbox.service.ManagedEvent
 import io.github.bszapp.wifitoolbox.service.ManagedOperation
@@ -9,20 +9,20 @@ import io.github.bszapp.wifitoolbox.service.world.flow.managed.ManagedResult
 import io.github.bszapp.wifitoolbox.service.world.flow.managed.ManagedWpsMode
 import io.github.bszapp.wifitoolbox.service.world.flow.managed.ManagedWpsRequest
 import io.github.bszapp.wifitoolbox.contract.world.flow.WpsHandshakeProgress
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionInputPort
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 
 /** WPS任务只通过标准ManagedFlow启动和取消单次操作。 */
 internal class WorldManagedWpsProvider(
-    private val flows: WorldFlowManager,
-    private val worldId: () -> String,
+    private val flows: WorldModuleFlows,
 ) : WorldWpsProvider {
     override fun supports(module: Long, connectionUuid: String): Boolean = runCatching {
-        flows.managedFlow(worldId(), module, connectionUuid).state.value.supportsWps
+        flows.managedFlow(ConnectionInputPort.id, connectionUuid).state.value.supportsWps
     }.getOrDefault(false)
 
     override fun supportsLocalMac(module: Long, connectionUuid: String): Boolean = runCatching {
-        flows.managedFlow(worldId(), module, connectionUuid).state.value.supportsLocalMac
+        flows.managedFlow(ConnectionInputPort.id, connectionUuid).state.value.supportsLocalMac
     }.getOrDefault(false)
 
     override fun open(
@@ -37,7 +37,7 @@ internal class WorldManagedWpsProvider(
 
         override fun run(request: WorldWpsRequest, restartRequested: () -> Boolean): WorldWpsResult {
             sink.ensureRunning()
-            val current = flows.managedFlow(worldId(), module, connectionUuid).execute(
+            val current = flows.managedFlow(ConnectionInputPort.id, connectionUuid).execute(
                 ManagedCommand.Wps(ManagedWpsRequest(
                     mode = if (request.mode == WorldWpsMode.PIN) ManagedWpsMode.PIN else ManagedWpsMode.PBC,
                     targetMac = request.targetMac,

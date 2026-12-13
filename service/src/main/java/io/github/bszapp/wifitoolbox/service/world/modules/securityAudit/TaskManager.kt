@@ -19,6 +19,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import android.os.ParcelFileDescriptor
 import android.net.wifi.ScanResult
+import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.wifilist.supportsWps
 import io.github.bszapp.wifitoolbox.contract.task.*
 
@@ -232,21 +233,34 @@ internal class TaskManager(
     fun stop(taskId: Long): Boolean {
         val target = synchronized(lock) {
             val record = records[taskId]
-            if (record?.snapshot?.state != TaskExecutionState.RUNNING) {
+            if (record == null) {
+                Log.d(STOP_TEST_TAG, "manager.stop task=$taskId record=false accepted=false")
                 return false
             }
-            if (record.auditDispatcher != null && !record.auditDispatcher.stopAll()) return false
+            if (record.snapshot.state == TaskExecutionState.FINISHED) {
+                Log.d(STOP_TEST_TAG, "manager.stop task=$taskId state=FINISHED accepted=true")
+                return true
+            }
+            if (record.stopRequested) {
+                Log.d(STOP_TEST_TAG, "manager.stop task=$taskId state=${record.snapshot.state} alreadyStopping=true accepted=true")
+                return true
+            }
+            val dispatcherAccepted = record.auditDispatcher?.stopAll()
             record.stopRequested = true
+            Log.d(STOP_TEST_TAG,
+                "manager.stop task=$taskId state=${record.snapshot.state} dispatcher=${record.auditDispatcher != null} " +
+                    "dispatcherAccepted=$dispatcherAccepted accepted=true")
             record.auditDispatcher to record.runnerThread
         }
-        appendLog(taskId, "收到停止任务指令")
+        appendLog(taskId, "收到停止任务指令", compactAuditEntry = true)
         if (target.first == null) target.second?.interrupt()
         return true
     }
 
     fun update(taskId: Long, update: TaskUpdateRequest): Boolean {
-        return synchronized(lock) {
-            val record = records[taskId] ?: return false
+        val updateType = update.payload.javaClass.simpleName
+        val accepted = synchronized(lock) {
+            val record = records[taskId] ?: return@synchronized false
             if (record.snapshot.state == TaskExecutionState.FINISHED &&
                 record.snapshot.request.payload is SecurityAuditRequest) {
                 val initial = record.snapshot.request.payload as SecurityAuditRequest
@@ -255,18 +269,18 @@ internal class TaskManager(
                 when (val payload = update.payload) {
                     is PskSecurityAuditConfigure -> {
                         updateProgress(taskId, previous.copy(config = payload.config), allowFinished = true)
-                        return true
+                        return@synchronized true
                     }
                     is WpsSecurityAuditConfigure -> {
                         updateProgress(taskId, previous.copy(pinConfig = payload.config), allowFinished = true)
-                        return true
+                        return@synchronized true
                     }
                     else -> Unit
                 }
             }
             record.auditDispatcher?.let { dispatcher ->
                 validateUpdate(record.snapshot, update)
-                return when (val payload = update.payload) {
+                return@synchronized when (val payload = update.payload) {
                     is WpsSecurityAuditConfigure ->
                         record.snapshot.state == TaskExecutionState.RUNNING && dispatcher.configurePins(payload.config)
                     is PskSecurityAuditConfigure ->
@@ -275,7 +289,7 @@ internal class TaskManager(
                         val target = record.auditNetworks.firstOrNull { it.id == payload.recordId }
                             ?: error("目标测试记录不存在")
                         // 停止是幂等操作，重复点击或快照延迟不应被报告为顶层任务结束。
-                        record.stopRequested || !target.active ||
+                        record.stopRequested || !target.active || !dispatcher.isAccepting() ||
                             dispatcher.stopRecord(payload.recordId)
                     }
                     is PskSecurityAuditStopGroup -> {
@@ -283,21 +297,25 @@ internal class TaskManager(
                             it.ssid == payload.ssid && (it.groupId ?: it.id) == payload.groupId
                         }
                         require(members.isNotEmpty()) { "目标网络的候选池不存在" }
-                        record.stopRequested || members.none { it.active } ||
+                        record.stopRequested || members.none { it.active } || !dispatcher.isAccepting() ||
                             dispatcher.stopGroup(payload.ssid, payload.groupId)
                     }
                     is PskSecurityAuditRemove -> {
                         val members = record.auditNetworks.filterIsInstance<AuditRecord.Dictionary>()
                             .filter { it.ssid == payload.ssid }
                         require(members.isNotEmpty()) { "目标网络的测试记录不存在" }
-                        record.stopRequested || members.none { it.active } ||
+                        record.stopRequested || members.none { it.active } || !dispatcher.isAccepting() ||
                             dispatcher.stopNetwork(payload.ssid)
                     }
                     else -> error("弱密码检测不支持此更新")
                 }
             }
-            return false
+            false
         }
+        Log.d(STOP_TEST_TAG,
+            "manager.update task=$taskId type=$updateType accepted=$accepted " +
+                "current=${currentTaskId()} state=${runCatching { snapshot(taskId).state }.getOrNull()}")
+        return accepted
     }
 
     fun currentTaskId(): Long = synchronized(lock) { currentTaskId ?: NO_TASK_ID }
@@ -425,6 +443,8 @@ internal class TaskManager(
             if (currentTaskId == taskId) currentTaskId = null
             record.snapshot
         }
+        Log.d(STOP_TEST_TAG,
+            "manager.finish task=$taskId state=${snapshot.state} stopRequested=${isStopRequested(taskId)}")
     }
 
     private fun validateUpdate(snapshot: TaskSnapshot, update: TaskUpdateRequest) {
@@ -577,6 +597,7 @@ internal class TaskManager(
 
     companion object {
         const val NO_TASK_ID = 0L
+        private const val STOP_TEST_TAG = "WorldAuditStopTest"
         private val MAC_ADDRESS = Regex("(?i)^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
     }
 }

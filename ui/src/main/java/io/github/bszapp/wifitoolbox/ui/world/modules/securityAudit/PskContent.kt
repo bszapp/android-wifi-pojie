@@ -789,8 +789,8 @@ fun PskSecurityAuditHistoryScreen(
     val application = LocalContext.current.applicationContext as android.app.Application
     val scope = rememberCoroutineScope()
     val commands = io.github.bszapp.wifitoolbox.ui.world.rememberWorldCommands()
-    val client = remember(controller, route.world, route.module) {
-        SecurityAuditClient(controller, route.world, route.module)
+    val client = remember(controller, route.module) {
+        SecurityAuditClient(controller, route.module)
     }
     val taskController = remember(client, application, scope) {
         client.tasks(application, AppControllerProvider.get().settings, scope) { failure ->
