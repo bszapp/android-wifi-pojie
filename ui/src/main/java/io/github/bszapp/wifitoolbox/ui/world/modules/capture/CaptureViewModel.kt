@@ -8,8 +8,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import io.github.bszapp.wifitoolbox.contract.AppControllerProvider
 import io.github.bszapp.wifitoolbox.contract.wifilist.*
-import io.github.bszapp.wifitoolbox.ui.model.MonitorHandshakeUiState
-import io.github.bszapp.wifitoolbox.ui.model.MonitorHandshakeTestUiState
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
@@ -23,10 +22,7 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
     data class Opening(val operationId: Long, val session: Long, val recordId: String, val bytes: Long = 0,
         val total: Long = 0, val snapshotId: String? = null)
 
-    private val controller by lazy { AppControllerProvider.get().wifiList }
-    fun legacyModeState() = controller.modeState
     private val worldController = AppControllerProvider.get().world
-    private var owner: String? = null
     private var module: Long = 0
     private var worldClient: CaptureClient? = null
     private var updates: Job? = null
@@ -44,28 +40,16 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
     private val window = MutableStateFlow(0 to 32)
 
     private fun startUpdates() {
-        val world = owner
         updates = viewModelScope.launch {
-            if (world != null) {
-                combine(filters, window) { filter, visible -> filter to visible }.collectLatest { (filter, visible) ->
-                    while (isActive) {
-                        try {
-                            refreshWindow(filter, visible)
-                            capture.value = requireNotNull(worldClient).state()
-                        } catch (cancelled: CancellationException) { throw cancelled }
-                        catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "读取失败") } }
-                        delay(750)
-                    }
+            combine(filters, window) { filter, visible -> filter to visible }.collectLatest { (filter, visible) ->
+                while (isActive) {
+                    try {
+                        refreshWindow(filter, visible)
+                        capture.value = requireNotNull(worldClient).state()
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "读取失败") } }
+                    delay(750)
                 }
-                return@launch
-            }
-            combine(filters, window, controller.monitorCommunicationUpdates,
-                legacyModeState().map { it?.monitorStatistics?.sessionGeneration }.distinctUntilChanged()) { filter, visible, _, _ ->
-                filter to visible
-            }.collectLatest { (filter, visible) ->
-                try { refreshWindow(filter, visible) }
-                catch (error: CancellationException) { throw error }
-                catch (error: Throwable) { mutable.update { it.copy(error = error.message ?: "读取失败") } }
             }
         }
     }
@@ -73,19 +57,15 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
     private suspend fun refreshWindow(filter: Filters = filters.value, visible: Pair<Int, Int> = window.value) {
         val query = MonitorCommunicationQuery(filter.accessPoint, filter.device, filter.keyword,
             filter.protocols, filter.contentKinds, filter.statusGroups)
-        val value = owner?.let { requireNotNull(worldClient).window(query, visible.first, visible.second) }
-            ?: controller.monitorCommunicationWindow(query, visible.first, visible.second)
+        val value = requireNotNull(worldClient).window(query, visible.first, visible.second)
         mutable.value = Display(value.session, value.count, value.rows, viewed = value.viewed, available = value.available)
     }
 
-    fun open(bssid: String, deviceMac: String, world: String?, instance: Long) {
-        if (updates == null || world != owner || module != instance) {
+    fun open(bssid: String, deviceMac: String, instance: Long) {
+        if (updates == null || module != instance) {
             updates?.cancel()
-            owner = world
             module = instance
-            worldClient = world?.let {
-                CaptureClient(worldController, it, instance, getApplication())
-            }
+            worldClient = CaptureClient(worldController, instance, getApplication())
             startUpdates()
         }
         if (saved.get<Boolean>("initialized") == true) return
@@ -114,8 +94,7 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
                         if (current?.operationId == operationId) current.copy(bytes = bytes, total = total) else current
                     }
                 }
-                token = owner?.let { requireNotNull(worldClient).prepareDetail(session, record, progress) }
-                    ?: controller.prepareMonitorCommunicationDetail(session, record.bssid, record.deviceMac, record.id, progress)
+                token = requireNotNull(worldClient).prepareDetail(session, record, progress)
                 ensureActive()
                 mutableOpening.update { current ->
                     if (current?.operationId == operationId) current.copy(snapshotId = token) else current
@@ -137,10 +116,7 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
         val value = opening.value ?: return null
         val token = value.snapshotId ?: return null
         mutableOpening.value = null
-        viewModelScope.launch {
-            if (owner == null) controller.markMonitorCommunicationViewed(value.session, value.recordId)
-            refreshWindow()
-        }
+        viewModelScope.launch { refreshWindow() }
         return token
     }
     fun cancelOpening() {
@@ -149,24 +125,20 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
         mutableOpening.value = null
     }
     private fun releaseToken(token: String) {
-        if (owner != null) requireNotNull(worldClient).releaseDetail(token)
-        else controller.releasePreparedMonitorCommunication(token)
+        requireNotNull(worldClient).releaseDetail(token)
     }
     private fun command(action: io.github.bszapp.wifitoolbox.contract.world.WorldAction, argument: String = "") {
-        val world = owner ?: return
         viewModelScope.launch {
-            try { worldController.action(world, module, action, argument) }
+            try { worldController.action(module, action, argument) }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "操作失败") } }
         }
     }
     fun clearNonHandshakeData() {
-        if (owner == null) controller.clearMonitorCapture(true)
-        else command(io.github.bszapp.wifitoolbox.contract.world.modules.capture.ClearNonHandshakeAction)
+        command(io.github.bszapp.wifitoolbox.contract.world.modules.capture.ClearNonHandshakeAction)
     }
     fun interruptClear(operationId: Long) {
-        if (owner == null) controller.interruptMonitorClear(operationId)
-        else command(io.github.bszapp.wifitoolbox.contract.world.modules.capture.InterruptClearAction, operationId.toString())
+        command(io.github.bszapp.wifitoolbox.contract.world.modules.capture.InterruptClearAction, operationId.toString())
     }
     override fun onCleared() { cancelOpening(); super.onCleared() }
 }
@@ -177,29 +149,13 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
         val chunks: Map<Int, ByteArray> = emptyMap(), val error: String? = null, val exporting: Boolean = false,
         val lines: Map<Int, Long> = emptyMap())
     private val world = AppControllerProvider.get().world
-    private var worldId: String? = null
     private var moduleId = 0L
-    private fun worldClient(owner: String) = CaptureClient(world, owner, moduleId, getApplication())
-    private val controller by lazy { AppControllerProvider.get().wifiList }
-    private var legacyHandshakeActions: MonitorHandshakeUiState? = null
-    fun legacySavedWifiList() = controller.savedWifiList
-    fun legacyHandshakeActions() = legacyHandshakeActions
-        ?: MonitorHandshakeUiState(controller, viewModelScope).also { legacyHandshakeActions = it }
+    private fun worldClient() = CaptureClient(world, moduleId, getApplication())
     private val mutableWorldHandshakeTest = MutableStateFlow(MonitorHandshakeTestUiState())
     val worldHandshakeTest = mutableWorldHandshakeTest.asStateFlow()
-    fun legacyPcapExports() = controller.monitorPcapExports
-    private val exportRequests = mutableSetOf<String>()
-    fun exportHandshake(record: MonitorCommunicationRecord): String = controller.exportMonitorHandshakePcap(
-        record.bssid, record.deviceMac, requireNotNull(record.handshake).id,
-    ).also { exportRequests.add(it) }
-    fun ownsExport(requestId: String) = exportRequests.remove(requestId)
-    fun savePcap(path: String, uri: Uri?) {
-        if (uri == null) controller.releaseMonitorPcapExport(path) else controller.saveMonitorPcapExport(path, uri)
-    }
-    fun usesWorldCapture() = worldId != null
 
-    suspend fun worldSavedNetworks() = if (worldId == null) emptyList() else try {
-        worldClient(requireNotNull(worldId)).savedNetworks()
+    suspend fun worldSavedNetworks() = try {
+        worldClient().savedNetworks()
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Exception) {
@@ -208,22 +164,16 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
     }
 
     fun clearHandshakeTest() {
-        if (worldId == null) legacyHandshakeActions().clear()
-        else mutableWorldHandshakeTest.value = MonitorHandshakeTestUiState()
+        mutableWorldHandshakeTest.value = MonitorHandshakeTestUiState()
     }
 
     fun testHandshake(record: MonitorCommunicationRecord, password: String) {
         val handshake = requireNotNull(record.handshake)
-        val owner = worldId
-        if (owner == null) {
-            legacyHandshakeActions().test(record.bssid, record.deviceMac, handshake.id, password)
-            return
-        }
         val requestId = java.util.UUID.randomUUID().toString()
         mutableWorldHandshakeTest.value = MonitorHandshakeTestUiState(requestId = requestId)
         viewModelScope.launch {
             val outcome = try {
-                worldClient(owner).testHandshake(handshake, password)
+                worldClient().testHandshake(handshake, password)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -238,11 +188,9 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
 
     fun saveHc22000(content: String, uri: Uri?) {
         if (uri == null) return
-        val owner = worldId
-        if (owner == null) controller.saveMonitorHc22000(content, uri)
-        else viewModelScope.launch {
+        viewModelScope.launch {
             try {
-                worldClient(owner).saveHc22000(content, uri)
+                worldClient().saveHc22000(content, uri)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -260,11 +208,10 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
     val pendingExport: MonitorCommunicationChannel? get() = saved.get<String>("export")?.let(MonitorCommunicationChannel::valueOf)
 
     fun exportWorldPcap(record: MonitorCommunicationRecord, uri: Uri?) {
-        val id = worldId ?: return
         if (uri == null) return
         viewModelScope.launch {
             try {
-                worldClient(id).exportSelection(
+                worldClient().exportSelection(
                     record.bssid,
                     record.deviceMac,
                     record.handshake?.id.orEmpty(),
@@ -279,21 +226,19 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
     }
 
     private suspend fun read(value: String, offset: Long, channel: MonitorCommunicationChannel) =
-        if (worldId != null) worldClient(requireNotNull(worldId)).readDetail(value, offset, channel)
-        else controller.readPreparedMonitorCommunicationDetail(value, offset, channel)
+        worldClient().readDetail(value, offset, channel)
 
-    fun open(value: String, worldId: String?, moduleId: Long) {
-        this.worldId = worldId
+    fun open(value: String, moduleId: Long) {
         this.moduleId = moduleId
         if (target == value) return
         worker?.cancel(); target = value
         worker = viewModelScope.launch {
-            val updates = if (worldId == null) controller.monitorCommunicationUpdates else flow {
+            val updates = flow {
                 var revision = 0L
                 emit(revision)
                 while (currentCoroutineContext().isActive) {
                     delay(1000)
-                    try { if (worldClient(worldId).refreshDetail(value)) emit(++revision) }
+                    try { if (worldClient().refreshDetail(value)) emit(++revision) }
                     catch (error: CancellationException) { throw error }
                     catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "读取更新失败") } }
                 }
@@ -336,8 +281,7 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
         viewModelScope.launch {
             mutable.update { it.copy(exporting = true) }
             try {
-                if (worldId != null) worldClient(requireNotNull(worldId)).saveDetail(current, value, uri)
-                else controller.savePreparedMonitorCommunication(current, value, uri)
+                worldClient().saveDetail(current, value, uri)
             }
             catch (error: CancellationException) { throw error }
             catch (error: Throwable) { mutable.update { it.copy(error = error.message ?: "导出失败") } }
@@ -347,8 +291,7 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
 
     override fun onCleared() {
         target?.let {
-            if (worldId != null) worldClient(requireNotNull(worldId)).releaseDetail(it)
-            else controller.releasePreparedMonitorCommunication(it)
+            if (moduleId != 0L) worldClient().releaseDetail(it)
         }
         super.onCleared()
     }

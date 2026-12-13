@@ -8,50 +8,48 @@ import io.github.bszapp.wifitoolbox.contract.world.WorldTaskPhase
 import io.github.bszapp.wifitoolbox.contract.world.WorldTaskState
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.*
 import io.github.bszapp.wifitoolbox.contract.wifilist.SavedWifiList
-import io.github.bszapp.wifitoolbox.service.WorldRuntime
 import io.github.bszapp.wifitoolbox.service.WorldModuleTasks
+import io.github.bszapp.wifitoolbox.service.world.modules.WorldModuleHost
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModule
-import java.util.concurrent.ConcurrentHashMap
+import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModuleFactory
 
-internal object CaptureServiceModule : WorldServiceModule {
+internal object CaptureServiceModule : WorldServiceModuleFactory {
     override val contract = CaptureModule
 
-    override fun instance(runtime: WorldRuntime): WorldServiceModule = CaptureRuntime(runtime)
+    override fun create(host: WorldModuleHost): WorldServiceModule = CaptureRuntime(host)
 }
 
 internal interface CaptureService : WorldServiceModule {
     fun capturePool(): WorldCapturePool
 }
 
-private class CaptureRuntime(private val runtime: WorldRuntime) : CaptureService {
+private class CaptureRuntime(
+    private val host: WorldModuleHost,
+) : CaptureService {
     override val contract = CaptureModule
-    private val taskStores = ConcurrentHashMap<Long, WorldModuleTasks>()
-    private fun taskStore(module: Long) = taskStores.computeIfAbsent(module) {
-        WorldModuleTasks(runtime.taskLogs(module))
-    }
+    private val module = host.moduleId
+    private val tasks = WorldModuleTasks(host.taskLogs())
     private val captures = WorldCapturePool(
-        runtime.router,
-        runtime.flows,
-        runtime.terminalManager(),
-        runtime::savedWifiConfigurations,
-        runtime::report,
+        host.flows,
+        host.terminalManager(),
+        host::savedWifiConfigurations,
+        host::report,
+        module,
     )
 
     override fun capturePool(): WorldCapturePool = captures
     override fun start() = captures.start()
     override fun refresh() {
         captures.refresh()
-        for ((module, store) in taskStores) {
-            if (store.active(RecordingTaskSlot) && !captures.recording(module)) {
+        if (tasks.active(RecordingTaskSlot) && !captures.recording(module)) {
                 val error = captures.recordingError(module)
-                store.update(RecordingTaskSlot, error ?: "录制已结束",
+                tasks.update(RecordingTaskSlot, error ?: "录制已结束",
                     if (error == null) WorldTaskPhase.STOPPED else WorldTaskPhase.FAILED)
-            }
-            if (store.active(ClearTaskSlot) && captures.clearProgress(module)?.isRunning != true) {
+        }
+        if (tasks.active(ClearTaskSlot) && captures.clearProgress(module)?.isRunning != true) {
                 val error = captures.recordingError(module)
-                store.update(ClearTaskSlot, error ?: "清理已结束",
+                tasks.update(ClearTaskSlot, error ?: "清理已结束",
                     if (error == null) WorldTaskPhase.SUCCEEDED else WorldTaskPhase.FAILED)
-            }
         }
     }
     override fun detachInvalid() = captures.refresh()
@@ -59,12 +57,9 @@ private class CaptureRuntime(private val runtime: WorldRuntime) : CaptureService
     override fun activitySummary(): String? = captures.activitySummary()
     override fun close() {
         captures.close()
-        taskStores.clear()
     }
 
-    override fun removed(runtime: WorldRuntime, module: Long) {
-        taskStores.remove(module)
-    }
+    override fun removed() = Unit
 
     override fun actionLabel(action: WorldAction): String? = when (action) {
         RecordAction -> "开始录制"
@@ -81,8 +76,7 @@ private class CaptureRuntime(private val runtime: WorldRuntime) : CaptureService
 
     override fun logsAction(action: WorldAction): Boolean = false
 
-    override fun action(runtime: WorldRuntime, world: String, module: Long, action: WorldAction,
-        argument: String, value: String): Boolean {
+    override fun action(action: WorldAction, argument: String, value: String): Boolean {
         if (action !in contract.actions) return false
         val operation = requireNotNull(actionLabel(action))
         val slot = when (action) {
@@ -90,95 +84,88 @@ private class CaptureRuntime(private val runtime: WorldRuntime) : CaptureService
             ClearCaptureAction, ClearNonHandshakeAction -> ClearTaskSlot
             else -> null
         }
-        if (slot != null && taskStore(module).active()) return true
-        if (slot != null) taskStore(module).begin(slot, action, operation)
-        val actionTaskId = taskStore(module).currentId()
+        if (slot != null && tasks.active()) return true
+        if (slot != null) tasks.begin(slot, action, operation)
+        val actionTaskId = tasks.currentId()
         try {
             when (action) {
-                MonitorChannelsAction -> captures.initializeChannels(world, module, value)
-                MonitorScanAction -> captures.scan(world, module)
-                MonitorHopAction -> captures.setHopping(world, module, value, argument != "false")
-                MonitorFrequencyAction -> captures.setFrequency(world, module, value, argument.toInt())
+                MonitorChannelsAction -> captures.initializeChannels(value)
+                MonitorScanAction -> captures.scan()
+                MonitorHopAction -> captures.setHopping(value, argument != "false")
+                MonitorFrequencyAction -> captures.setFrequency(value, argument.toInt())
                 ClearCaptureAction, ClearNonHandshakeAction, InterruptClearAction ->
-                    captures.clear(world, module, action, argument)
-                RecordAction -> captures.setRecording(world, module, true)
-                StopRecordingAction -> captures.setRecording(world, module, false)
+                    captures.clear(action, argument)
+                RecordAction -> captures.setRecording(true)
+                StopRecordingAction -> captures.setRecording(false)
                 else -> return false
             }
             when (action) {
-                StopRecordingAction -> taskStore(module).update(
+                StopRecordingAction -> tasks.update(
                     RecordingTaskSlot, "已停止录制", WorldTaskPhase.STOPPED)
-                InterruptClearAction -> taskStore(module).update(
+                InterruptClearAction -> tasks.update(
                     ClearTaskSlot, "手动中断清理", WorldTaskPhase.STOPPED)
-                RecordAction -> taskStore(module).update(RecordingTaskSlot, "录制中")
+                RecordAction -> tasks.update(RecordingTaskSlot, "录制中")
                 else -> Unit
             }
             if (action != MonitorScanAction) {
-                runtime.record(module, actionTaskId,
-                    "${runtime.router.snapshot().modules.first { it.id == module }.name}：$operation")
+                host.record(actionTaskId, "${host.moduleName}：$operation")
             }
         } catch (error: Exception) {
-            if (slot != null) taskStore(module).update(
+            if (slot != null) tasks.update(
                 slot, error.message ?: "操作失败", WorldTaskPhase.FAILED)
             if (action != MonitorScanAction) {
-                val name = runtime.router.snapshot().modules.firstOrNull { it.id == module }?.name ?: "监听模式"
-                runtime.record(module, actionTaskId,
-                    "$name：$operation 失败：${error.message ?: error.javaClass.simpleName}")
+                host.record(actionTaskId,
+                    "${host.moduleName}：$operation 失败：${error.message ?: error.javaClass.simpleName}")
             }
             throw error
         }
         return true
     }
 
-    private fun stopTask(world: String, module: Long, task: WorldTaskState): Boolean =
+    private fun stopTask(task: WorldTaskState): Boolean =
         when (task.slot) {
             RecordingTaskSlot -> {
-                captures.setRecording(world, module, false)
-                taskStore(module).update(task.slot, "已停止录制", WorldTaskPhase.STOPPED)
+                captures.setRecording(false)
+                tasks.update(task.slot, "已停止录制", WorldTaskPhase.STOPPED)
                 true
             }
             ClearTaskSlot -> {
                 val progress = captures.clearProgress(module)?.takeIf { it.isRunning }
                     ?: return false
-                captures.clear(world, module, InterruptClearAction, progress.operationId.toString())
-                taskStore(module).update(task.slot, "手动中断清理", WorldTaskPhase.STOPPED)
+                captures.clear(InterruptClearAction, progress.operationId.toString())
+                tasks.update(task.slot, "手动中断清理", WorldTaskPhase.STOPPED)
                 true
             }
             else -> false
         }
 
     override fun request(
-        runtime: WorldRuntime,
-        world: String,
-        module: Long,
         request: Parcelable,
         attachment: ParcelFileDescriptor?,
     ): ParcelFileDescriptor? {
         require(attachment == null) { "监听模块请求不接受附件" }
         return when (request) {
-            is CaptureReadState -> PagedDataTransport.encode(captures.state(world, module))
+            is CaptureReadState -> PagedDataTransport.encode(captures.state())
             is CaptureReadNonHandshakeBytes -> PagedDataTransport.encode(
-                CaptureLong(captures.nonHandshakeBytes(world, module)),
+                CaptureLong(captures.nonHandshakeBytes()),
             )
             is CaptureReadSavedNetworks -> PagedDataTransport.encode(
-                SavedWifiList(runtime.savedWifiConfigurations()),
+                SavedWifiList(host.savedWifiConfigurations()),
             )
             is CaptureReadChanges -> PagedDataTransport.encode(
-                captures.changes(world, module, request.session, request.revision),
+                captures.changes(request.session, request.revision),
             )
             is CaptureReadRecords -> PagedDataTransport.encode(
-                captures.records(world, module, request.session, request.ranges, request.filter),
+                captures.records(request.session, request.ranges, request.filter),
             )
             is CaptureReadUpdates -> PagedDataTransport.encode(
-                captures.updates(world, module, request.after),
+                captures.updates(request.after),
             )
             is CaptureSearchRecords -> PagedDataTransport.encode(
-                captures.search(world, module, request.session, request.keyword, request.after, request.through),
+                captures.search(request.session, request.keyword, request.after, request.through),
             )
             is CaptureReadDetail -> PagedDataTransport.encode(
                 captures.detail(
-                    world,
-                    module,
                     request.session,
                     request.bssid,
                     request.mac,
@@ -187,23 +174,21 @@ private class CaptureRuntime(private val runtime: WorldRuntime) : CaptureService
                     request.channel,
                 ),
             )
-            is CaptureExport -> captures.export(world, module)
+            is CaptureExport -> captures.export()
             is CaptureExportRecord -> captures.exportRecord(
-                world,
-                module,
                 request.bssid,
                 request.device,
                 request.handshake,
                 request.disconnection,
                 request.subtypes.toTypedArray(),
             )
-            is CaptureReadTasks -> PagedDataTransport.encode(taskStore(module).snapshot())
+            is CaptureReadTasks -> PagedDataTransport.encode(tasks.snapshot())
             is CaptureReadTask -> PagedDataTransport.encode(
-                requireNotNull(taskStore(module).task(request.taskId)) { "任务不存在" },
+                requireNotNull(tasks.task(request.taskId)) { "任务不存在" },
             )
             is CaptureStopTask -> {
-                val task = requireNotNull(taskStore(module).task(request.taskId)) { "任务不存在" }
-                check(stopTask(world, module, task)) { "当前任务不能停止" }
+                val task = requireNotNull(tasks.task(request.taskId)) { "任务不存在" }
+                check(stopTask(task)) { "当前任务不能停止" }
                 PagedDataTransport.encode(request)
             }
             else -> null

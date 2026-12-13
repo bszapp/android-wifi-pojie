@@ -1,22 +1,54 @@
 package io.github.bszapp.wifitoolbox.service.world.modules.networkInterface
 
+import android.os.ParcelFileDescriptor
+import android.os.Parcelable
+import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceModule
 import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.CreateInterfaceAction
 import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.DeleteInterfaceAction
 import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.InterfaceModeAction
-import io.github.bszapp.wifitoolbox.service.WorldRuntime
+import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceEnterMonitorCommand
+import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceInterruptMode
+import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceReadModeState
+import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceRestoreManaged
+import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceOutputPort
+import io.github.bszapp.wifitoolbox.contract.world.FlowType
+import io.github.bszapp.wifitoolbox.contract.world.ModuleStatus
+import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceRadioRecipe
+import io.github.bszapp.wifitoolbox.service.InterfaceFlow
+import io.github.bszapp.wifitoolbox.service.WorldPublishedFlow
+import io.github.bszapp.wifitoolbox.service.supplyAll
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModule
+import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModuleFactory
+import io.github.bszapp.wifitoolbox.service.world.modules.WorldModuleHost
+import io.github.bszapp.wifitoolbox.service.world.modules.WorldModuleRoutingState
 
-internal object NetworkInterfaceServiceModule : WorldServiceModule {
+internal object NetworkInterfaceServiceModule : WorldServiceModuleFactory {
     override val contract = NetworkInterfaceModule
 
-    override fun instance(runtime: WorldRuntime): WorldServiceModule = Instance(runtime)
+    override fun create(host: WorldModuleHost): WorldServiceModule = Instance(host)
 }
 
-private class Instance(runtime: WorldRuntime) : WorldServiceModule {
+private class Instance(private val host: WorldModuleHost) : WorldServiceModule {
     override val contract = NetworkInterfaceModule
-    private val interfaces = WorldInterfaces(runtime.terminalManager())
+    private val interfaces = WorldInterfaces(host.terminalManager())
+    private val modeCommands = NetworkInterfaceModeCommands(host.terminalManager(), host::report)
+    private val output = InterfaceFlow(host.moduleName)
+    private val publication: WorldPublishedFlow = host.flows.publish(
+        NetworkInterfaceOutputPort.id,
+        FlowType.INTERFACE,
+        host.moduleName,
+    )
+
+    override fun refresh() = publication.supplyAll(output)
+
+    override fun routingState() = WorldModuleRoutingState(
+        available = true,
+        outputName = host.moduleName,
+        status = ModuleStatus.WORKING,
+        recipe = NetworkInterfaceRadioRecipe,
+    )
 
     override fun actionLabel(action: WorldAction): String? = when (action) {
         CreateInterfaceAction -> "请求创建网卡接口"
@@ -25,22 +57,48 @@ private class Instance(runtime: WorldRuntime) : WorldServiceModule {
         else -> null
     }
 
-    override fun action(runtime: WorldRuntime, world: String, module: Long, action: WorldAction,
-        argument: String, value: String): Boolean {
+    override fun action(action: WorldAction, argument: String, value: String): Boolean {
         if (action !in contract.actions) return false
-        val name = runtime.router.interfaceName(world, module)
         try {
-            interfaces.change(name, action, argument, value) { line ->
-                runtime.record(module, 0L, line)
+            interfaces.change(host.moduleName, action, argument, value) { line ->
+                host.record(0L, line)
             }
         } finally {
-            runtime.discover()
+            host.discoverHardware()
         }
         return true
     }
 
-    override fun deleteExternal(runtime: WorldRuntime, name: String): Boolean {
+    override fun deleteExternal(name: String): Boolean {
         interfaces.change(name, DeleteInterfaceAction, "", "")
         return true
+    }
+
+    override fun request(
+        request: Parcelable,
+        attachment: ParcelFileDescriptor?,
+    ): ParcelFileDescriptor? {
+        require(attachment == null) { "网卡接口模块请求不接受附件" }
+        return when (request) {
+            is NetworkInterfaceReadModeState -> PagedDataTransport.encode(modeCommands.state())
+            is NetworkInterfaceEnterMonitorCommand -> {
+                modeCommands.enterMonitor(request.command)
+                PagedDataTransport.encode(modeCommands.state())
+            }
+            is NetworkInterfaceRestoreManaged -> {
+                modeCommands.restoreManaged()
+                PagedDataTransport.encode(modeCommands.state())
+            }
+            is NetworkInterfaceInterruptMode -> {
+                modeCommands.interrupt(request.operationId)
+                PagedDataTransport.encode(modeCommands.state())
+            }
+            else -> null
+        }
+    }
+
+    override fun close() {
+        publication.close()
+        modeCommands.close()
     }
 }

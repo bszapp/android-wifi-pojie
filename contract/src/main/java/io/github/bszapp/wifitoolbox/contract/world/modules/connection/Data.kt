@@ -20,8 +20,7 @@ data class WorldConnectionStart(
     val localMac: String = "",
     val deviceName: String = "",
     val config: ManagedConnectionConfig? = null,
-    val replaceExisting: Boolean = false,
-    val managedInputId: Long = -1L,
+    val managedInputId: String = "",
 ) : Parcelable
 
 @Parcelize
@@ -34,7 +33,7 @@ data class WorldWpsStart(
     val continuousCapture: Boolean = false,
     val useIncompleteProtocol: Boolean = true,
     val ignoreRepeatedDevices: Boolean = true,
-    val managedInputId: Long = -1L,
+    val managedInputId: String = "",
 ) : Parcelable
 
 @Parcelize
@@ -61,3 +60,4 @@ data class WorldSavedNetwork(
     val autoJoin: Boolean?,
     val configuration: android.net.wifi.WifiConfiguration? = null,
 ) : Parcelable
+

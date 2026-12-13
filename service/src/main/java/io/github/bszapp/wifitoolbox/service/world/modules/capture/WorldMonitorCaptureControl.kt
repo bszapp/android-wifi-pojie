@@ -4,9 +4,9 @@ import io.github.bszapp.wifitoolbox.service.*
 
 import android.net.wifi.ScanResult
 import android.os.SystemClock
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChannel
 import io.github.bszapp.wifitoolbox.contract.wifilist.createScanResultCompat
-import io.github.bszapp.wifitoolbox.contract.wifilist.monitorHoppingDwellMillis
+import io.github.bszapp.wifitoolbox.contract.world.flow.MonitorChannel
+import io.github.bszapp.wifitoolbox.contract.world.flow.monitorHoppingDwellMillis
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldNetwork
 import java.nio.ByteBuffer
 import java.nio.ByteOrder

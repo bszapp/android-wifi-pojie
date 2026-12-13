@@ -6,41 +6,34 @@ import io.github.bszapp.wifitoolbox.service.*
 
 import android.net.wifi.ScanResult
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.task.*
 import io.github.bszapp.wifitoolbox.contract.wifilist.createScanResultCompat
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldNetwork
-import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.SecurityAuditKind
-import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.SecurityAuditRecipe
-
-/** 旧版漏洞检测调度器的世界模块宿主；每个漏洞检测模块持有独立任务计数器。 */
-internal fun WorldRouter.securityAuditReady(world: String, module: Long): Boolean = runCatching {
-    module(world, module).let { it.kind == SecurityAuditKind && it.recipe == SecurityAuditRecipe }
-}.getOrDefault(false)
-
 internal class WorldAuditTasks(
-    private val router: WorldRouter,
-    private val flows: WorldFlowManager,
+    private val flows: WorldModuleFlows,
     private val terminals: TerminalManager,
     private val androidApi: () -> AndroidApi,
-    private val scanResults: (Long) -> List<WorldNetwork>,
-    private val logs: (Long) -> ModuleTaskLogs,
+    private val scanResults: () -> List<WorldNetwork>,
+    private val logs: ModuleTaskLogs,
     private val reportError: (String, Throwable) -> Unit,
+    private val module: Long,
 ) : AutoCloseable {
     private val lock = Any()
-    private val holders = mutableMapOf<Long, Holder>()
+    private var currentHolder: Holder? = null
 
-    private inner class Holder(val module: Long) {
-        val managed = WorldAuditManagedController(module, router, flows, androidApi)
+    private inner class Holder {
+        val managed = WorldAuditManagedController(flows, androidApi)
         val manager = TaskManager(
             androidApiProvider = { runCatching(androidApi).getOrNull() },
             terminalManager = terminals,
-            normalModeTaskReadyProvider = { auditReady(module) },
-            scanResultsProvider = { scanResults(module).map { it.toScanResult() } },
+            normalModeTaskReadyProvider = { true },
+            scanResultsProvider = { scanResults().map { it.toScanResult() } },
             onSavedWifiNetworksChanged = {},
             onError = { operation, error -> reportError(operation, error) },
             managedAuditController = managed,
-            executionAvailable = { auditReady(module) },
-            logs = logs(module),
+            executionAvailable = { true },
+            logs = logs,
         )
 
         fun close() {
@@ -50,94 +43,120 @@ internal class WorldAuditTasks(
         }
     }
 
-    private fun holder(world: String, module: Long): Holder {
-        check(router.securityAuditReady(world, module)) { "漏洞检测模块未进入AUDIT配方" }
-        return synchronized(lock) { holders.getOrPut(module) { Holder(module) } }
+    fun prepare() {
+        // 输入是否足以执行某项检测由该项操作自己的校验和执行结果决定。
     }
 
-    private fun auditReady(module: Long): Boolean = router.securityAuditReady(router.id, module)
+    private fun holder(): Holder {
+        prepare()
+        return synchronized(lock) { currentHolder ?: Holder().also { currentHolder = it } }
+    }
 
-    private fun normalize(module: Long, config: PskSecurityAuditConfig): PskSecurityAuditConfig {
-        check(auditReady(module)) { "漏洞检测模块已退出AUDIT配方" }
+    private fun normalize(config: PskSecurityAuditConfig): PskSecurityAuditConfig {
         // 旧字段不再承载运行路由；真实窗口始终来自当前MANAGED输入线。
         return config.copy(selectedInterfaces = emptyList())
     }
 
-    private fun normalize(module: Long, request: TaskStartRequest): TaskStartRequest = when (val payload = request.payload) {
+    private fun normalize(request: TaskStartRequest): TaskStartRequest = when (val payload = request.payload) {
         is PskSecurityAuditRequest -> request.copy(payload = PskSecurityAuditRequest(
-            payload.input.copy(config = normalize(module, payload.input.config))))
+            payload.input.copy(config = normalize(payload.input.config))))
         is WpsSecurityAuditRequest -> request.copy(payload = WpsSecurityAuditRequest(
-            payload.input.copy(schedulerConfig = normalize(module, payload.input.schedulerConfig))))
+            payload.input.copy(schedulerConfig = normalize(payload.input.schedulerConfig))))
         else -> error("漏洞检测模块只接受弱密码或PIN检测任务")
     }
 
-    private fun normalize(module: Long, update: TaskUpdateRequest): TaskUpdateRequest = when (val payload = update.payload) {
+    private fun normalize(update: TaskUpdateRequest): TaskUpdateRequest = when (val payload = update.payload) {
         is PskSecurityAuditConfigure ->
-            update.copy(payload = PskSecurityAuditConfigure(normalize(module, payload.config)))
+            update.copy(payload = PskSecurityAuditConfigure(normalize(payload.config)))
         else -> update
     }
 
-    private inline fun <T> start(world: String, module: Long, block: (TaskManager) -> T): T {
-        val holder = holder(world, module)
+    private inline fun <T> start(block: (TaskManager) -> T): T {
+        val holder = holder()
         return block(holder.manager)
     }
 
-    fun runPasswords(world: String, module: Long, request: TaskStartRequest,
+    fun runPasswords(request: TaskStartRequest,
         dictionary: ParcelFileDescriptor, count: Int): Long =
-        start(world, module) { it.runPskSecurityAuditRecords(normalize(module, request), dictionary, count) }
+        start { it.runPskSecurityAuditRecords(normalize(request), dictionary, count) }
 
-    fun joinPasswords(world: String, module: Long, request: TaskStartRequest, count: Int): Long {
-        val holder = holder(world, module)
-        return holder.manager.joinPskSecurityAuditRecords(normalize(module, request), count)
+    fun joinPasswords(request: TaskStartRequest, count: Int): Long {
+        val holder = holder()
+        return holder.manager.joinPskSecurityAuditRecords(normalize(request), count)
     }
 
-    fun runPins(world: String, module: Long, request: TaskStartRequest): Long =
-        start(world, module) { it.start(normalize(module, request)) }
+    fun runPins(request: TaskStartRequest): Long = start { it.start(normalize(request)) }
 
-    fun current(world: String, module: Long): Long = holder(world, module).manager.currentTaskId()
-    fun taskIds(world: String, module: Long, offset: Int): LongArray = holder(world, module).manager.auditTaskIds(offset)
-    fun snapshot(world: String, module: Long, task: Long): TaskSnapshot = holder(world, module).manager.snapshot(task)
-    fun records(world: String, module: Long, task: Long, from: Int): AuditRecordPage =
-        holder(world, module).manager.auditNetworkPage(task, from)
-    fun range(world: String, module: Long, task: Long): TaskLogRangeSnapshot =
-        holder(world, module).manager.taskLogRange(task)
-    fun logs(world: String, module: Long, task: Long, from: Long, to: Long): TaskLogBatch =
-        holder(world, module).manager.taskLogs(task, from, to)
-    fun stop(world: String, module: Long, task: Long): Boolean = holder(world, module).manager.stop(task)
-    fun update(world: String, module: Long, task: Long, update: TaskUpdateRequest): Boolean =
-        holder(world, module).manager.update(task, normalize(module, update))
+    fun current(): Long = synchronized(lock) {
+        currentHolder?.manager?.currentTaskId() ?: TaskManager.NO_TASK_ID
+    }
 
-    fun active(module: Long): Boolean = synchronized(lock) {
-        holders[module]?.manager?.currentTaskId() != null &&
-            holders[module]?.manager?.currentTaskId() != TaskManager.NO_TASK_ID
+    fun taskIds(offset: Int): LongArray = synchronized(lock) { currentHolder }
+        ?.manager?.auditTaskIds(offset) ?: longArrayOf()
+
+    private fun existingManager(): TaskManager = requireNotNull(synchronized(lock) {
+        currentHolder?.manager
+    }) { "漏洞检测任务运行时尚未建立" }
+
+    fun snapshot(task: Long): TaskSnapshot = existingManager().snapshot(task)
+    fun records(task: Long, from: Int): AuditRecordPage = existingManager().auditNetworkPage(task, from)
+    fun range(task: Long): TaskLogRangeSnapshot = existingManager().taskLogRange(task)
+    fun logs(task: Long, from: Long, to: Long): TaskLogBatch = existingManager().taskLogs(task, from, to)
+
+    fun stop(task: Long): Boolean {
+        val manager = synchronized(lock) { currentHolder?.manager }
+        if (manager == null) {
+            Log.d(STOP_TEST_TAG, "host.stop module=$module task=$task holder=false accepted=false")
+            return false
+        }
+        val accepted = manager.stop(task)
+        Log.d(STOP_TEST_TAG,
+            "host.stop module=$module task=$task holder=true accepted=$accepted current=${manager.currentTaskId()}")
+        return accepted
+    }
+
+    fun update(task: Long, update: TaskUpdateRequest): Boolean {
+        val updateType = update.payload.javaClass.simpleName
+        val manager = synchronized(lock) { currentHolder?.manager }
+        if (manager == null) {
+            Log.d(STOP_TEST_TAG,
+                "host.update module=$module task=$task type=$updateType holder=false accepted=false")
+            return false
+        }
+        val accepted = manager.update(task, normalize(update))
+        Log.d(STOP_TEST_TAG,
+            "host.update module=$module task=$task type=$updateType holder=true accepted=$accepted current=${manager.currentTaskId()}")
+        return accepted
+    }
+
+    fun active(): Boolean = synchronized(lock) {
+        currentHolder?.manager?.currentTaskId() != null &&
+            currentHolder?.manager?.currentTaskId() != TaskManager.NO_TASK_ID
     }
 
     fun stopAll() {
-        val active = synchronized(lock) { holders.values.mapNotNull { holder ->
+        val active = synchronized(lock) { currentHolder?.let { holder ->
             holder.manager.currentTaskId().takeIf { it != TaskManager.NO_TASK_ID }
                 ?.let { holder.manager to it }
         } }
-        active.forEach { (manager, task) -> manager.stop(task) }
+        active?.let { (manager, task) -> manager.stop(task) }
     }
 
-    fun remove(module: Long) = synchronized(lock) { holders.remove(module) }?.close()
+    fun remove() {
+        synchronized(lock) { currentHolder.also { currentHolder = null } }?.close()
+    }
 
     fun detachInvalid() {
-        val closing = synchronized(lock) {
-            holders.keys.filterNot(::auditReady).mapNotNull { holders.remove(it) }
-        }
-        closing.forEach(Holder::close)
+        // 世界输入变化不销毁模块自己的任务、记录和日志；具体操作按当前输入自行成功或失败。
     }
 
     fun activitySummary(): String? = synchronized(lock) {
-        holders.entries.filter { it.value.manager.currentTaskId() != TaskManager.NO_TASK_ID }
-            .takeIf { it.isNotEmpty() }?.map { it.key }?.sorted()
-            ?.joinToString("，") { "漏洞检测（$it）执行中" }
+        currentHolder?.takeIf { it.manager.currentTaskId() != TaskManager.NO_TASK_ID }
+            ?.let { "漏洞检测（$module）执行中" }
     }
 
     override fun close() {
-        val closing = synchronized(lock) { holders.values.toList().also { holders.clear() } }
-        closing.forEach(Holder::close)
+        synchronized(lock) { currentHolder.also { currentHolder = null } }?.close()
     }
 
     private fun WorldNetwork.toScanResult(): ScanResult = createScanResultCompat().also { result ->
@@ -149,5 +168,9 @@ internal class WorldAuditTasks(
         channelWidth?.let { result.channelWidth = it }
         center0?.let { result.centerFreq0 = it }
         center1?.let { result.centerFreq1 = it }
+    }
+
+    private companion object {
+        const val STOP_TEST_TAG = "WorldAuditStopTest"
     }
 }

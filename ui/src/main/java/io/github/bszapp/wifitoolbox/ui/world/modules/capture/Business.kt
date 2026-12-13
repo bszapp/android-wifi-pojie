@@ -1,10 +1,8 @@
 package io.github.bszapp.wifitoolbox.ui.world.modules.capture
 
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorHandshakeTestOutcome
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorHandshakeTestOutcome
 import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
 import io.github.bszapp.wifitoolbox.ui.navigation.Route
-import io.github.bszapp.wifitoolbox.ui.model.MonitorHandshakeTestUiState
-import io.github.bszapp.wifitoolbox.ui.widget.wifilist.MonitorDeviceDetailSheet
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.rounded.RocketLaunch
@@ -22,7 +20,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.WorldCaptureState
 import io.github.bszapp.wifitoolbox.ui.model.WifiQrNetwork
-import io.github.bszapp.wifitoolbox.ui.widget.wifilist.formatMonitorByteCount
 import androidx.compose.ui.platform.LocalContext
 import io.github.bszapp.wifitoolbox.contract.world.*
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.RunningTaskCard
@@ -119,17 +116,17 @@ internal fun WorldCapturePanel(
     val commands = rememberWorldCommands()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val client = remember(controller, world.worldId, module.id, context.applicationContext) {
-        CaptureClient(controller, world.worldId, module.id, context.applicationContext)
+    val client = remember(controller, module.id, context.applicationContext) {
+        CaptureClient(controller, module.id, context.applicationContext)
     }
     val taskPanel = rememberModuleTasks(client, active)
     var capture by remember { mutableStateOf<WorldCaptureState?>(null) }
-    var nonHandshakeBytes by remember(world.worldId, module.id) { mutableStateOf(0L) }
-    var savedConfigurations by remember(world.worldId, module.id) {
+    var nonHandshakeBytes by remember(module.id) { mutableStateOf(0L) }
+    var savedConfigurations by remember(module.id) {
         mutableStateOf(emptyList<android.net.wifi.WifiConfiguration>())
     }
     var riskCatalog by remember { mutableStateOf<WifiDeviceRiskCatalog?>(null) }
-    var handshakeTest by remember(world.worldId, module.id) { mutableStateOf(MonitorHandshakeTestUiState()) }
+    var handshakeTest by remember(module.id) { mutableStateOf(MonitorHandshakeTestUiState()) }
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(context.applicationContext) {
         riskCatalog = withContext(Dispatchers.IO) { WifiDeviceRiskCatalog(context.assets) }
@@ -145,7 +142,7 @@ internal fun WorldCapturePanel(
             client.saveHc22000(target[0], uri)
         }
     }
-    LaunchedEffect(world.worldId, module.id, active) {
+    LaunchedEffect(module.id, active) {
         if (!active) return@LaunchedEffect
         while (true) {
             try {
@@ -162,7 +159,7 @@ internal fun WorldCapturePanel(
             delay(850)
         }
     }
-    LaunchedEffect(world.worldId, module.id, active) {
+    LaunchedEffect(module.id, active) {
         if (!active) return@LaunchedEffect
         while (true) {
             try {
@@ -193,14 +190,14 @@ internal fun WorldCapturePanel(
     var frequencySource by remember { mutableStateOf<String?>(null) }
     var selectSource by remember { mutableStateOf(false) }
     fun channels(source: String) = commands.run {
-        controller.action(world.worldId, module.id, io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorChannelsAction, value = source)
+        controller.action(module.id, io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorChannelsAction, value = source)
         capture = client.state()
         frequencySource = source
     }
     val sources = current?.sources.orEmpty()
     val refresh: () -> Unit = {
         if (sources.isNotEmpty() && current?.scanning != true) commands.run {
-            controller.action(world.worldId, module.id, io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorScanAction)
+            controller.action(module.id, io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorScanAction)
             capture = client.state()
         }
     }
@@ -223,9 +220,9 @@ internal fun WorldCapturePanel(
     var detailOpen by remember { mutableStateOf(false) }
     var disconnections by remember { mutableStateOf(false) }
     val openCommunication: (String, String) -> Unit = { bssid, device ->
-        navigator.push(Route.Capture(bssid, device, world.worldId, module.id))
+        navigator.push(Route.Capture(bssid, device, module.id))
     }
-    fun testHandshake(device: io.github.bszapp.wifitoolbox.contract.wifilist.MonitorDevice, id: String, password: String) {
+    fun testHandshake(device: io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorDevice, id: String, password: String) {
         val record = device.handshakes.firstOrNull { it.id == id }
             ?: return commands.report(IllegalArgumentException("找不到指定的握手记录"))
         val requestId = UUID.randomUUID().toString()
@@ -248,7 +245,7 @@ internal fun WorldCapturePanel(
     }
     WorldFeatureLayout(module.title(), bottom, navigation, actions = {
         WorldToolbarButton(ListToolbarAction.CAPTURE, current != null) {
-            navigator.push(Route.Capture(world = world.worldId, module = module.id))
+            navigator.push(Route.Capture(module = module.id))
         }
         WorldToolbarButton(ListToolbarAction.EXPORT, (current?.bytes ?: 0) > 0) { export.launch("监听-${module.id}.pcap") }
         WorldToolbarMenu(ListToolbarAction.CLEAR.icon, "清理抓取数据", listOf(
@@ -262,7 +259,7 @@ internal fun WorldCapturePanel(
         Box(Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = bottom + 16.dp)) {
             FloatingActionButton(onClick = {
                 if (current != null) commands.run {
-                    controller.action(world.worldId, module.id, if (current.recording) io.github.bszapp.wifitoolbox.contract.world.modules.capture.StopRecordingAction else io.github.bszapp.wifitoolbox.contract.world.modules.capture.RecordAction)
+                    controller.action(module.id, if (current.recording) io.github.bszapp.wifitoolbox.contract.world.modules.capture.StopRecordingAction else io.github.bszapp.wifitoolbox.contract.world.modules.capture.RecordAction)
                     capture = client.state()
                 }
             }) {
@@ -282,8 +279,14 @@ internal fun WorldCapturePanel(
             current?.errors?.forEach { (source, reason) -> item { BasicComponent(title = source, summary = reason) } }
             error?.let { item { BasicComponent(title = "读取失败", summary = it) } }
             if (module.status != ModuleStatus.WORKING || current?.recording == true) item {
-                BasicComponent(title = module.status.label, summary = world.errors[module.id] ?: if (current?.recording == true)
-                    "录制中，" + formatMonitorByteCount(current.bytes) else null)
+                val recording = current?.recording == true
+                BasicComponent(
+                    title = if (recording) "录制中" else module.status.label,
+                    summary = listOfNotNull(
+                        world.errors[module.id],
+                        current?.takeIf { recording }?.let { formatMonitorByteCount(it.bytes) },
+                    ).joinToString("，").ifBlank { null },
+                )
             }
             if (!current?.disconnections.isNullOrEmpty()) item {
                 BasicComponent(title = "断开连接记录", onClick = { disconnections = true })
@@ -332,14 +335,14 @@ internal fun WorldCapturePanel(
             }
         }
     }
-    io.github.bszapp.wifitoolbox.ui.widget.wifilist.MonitorCaptureClearSheet(current?.clearProgress) { id ->
-        commands.run { controller.action(world.worldId, module.id, io.github.bszapp.wifitoolbox.contract.world.modules.capture.InterruptClearAction, id.toString()) }
+    MonitorCaptureClearSheet(current?.clearProgress) { id ->
+        commands.run { controller.action(module.id, io.github.bszapp.wifitoolbox.contract.world.modules.capture.InterruptClearAction, id.toString()) }
     }
     confirmClear?.let { action ->
         WindowDialog(show = true, title = if (action == io.github.bszapp.wifitoolbox.contract.world.modules.capture.ClearCaptureAction) "清空此实例的录制和解析" else "保留握手和DHCP数据",
             onDismissRequest = { confirmClear = null }) {
             TextButton(text = "确认清理", onClick = { commands.run {
-                controller.action(world.worldId, module.id, action)
+                controller.action(module.id, action)
                 confirmClear = null
                 capture = client.state()
             } })
@@ -347,14 +350,14 @@ internal fun WorldCapturePanel(
     }
     frequencySource?.let { source ->
         val scanRows = remember(current?.networks) { current?.networks.orEmpty().map(WorldNetwork::asScanResult) }
-        io.github.bszapp.wifitoolbox.ui.widget.wifilist.MonitorCaptureSheet(
+        MonitorCaptureSheet(
             show = true, channels = current?.channels?.get(source).orEmpty(), scanResults = scanRows,
             frequencyMhz = current?.frequencies?.get(source) ?: 0, configuredFrequencyMhz = current?.frequencies?.get(source) ?: 0,
             hopping = source in current?.hopping.orEmpty(), capturing = source in current?.activeSources.orEmpty(),
             enabled = !commands.busy && source in current?.sources.orEmpty(), onDismiss = { frequencySource = null },
             onChange = { mhz, hop -> commands.run {
                 val action = if (hop || mhz == 0) io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorHopAction else io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorFrequencyAction
-                controller.action(world.worldId, module.id, action, if (action == io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorHopAction) hop.toString() else mhz.toString(), source)
+                controller.action(module.id, action, if (action == io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorHopAction) hop.toString() else mhz.toString(), source)
                 capture = client.state()
             } },
         )

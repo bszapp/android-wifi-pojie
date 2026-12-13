@@ -1,11 +1,7 @@
 package io.github.bszapp.wifitoolbox.contract.world.modules.capture
 
 import android.os.Parcelable
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorAccessPoint
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCaptureClearProgress
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChannel
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationRange
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorDisconnectionRecord
+import io.github.bszapp.wifitoolbox.contract.world.flow.MonitorChannel
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldNetwork
 import kotlinx.parcelize.Parcelize
 

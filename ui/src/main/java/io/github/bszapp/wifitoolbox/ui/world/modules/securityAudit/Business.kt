@@ -60,8 +60,8 @@ internal fun WorldAuditPanel(
     active: Boolean,
 ) {
     val commands = rememberWorldCommands()
-    val client = remember(controller, world.worldId, module.id) {
-        SecurityAuditClient(controller, world.worldId, module.id)
+    val client = remember(controller, module.id) {
+        SecurityAuditClient(controller, module.id)
     }
     val scope = rememberCoroutineScope()
     val navigator = io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator.current
@@ -81,11 +81,12 @@ internal fun WorldAuditPanel(
     val managedSources = remember {
         kotlinx.coroutines.flow.MutableStateFlow<List<String>>(emptyList())
     }
-    val model = remember(taskController, world.worldId, module.id) {
+    val model = remember(taskController, module.id) {
         PskSecurityAuditUiState(application, taskController, scanResults, savedNetworks, managedSources, scope)
     }
     var scan by remember { mutableStateOf<WorldScan?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    var scanRequested by remember { mutableStateOf(false) }
     val taskState by taskController.state.collectAsStateWithLifecycle()
     val auditBatch by model.batch.collectAsStateWithLifecycle()
     val auditTasks by model.auditTasks.collectAsStateWithLifecycle()
@@ -103,7 +104,12 @@ internal fun WorldAuditPanel(
         error = null
     }
 
-    LaunchedEffect(active, world.worldId, module.id, world.wires) {
+    val inputs = world.connections.filter { connection ->
+        connection.ports.any { port ->
+            port.moduleId == module.id && port.side == WorldPortSide.LEFT
+        }
+    }
+    LaunchedEffect(active, module.id, inputs) {
         if (!active) return@LaunchedEffect
         while (true) {
             try { readState() }
@@ -114,12 +120,17 @@ internal fun WorldAuditPanel(
     }
 
     fun refresh() = commands.runScan {
-        val failure = client.requestScan()
-        readState()
-        failure
+        scanRequested = true
+        try {
+            val failure = client.requestScan()
+            readState()
+            failure
+        } finally {
+            scanRequested = false
+        }
     }
 
-    val actions = remember(model, taskController, controller, world.worldId, module.id) {
+    val actions = remember(model, taskController, controller, module.id) {
         object : WifiListPageActions {
             override fun displayTask(taskId: Long) {
                 displayedTaskId = taskId
@@ -139,11 +150,11 @@ internal fun WorldAuditPanel(
     val displayedTask = displayedTaskId?.let(taskState.tasks::get) ?: latestTask
     WorldFeatureLayout(module.title(), bottom, navigation, actions = {
         WorldToolbarButton(ListToolbarAction.HISTORY, true) {
-            navigator.push(Route.PskSecurityAuditHistory(world.worldId, module.id))
+            navigator.push(Route.PskSecurityAuditHistory(module.id))
         }
         WorldToolbarButton(ListToolbarAction.REFRESH,
             module.recipe == io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.SecurityAuditRecipe && !commands.busy && scan?.scanning != true, ::refresh)
-    }, refreshing = scan?.scanning == true, refresh = ::refresh, floating = {
+    }, refreshing = scanRequested || scan?.scanning == true, refresh = ::refresh, floating = {
         Column(Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = bottom + 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.End) {
             if (displayedTask != null) AuditTaskFab(running = runningTask != null) {
@@ -158,9 +169,8 @@ internal fun WorldAuditPanel(
         WifiListContent(
             state = WifiListPageState(
                 wifiState = WifiState.Underlying(UnderlyingScanData(scanResults.value,
-                    scan?.scanning == true, null)),
+                    scanRequested || scan?.scanning == true, null)),
                 savedWifiList = savedNetworks.value,
-                currentTask = taskState.currentTask,
                 extension = securityAuditWifiListExtension(model, auditTasks, history),
             ),
             actions = actions,

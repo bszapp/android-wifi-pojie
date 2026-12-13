@@ -4,10 +4,8 @@ import android.os.Parcelable
 import io.github.bszapp.wifitoolbox.contract.task.TaskProgress
 import io.github.bszapp.wifitoolbox.contract.task.TaskRequestPayload
 import io.github.bszapp.wifitoolbox.contract.task.TaskStartRequest
-import io.github.bszapp.wifitoolbox.contract.task.TaskUpdatePayload
 import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionConfig
 import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionStage
-import io.github.bszapp.wifitoolbox.contract.world.flow.WpsCapturedNetwork
 import io.github.bszapp.wifitoolbox.contract.world.flow.WpsHandshakeProgress
 import io.github.bszapp.wifitoolbox.contract.world.flow.WpsHandshakeStage
 import kotlinx.parcelize.Parcelize
@@ -86,18 +84,6 @@ data class WpsPbcTaskPayload(val input: WpsPbcTaskInput) : TaskRequestPayload()
 @Parcelize
 data class WpsPinTaskPayload(val input: WpsPinTaskInput) : TaskRequestPayload()
 
-@Parcelize
-data class WpsPbcContinuousCaptureUpdate(val enabled: Boolean) : TaskUpdatePayload()
-
-@Parcelize
-data class WpsPbcAutoSaveToDeviceUpdate(val enabled: Boolean) : TaskUpdatePayload()
-
-@Parcelize
-data class WpsPbcUseIncompleteProtocolUpdate(val enabled: Boolean) : TaskUpdatePayload()
-
-@Parcelize
-data class WpsPbcIgnoreRepeatedDevicesUpdate(val enabled: Boolean) : TaskUpdatePayload()
-
 fun TaskStartRequest.Companion.connectWifi(
     input: ConnectWifiTaskInput,
     config: ManagedConnectionConfig,
@@ -113,9 +99,3 @@ fun TaskStartRequest.Companion.wpsPin(
     interfaceName: String = "wlan0",
 ) = TaskStartRequest(WpsPinTaskPayload(WpsPinTaskInput(ssid, pin, localMac, interfaceName)))
 
-@Parcelize
-data class WpsCapturedNetworkPage(
-    val fromIndex: Int,
-    val totalCount: Int,
-    val networks: List<WpsCapturedNetwork>,
-) : Parcelable

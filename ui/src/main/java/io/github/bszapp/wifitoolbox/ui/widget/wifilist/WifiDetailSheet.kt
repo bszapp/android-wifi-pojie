@@ -71,15 +71,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorAccessPoint
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorDevice
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorHandshakeCaptureQuality
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorHandshakeStatus
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorAccessPoint
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorDevice
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorHandshakeCaptureQuality
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorHandshakeStatus
+import io.github.bszapp.wifitoolbox.ui.world.modules.capture.decryptionStatusText
 import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
 import io.github.bszapp.wifitoolbox.ui.model.MergedWifiGroup
 import io.github.bszapp.wifitoolbox.ui.model.WifiDeviceAssessment
-import io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator
-import io.github.bszapp.wifitoolbox.ui.navigation.Route
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Badge
 import top.yukonga.miuix.kmp.basic.BasicComponent
@@ -173,12 +172,11 @@ fun WifiDetailSheet(
     deviceAssessments: Map<String, WifiDeviceAssessment> = emptyMap(),
     managedConnections: List<WorldManagedInputState> = emptyList(),
     openConnectionInfo: Boolean = false,
-    onDisconnectManagedConnection: ((Long) -> Unit)? = null,
+    onDisconnectManagedConnection: ((String) -> Unit)? = null,
     onOpenCommunication: ((String, String) -> Unit)? = null,
     deviceDetailContent: @Composable (MonitorAccessPoint, MonitorDevice) -> Unit = { _, _ -> },
 ) {
     val safeBottom = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()
-    val navigator = LocalNavigator.current
 
     // 动画状态：只记录当前是三个页面中的哪一个
     var stage by remember(group.ssid) { mutableStateOf(WifiDetailStage.LIST) }
@@ -304,8 +302,7 @@ fun WifiDetailSheet(
                         onCommunicationClick = { device ->
                             selectedAccessPoint?.captured?.bssid?.let { bssid ->
                                 onDismiss()
-                                if (onOpenCommunication != null) onOpenCommunication(bssid, device.mac)
-                                else navigator.push(Route.Capture(bssid, device.mac))
+                                onOpenCommunication?.invoke(bssid, device.mac)
                             }
                         },
                     )
@@ -331,7 +328,7 @@ private fun WifiNetworkDetailContent(
     accessPoints: List<MergedAccessPoint>,
     deviceAssessments: Map<String, WifiDeviceAssessment>,
     managedConnections: List<WorldManagedInputState>,
-    onDisconnectManagedConnection: ((Long) -> Unit)?,
+    onDisconnectManagedConnection: ((String) -> Unit)?,
     pagerState: androidx.compose.foundation.pager.PagerState,
     gridState: androidx.compose.foundation.lazy.grid.LazyGridState,
     onAccessPointClick: (MergedAccessPoint) -> Unit,
@@ -710,13 +707,13 @@ private data class WifiConnectionInfoItem(
     val title: String?,
     val info: WorldLinkInfo,
     val connectionState: String?,
-    val inputId: Long?,
+    val inputId: String?,
 )
 
 @Composable
 private fun WifiConnectionInfoPage(
     connections: List<WifiConnectionInfoItem>,
-    onDisconnectManagedConnection: ((Long) -> Unit)?,
+    onDisconnectManagedConnection: ((String) -> Unit)?,
 ) {
     Column(
         modifier = Modifier

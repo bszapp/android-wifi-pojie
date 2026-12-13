@@ -3,7 +3,7 @@ package io.github.bszapp.wifitoolbox.service
 import io.github.bszapp.wifitoolbox.service.world.flow.managed.*
 
 import io.github.bszapp.wifitoolbox.contract.world.flow.WpsHandshakeProgress
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChannel
+import io.github.bszapp.wifitoolbox.contract.world.flow.MonitorChannel
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldLinkInfo
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldNetwork
 import kotlinx.coroutines.flow.Flow

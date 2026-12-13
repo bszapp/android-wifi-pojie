@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.annotation.Keep
 import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
+import io.github.bszapp.wifitoolbox.contract.world.WorldEdit
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldActionAt
 import io.github.bszapp.wifitoolbox.contract.androidapi.AndroidApiRequest
 import io.github.bszapp.wifitoolbox.contract.androidapi.AndroidApiResponse
@@ -87,26 +88,13 @@ open class MainService(
         onTerminalLogRangeChanged = communication::broadcastTerminalLogRangeChanged,
     )
 
-    private val hybridWifiScanner = HybridWifiScanner(
-        terminalManager = terminalManager,
-    )
-
     private val world = WorldRuntime(
         taskLogCollector = worldLogs,
         systemLogs = systemWifiLogRecorder,
         androidApi = { requireNotNull(initializer.androidApi) { "Android网络服务未就绪" } },
-        hybridScanner = hybridWifiScanner,
         terminals = terminalManager,
         reportError = { operation, error ->
             communication.broadcastServiceError("Service.World", operation, error)
-        },
-    )
-
-    private val wifiModeCommands = WifiModeCommandManager(
-        terminals = terminalManager,
-        publish = communication::broadcastWifiModeState,
-        reportError = { operation, error ->
-            communication.broadcastServiceError("Service.WifiMode", operation, error)
         },
     )
 
@@ -340,56 +328,6 @@ open class MainService(
         communication.unregisterServiceLogCallback(cb)
     }
 
-    private fun archived(): Nothing = communication.callFromApp { error("旧版功能已归档") }
-
-    override fun refreshSavedWifiNetworks(): Unit = archived()
-    override fun saveWifiNetwork(ssid: String, password: String): Int = communication.callFromApp {
-        requireNotNull(initializer.androidApi).saveWifiNetwork(ssid, password)
-    }
-    override fun startWifiScan(): Boolean = archived()
-    override fun setWifiMode(source: Int): Unit = communication.callFromApp {
-        wifiModeCommands.setMode(
-            io.github.bszapp.wifitoolbox.contract.wifilist.WifiMode.fromWireValue(source),
-        )
-    }
-    override fun setWifiListDataSource(source: Int): Unit = archived()
-    override fun toggleSmartInterfaces(): Unit = archived()
-    override fun setMonitorCapture(enabled: Boolean, frequencyMhz: Int, hopping: Boolean): Unit = archived()
-    override fun setMonitorFrequency(frequencyMhz: Int, hopping: Boolean): Unit = archived()
-    override fun clearMonitorCapture(handshakesOnly: Boolean): Unit = archived()
-    override fun interruptWifiModeSwitch(operationId: Long): Unit = communication.callFromApp {
-        wifiModeCommands.interrupt(operationId)
-    }
-    override fun interruptMonitorClear(operationId: Long): Unit = archived()
-    override fun enterMonitorMode(command: String): Unit = communication.callFromApp {
-        wifiModeCommands.enterMonitor(command)
-    }
-    override fun getMonitorChanges(sessionGeneration: Long, afterRevision: Long): ParcelFileDescriptor = archived()
-    override fun getMonitorCommunicationRange(): ParcelFileDescriptor = archived()
-    override fun getMonitorCommunicationRecords(sessionGeneration: Long, ranges: LongArray, keyword: String): ParcelFileDescriptor = archived()
-    override fun searchMonitorCommunications(sessionGeneration: Long, keyword: String, afterId: Long, throughId: Long): ParcelFileDescriptor = archived()
-    override fun getMonitorCommunicationDetail(sessionGeneration: Long, bssid: String, deviceMac: String, recordId: String, cursor: Long, channel: String): ParcelFileDescriptor = archived()
-    override fun exportMonitorPcap(
-        requestId: String,
-        mode: String,
-        bssid: String,
-        deviceMac: String,
-        subtypeIds: Array<out String>,
-    ): Unit = archived()
-    override fun releaseMonitorPcapExport(path: String): Unit = archived()
-    override fun exportMonitorHandshakePcap(
-        requestId: String,
-        bssid: String,
-        deviceMac: String,
-        handshakeId: String,
-    ): Unit = archived()
-    override fun exportMonitorDisconnectionPcap(
-        requestId: String,
-        bssid: String,
-        deviceMac: String,
-        disconnectionId: String,
-    ): Unit = archived()
-
     override fun getAliveTerminalIds(): LongArray = communication.callFromApp {
         terminalManager.aliveSnapshot().terminalIds
     }
@@ -457,31 +395,31 @@ open class MainService(
         communication.unregisterTerminalManagerCallback(cb)
     }
 
-    override fun getWorldSnapshot(knownWorld: String, revision: Long): ParcelFileDescriptor? =
+    override fun getWorldSnapshot(revision: Long): ParcelFileDescriptor? =
         communication.callFromApp {
             val current = world.snapshot()
-            if (current.worldId == knownWorld && current.revision == revision) null
+            if (current.revision == revision) null
             else io.github.bszapp.wifitoolbox.contract.world.WorldTransport.graph(current)
         }
 
-    override fun editWorld(world: String, operation: Int, first: Long, firstPort: Int, second: Long, secondPort: Int) =
-        communication.callFromApp { this.world.edit(world, operation, first, firstPort, second, secondPort) }
+    override fun editWorld(edit: ParcelFileDescriptor) = communication.callFromApp {
+        edit.use { world.edit(PagedDataTransport.decode(it, WorldEdit::class.java)) }
+    }
 
-    override fun worldAction(world: String, module: Long, action: Int, argument: String, value: String) =
+    override fun worldAction(module: Long, action: Int, argument: String, value: String) =
         communication.callFromApp {
             val command = worldActionAt(action)
-            this.world.action(world, module, command, argument, value)
+            world.action(module, command, argument, value)
         }
 
     override fun transactWorldModule(
-        world: String,
         module: Long,
         request: ParcelFileDescriptor,
         attachment: ParcelFileDescriptor?,
     ): ParcelFileDescriptor = communication.callFromApp {
         try {
             request.use { descriptor ->
-                this.world.request(world, module, PagedDataTransport.decode(descriptor), attachment)
+                world.request(module, PagedDataTransport.decode(descriptor), attachment)
             }
         } finally {
             attachment?.close()
@@ -523,43 +461,6 @@ open class MainService(
         communication.callFromApp {
             worldLogs.unregister(cb)
         }
-
-    override fun getWifiStateChunk(
-        cb: IMainServiceCallback,
-        generation: Long,
-        chunkIndex: Int,
-    ): ParcelFileDescriptor = communication.getWifiStateChunk(cb, generation, chunkIndex)
-
-    override fun getSavedWifiListChunk(
-        cb: IMainServiceCallback,
-        generation: Long,
-        chunkIndex: Int,
-    ): ParcelFileDescriptor = communication.getSavedWifiListChunk(cb, generation, chunkIndex)
-
-    override fun getWifiModeStateChunk(
-        cb: IMainServiceCallback,
-        generation: Long,
-        chunkIndex: Int,
-    ): ParcelFileDescriptor = communication.getWifiModeStateChunk(
-        cb,
-        generation,
-        chunkIndex,
-    )
-
-    override fun acknowledgeWifiState(cb: IMainServiceCallback, generation: Long) {
-        communication.acknowledgeWifiState(cb, generation)
-    }
-
-    override fun acknowledgeSavedWifiList(cb: IMainServiceCallback, generation: Long) {
-        communication.acknowledgeSavedWifiList(cb, generation)
-    }
-
-    override fun acknowledgeWifiModeState(
-        cb: IMainServiceCallback,
-        generation: Long,
-    ) {
-        communication.acknowledgeWifiModeState(cb, generation)
-    }
 
     override fun startHashcat(request: io.github.bszapp.wifitoolbox.contract.hashcat.HashcatLaunch, inputs: ParcelFileDescriptor) = communication.callFromApp {
         inputs.use { hashcatManager.start(request.id, it, false, request.revision, request.createdAt) }
@@ -605,7 +506,6 @@ open class MainService(
         world.close()
         worldLogs.close()
         serviceNotifications.close()
-        wifiModeCommands.close()
         terminalManager.close()
         containerSystemManager.close()
         initializer.close()
@@ -618,7 +518,6 @@ open class MainService(
 
     override fun registerCallback(cb: IMainServiceCallback) {
         communication.registerCallback(cb)
-        communication.pushWifiModeState(cb, wifiModeCommands.getState())
     }
 
     override fun unregisterCallback(cb: IMainServiceCallback) {

@@ -3,43 +3,52 @@ package io.github.bszapp.wifitoolbox.service.world.modules.scanner
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldScan
 import io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerModule
+import io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerOutputPort
 import io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerScanAction
+import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import io.github.bszapp.wifitoolbox.service.FlowCommandResult
-import io.github.bszapp.wifitoolbox.service.WorldRuntime
+import io.github.bszapp.wifitoolbox.service.WorldPublishedFlow
+import io.github.bszapp.wifitoolbox.service.supplyAll
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModule
+import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModuleFactory
+import io.github.bszapp.wifitoolbox.service.world.modules.WorldModuleHost
 
-internal object ScannerServiceModule : WorldServiceModule {
+internal object ScannerServiceModule : WorldServiceModuleFactory {
     override val contract = ScannerModule
 
-    override fun instance(runtime: WorldRuntime): WorldServiceModule = Instance(runtime)
+    override fun create(host: WorldModuleHost): WorldServiceModule = Instance(host)
 }
 
-private class Instance(runtime: WorldRuntime) : WorldServiceModule {
+private class Instance(private val host: WorldModuleHost) : WorldServiceModule {
     override val contract = ScannerModule
-    private val controllers = WorldScanControllers(runtime.router, runtime.flows)
+    private val controllers = WorldScanControllers(host.flows)
+    private val flow = controllers.flow()
+    private val publication: WorldPublishedFlow = host.flows.publish(
+        ScannerOutputPort.id,
+        FlowType.SCAN,
+        host.moduleName,
+    )
 
-    init {
-        runtime.flows.attachScanProvider(controllers::flow)
+    override fun refresh() {
+        controllers.refresh()
+        publication.supplyAll(flow)
     }
 
-    override fun refresh() = controllers.refresh()
+    override fun scanState(): WorldScan = controllers.state()
 
-    override fun scanState(runtime: WorldRuntime, world: String, module: Long): WorldScan =
-        controllers.state(world, module)
-
-    override fun scan(runtime: WorldRuntime, world: String, module: Long): FlowCommandResult =
-        controllers.scan(world, module)
+    override fun scan(): FlowCommandResult = controllers.scan()
 
     override fun actionLabel(action: WorldAction): String? =
         if (action == ScannerScanAction) "扫描" else null
 
     override fun logsAction(action: WorldAction): Boolean = action != ScannerScanAction
 
-    override fun action(runtime: WorldRuntime, world: String, module: Long, action: WorldAction,
-        argument: String, value: String): Boolean {
+    override fun action(action: WorldAction, argument: String, value: String): Boolean {
         if (action != ScannerScanAction) return false
-        val result = scan(runtime, world, module)
+        val result = scan()
         check(result.success) { result.message ?: "扫描失败" }
         return true
     }
+
+    override fun close() = publication.close()
 }

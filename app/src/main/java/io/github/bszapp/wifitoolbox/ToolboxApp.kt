@@ -17,8 +17,6 @@ import io.github.bszapp.wifitoolbox.contract.container.IContainerController
 import io.github.bszapp.wifitoolbox.contract.error.AppError
 import io.github.bszapp.wifitoolbox.contract.startup.IStartupController
 import io.github.bszapp.wifitoolbox.contract.startup.StartupMode
-import io.github.bszapp.wifitoolbox.contract.wifilist.IWifiListController
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorMapFilterState
 import io.github.bszapp.wifitoolbox.launcher.ProcessLauncher
 import io.github.bszapp.wifitoolbox.launcher.ShellStartupScript
 import io.github.bszapp.wifitoolbox.launcher.RuntimeUpdateController
@@ -28,7 +26,6 @@ import io.github.bszapp.wifitoolbox.terminal.TerminalController
 import io.github.bszapp.wifitoolbox.task.TaskLogController
 import io.github.bszapp.wifitoolbox.navigation.PredictiveBackController
 import io.github.bszapp.wifitoolbox.settings.SettingsManager
-import io.github.bszapp.wifitoolbox.wifilist.old.WifiListController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,9 +34,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlin.time.Duration.Companion.milliseconds
 import java.io.BufferedOutputStream
@@ -61,7 +56,6 @@ class ToolboxApp : Application(), IAppController {
     private lateinit var worldController: io.github.bszapp.wifitoolbox.world.WorldController
     override val world: io.github.bszapp.wifitoolbox.contract.world.IWorldController
         get() = worldController
-    private lateinit var wifiListController: WifiListController
     private lateinit var serviceLogController: ServiceLogController
     private lateinit var appLogController: AppLogController
     private lateinit var terminalController: TerminalController
@@ -80,16 +74,6 @@ class ToolboxApp : Application(), IAppController {
     private lateinit var predictiveBackController: PredictiveBackController
     private val _exitRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     override val exitRequests: SharedFlow<Unit> = _exitRequests.asSharedFlow()
-    private val _monitorMapFilterState = kotlinx.coroutines.flow.MutableStateFlow(
-        MonitorMapFilterState(),
-    )
-    override val monitorMapFilterState: StateFlow<MonitorMapFilterState> =
-        _monitorMapFilterState.asStateFlow()
-
-    override fun updateMonitorMapFilterState(state: MonitorMapFilterState) {
-        _monitorMapFilterState.value = state
-    }
-
     private val _errors = MutableSharedFlow<AppError>(
         replay = 0,
         extraBufferCapacity = 64,
@@ -125,9 +109,6 @@ class ToolboxApp : Application(), IAppController {
             Process.killProcess(Process.myPid())
         }
     }
-
-    override val wifiList: IWifiListController
-        get() = wifiListController
 
     override val serviceLogs: ServiceLogController
         get() = serviceLogController
@@ -205,14 +186,9 @@ class ToolboxApp : Application(), IAppController {
         predictiveBackController = PredictiveBackController(
             application = this,
         ).also { it.start() }
-        worldController = io.github.bszapp.wifitoolbox.world.WorldController(appScope, this) { error ->
-            publishError("App.World", "读取路由世界", error, null)
+        worldController = io.github.bszapp.wifitoolbox.world.WorldController(appScope, this) { source, operation, error, details ->
+            publishError(source, operation, error, details)
         }
-        wifiListController = WifiListController(
-            context = this,
-            scope = appScope,
-            reportError = ::publishError,
-        )
         serviceLogController = ServiceLogController(scope = appScope)
         terminalController = TerminalController(
             context = this,
@@ -243,7 +219,6 @@ class ToolboxApp : Application(), IAppController {
             onServiceConnected = { service, client ->
                 worldController.connect(service)
                 wifiQrCameraController.connect(service)
-                wifiListController.connect(service, client)
                 serviceLogController.connect(service)
                 terminalController.connect(service)
                 taskController.connect(service)
@@ -253,7 +228,6 @@ class ToolboxApp : Application(), IAppController {
             onServiceDisconnected = {
                 worldController.disconnect()
                 wifiQrCameraController.disconnect()
-                wifiListController.disconnect()
                 serviceLogController.disconnect()
                 terminalController.disconnect()
                 taskController.disconnect()

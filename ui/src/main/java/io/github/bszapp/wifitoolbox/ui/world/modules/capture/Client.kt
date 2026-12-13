@@ -15,7 +15,6 @@ import kotlinx.coroutines.withContext
 
 internal class CaptureClient(
     private val controller: IWorldController,
-    private val world: String,
     private val module: Long,
     private val context: Context,
 ) : ModuleTaskSource {
@@ -23,22 +22,22 @@ internal class CaptureClient(
     private val repository = CaptureRepositories.get(context, controller)
 
     override suspend fun tasks(): WorldTaskList = PagedDataTransport.decode(
-        controller.transact(world, module, CaptureReadTasks()),
+        controller.transact(module, CaptureReadTasks()),
         WorldTaskList::class.java,
     )
 
     override suspend fun task(taskId: Long): WorldTaskState = PagedDataTransport.decode(
-        controller.transact(world, module, CaptureReadTask(taskId)),
+        controller.transact(module, CaptureReadTask(taskId)),
         WorldTaskState::class.java,
     )
 
     override suspend fun stop(taskId: Long) {
-        controller.transact(world, module, CaptureStopTask(taskId)).close()
+        controller.transact(module, CaptureStopTask(taskId)).close()
     }
 
     suspend fun state(): WorldCaptureState {
         val state = PagedDataTransport.decode(
-            controller.transact(world, module, CaptureReadState()),
+            controller.transact(module, CaptureReadState()),
             WorldCaptureState::class.java,
         )
         if (state.communicationSession == 0L) return state
@@ -47,7 +46,6 @@ internal class CaptureClient(
         do {
             page = PagedDataTransport.decode(
                 controller.transact(
-                    world,
                     module,
                     CaptureReadChanges(mirror.session, mirror.revision),
                 ),
@@ -66,12 +64,12 @@ internal class CaptureClient(
     }
 
     suspend fun nonHandshakeBytes(): Long = PagedDataTransport.decode(
-        controller.transact(world, module, CaptureReadNonHandshakeBytes()),
+        controller.transact(module, CaptureReadNonHandshakeBytes()),
         CaptureLong::class.java,
     ).value
 
     suspend fun savedNetworks() = PagedDataTransport.decode(
-        controller.transact(world, module, CaptureReadSavedNetworks()),
+        controller.transact(module, CaptureReadSavedNetworks()),
         SavedWifiList::class.java,
     ).networks
 
@@ -79,13 +77,13 @@ internal class CaptureClient(
         query: MonitorCommunicationQuery,
         first: Int,
         last: Int,
-    ): MonitorCommunicationWindow = repository.window(world, module, query, first, last)
+    ): MonitorCommunicationWindow = repository.window(module, query, first, last)
 
     suspend fun prepareDetail(
         session: Long,
         record: MonitorCommunicationRecord,
         progress: (Long, Long) -> Unit,
-    ): String = repository.prepare(world, module, session, record, progress)
+    ): String = repository.prepare(module, session, record, progress)
 
     suspend fun refreshDetail(token: String): Boolean = repository.refresh(token)
 
@@ -104,7 +102,7 @@ internal class CaptureClient(
     }
 
     suspend fun export(destination: Uri) = withContext(Dispatchers.IO) {
-        WorldTransport.copyPcap(controller.transact(world, module, CaptureExport())) {
+        WorldTransport.copyPcap(controller.transact(module, CaptureExport())) {
             requireNotNull(context.contentResolver.openOutputStream(destination, "wt")) {
                 "无法打开保存位置"
             }
@@ -120,7 +118,6 @@ internal class CaptureClient(
         destination: Uri,
     ) = withContext(Dispatchers.IO) {
         val handle = controller.transact(
-            world,
             module,
             CaptureExportRecord(bssid, device, handshake, disconnection, subtypes),
         )

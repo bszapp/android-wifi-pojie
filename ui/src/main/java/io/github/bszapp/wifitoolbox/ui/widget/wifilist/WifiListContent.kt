@@ -54,17 +54,10 @@ import androidx.compose.ui.unit.sp
 import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionConfig as ConnectWifiTaskConfig
 import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectWifiTaskType
 import io.github.bszapp.wifitoolbox.contract.task.TaskRequestPayload
-import io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot
 import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionTrackedTask
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorDevice
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorHandshakeCaptureQuality
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorHandshakeStatus
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorSsidVisibility
 import io.github.bszapp.wifitoolbox.contract.wifilist.SavedWifiList
 import io.github.bszapp.wifitoolbox.contract.wifilist.SystemScanData
 import io.github.bszapp.wifitoolbox.contract.wifilist.WifiConfigPatch
-import io.github.bszapp.wifitoolbox.contract.wifilist.WifiMode
-import io.github.bszapp.wifitoolbox.contract.wifilist.WifiModeState
 import io.github.bszapp.wifitoolbox.contract.wifilist.WifiState
 import io.github.bszapp.wifitoolbox.contract.wifilist.connection
 import io.github.bszapp.wifitoolbox.contract.wifilist.hasData
@@ -75,8 +68,6 @@ import io.github.bszapp.wifitoolbox.ui.component.TagItem
 import io.github.bszapp.wifitoolbox.ui.component.TagStyle
 import io.github.bszapp.wifitoolbox.ui.component.WifiIcon
 import io.github.bszapp.wifitoolbox.ui.model.MergedWifiGroup
-import io.github.bszapp.wifitoolbox.ui.model.MonitorHandshakeTestUiState
-import io.github.bszapp.wifitoolbox.ui.model.resolveWifiListDisplayMode
 import io.github.bszapp.wifitoolbox.ui.model.WifiDeviceAssessment
 import io.github.bszapp.wifitoolbox.ui.model.WifiQrNetwork
 import io.github.bszapp.wifitoolbox.ui.model.ConnectWifiSheetCloseRequest
@@ -97,9 +88,6 @@ data class WifiListPageState(
     val wifiState: WifiState? = null,
     val deviceAssessments: Map<String, WifiDeviceAssessment> = emptyMap(),
     val savedWifiList: SavedWifiList? = null,
-    val modeState: WifiModeState? = null,
-    val handshakeTest: MonitorHandshakeTestUiState = MonitorHandshakeTestUiState(),
-    val currentTask: TaskSnapshot? = null,
     val extension: WifiListPageExtension? = null,
     val displayedTask: ConnectionTrackedTask? = null,
     val connectWifiSheetCloseRequest: ConnectWifiSheetCloseRequest? = null,
@@ -149,10 +137,6 @@ interface WifiListDefaultActions : WifiListPageActions {
     fun consumeWifiQrNetwork()
     fun consumeConnectWifiSheetCloseRequest(requestId: Long)
     fun openWpsPin(ssid: String)
-    fun clearMonitorHandshakeTestResult()
-    fun exportMonitorDevicePcap(bssid: String, deviceMac: String, subtypeIds: Set<String>): String
-    fun testMonitorHandshake(bssid: String, deviceMac: String, handshakeId: String, password: String)
-    fun exportMonitorHandshakePcap(bssid: String, deviceMac: String, handshakeId: String): String
 }
 
 private const val CONFIRMATION_DIALOG_TEST_DELAY_MILLIS = 1_000L
@@ -164,22 +148,15 @@ fun WifiListContent(
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
     contentPadding: PaddingValues = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-    onSaveHc22000: (content: String, fileName: String) -> Unit = { _, _ -> },
     onInlineConnectTaskChanged: (Long?) -> Unit = {},
 ) {
     val defaultActions = actions as? WifiListDefaultActions
     val wifiState = state.wifiState
     val deviceAssessments = state.deviceAssessments
     val savedWifiList = state.savedWifiList
-    val modeState = state.modeState
-    val handshakeTest = state.handshakeTest
-    val currentTask = state.currentTask
-    val displayMode = resolveWifiListDisplayMode(modeState?.mode, currentTask)
     val pageExtension = state.extension
     val displayedTask = state.displayedTask
     val connectWifiSheetCloseRequest = state.connectWifiSheetCloseRequest
-    val capturedAccessPoints = modeState?.monitorStatistics?.accessPoints.orEmpty()
-    val selectedMode = displayMode.mode
     val extensionMode = pageExtension != null
     val scannedWifiNetwork = state.scannedWifiNetwork
     var selectedSsid by rememberSaveable { mutableStateOf<String?>(null) }
@@ -196,7 +173,7 @@ fun WifiListContent(
             connectSheetContent = ConnectWifiSheetContent.Network(
                 ssid = network.ssid,
                 hasSavedConfiguration = savedWifiList?.networks.orEmpty().any { it.SSID?.removeSurrounding("\"") == network.ssid },
-                allowNetworkCardTest = selectedMode == WifiMode.NORMAL,
+                allowNetworkCardTest = true,
                 initialPassword = network.password,
             )
             supported.consumeWifiQrNetwork()
@@ -225,17 +202,13 @@ fun WifiListContent(
     val connection = wifiState.connection
 
     // 设备计数和网速更新不改变列表分组，只以接入点元数据参与列表合并。
-    val capturedMetadata = remember(capturedAccessPoints) {
-        capturedAccessPoints.map { it.copy(devices = emptyList()) }
-    }
     val prioritizedNetworkIds = pageExtension?.prioritizedNetworkIds.orEmpty()
-    val groups = remember(scanResults, savedNetworks, connection, capturedMetadata, selectedMode,
-        extensionMode, prioritizedNetworkIds) {
+    val groups = remember(scanResults, savedNetworks, connection, extensionMode, prioritizedNetworkIds) {
         val scanned = MergedWifiGroup.buildFrom(
             results = scanResults,
             savedWifiList = savedNetworks,
             connection = connection,
-            capturedAccessPoints = if (selectedMode == WifiMode.MONITOR) capturedMetadata else emptyList(),
+            capturedAccessPoints = emptyList(),
         )
         if (!extensionMode) scanned else {
             val missing = prioritizedNetworkIds.filter { id -> scanned.none { it.ssid == id } }
@@ -249,38 +222,6 @@ fun WifiListContent(
     }.distinctBy { it.ssid }
     LaunchedEffect(extensionMode, prioritizedNetworkIds.size) {
         if (extensionMode && prioritizedNetworkIds.isNotEmpty()) listState.animateScrollToItem(0)
-    }
-    val handshakeDevicesBySsid = remember(capturedAccessPoints, selectedMode) {
-        if (selectedMode != WifiMode.MONITOR) {
-            emptyMap()
-        } else {
-            capturedAccessPoints.asSequence()
-                .groupBy { it.ssid.orEmpty() }
-                .mapValues { (_, accessPoints) ->
-                    accessPoints.asSequence().flatMap { it.devices.asSequence() }
-                        .filter { it.handshakes.isNotEmpty() }
-                        .distinctBy { it.mac.lowercase() }.count()
-                }
-        }
-    }
-    val discoveredHiddenNameCount = remember(capturedAccessPoints, scanResults, selectedMode) {
-        if (selectedMode != WifiMode.MONITOR) {
-            0
-        } else {
-            val hiddenScanBssids = scanResults.asSequence()
-                .filter { it.SSID.isNullOrEmpty() }
-                .mapNotNull { it.BSSID?.lowercase() }
-                .toSet()
-            capturedAccessPoints.asSequence()
-                .filter {
-                    !it.ssid.isNullOrBlank() &&
-                        (it.ssidVisibility == MonitorSsidVisibility.HIDDEN ||
-                            (it.ssidVisibility != MonitorSsidVisibility.VISIBLE &&
-                                it.bssid.lowercase() in hiddenScanBssids))
-                }
-                .distinctBy { it.bssid.lowercase() }
-                .count()
-        }
     }
     val selectedGroup = selectedSsid?.let { ssid ->
         groups.firstOrNull { it.ssid == ssid }
@@ -321,12 +262,11 @@ fun WifiListContent(
                         WifiGroupCard(
                                 group = group,
                                 assessments = group.networks.mapNotNull { deviceAssessments[it.BSSID?.lowercase()] },
-                                handshakeDeviceCount = handshakeDevicesBySsid[group.ssid] ?: 0,
-                                discoveredHiddenNameCount =
-                                    discoveredHiddenNameCount.takeIf { group.ssid.isBlank() } ?: 0,
+                                handshakeDeviceCount = 0,
+                                discoveredHiddenNameCount = 0,
                                 extension = itemExtension,
-                                allowWpsPin = selectedMode == WifiMode.NORMAL && !extensionMode,
-                                monitorMode = selectedMode == WifiMode.MONITOR,
+                                allowWpsPin = !extensionMode,
+                                monitorMode = false,
                                 onClick = {
                                     selectedSsid = group.ssid
                                     showWifiDetailSheet = true
@@ -337,7 +277,7 @@ fun WifiListContent(
                                         connectSheetContent = ConnectWifiSheetContent.Network(
                                             ssid = group.ssid,
                                             hasSavedConfiguration = group.savedWifiList.isNotEmpty(),
-                                            allowNetworkCardTest = selectedMode == WifiMode.NORMAL,
+                                            allowNetworkCardTest = true,
                                         )
                                     }
                                 },
@@ -372,29 +312,7 @@ fun WifiListContent(
                 showWifiDetailSheet = false
                 selectedSsid = null
             },
-            capturedAccessPoints = capturedAccessPoints.filter { ap ->
-                group.networks.any { it.BSSID.equals(ap.bssid, ignoreCase = true) } ||
-                    group.virtualAccessPoint?.bssid.equals(ap.bssid, ignoreCase = true) ||
-                    // 扫描列表里已消失、但抓包仍在记录的同名接入点，一并合并展示
-                    (group.ssid.isNotBlank() && ap.ssid == group.ssid)
-            },
-            deviceDetailContent = { accessPoint, device ->
-                val bssid = accessPoint.bssid
-                val mac = device.mac
-                MonitorDeviceDetailSheet(
-                    accessPoint = accessPoint,
-                    device = device,
-                    savedNetworks = savedNetworks,
-                    handshakeTest = handshakeTest,
-                    onClearHandshakeTestResult = { defaultActions?.clearMonitorHandshakeTestResult() },
-                    onDismiss = { showWifiDetailSheet = false },
-                    onExport = { defaultActions?.exportMonitorDevicePcap(bssid, mac, it).orEmpty() },
-                    onTestHandshake = { id, password -> defaultActions?.testMonitorHandshake(bssid, mac, id, password) },
-                    onExportHandshake = { id -> defaultActions?.exportMonitorHandshakePcap(bssid, mac, id).orEmpty() },
-                    onSaveHc22000 = onSaveHc22000,
-                    renderSheet = false,
-                )
-            },
+            capturedAccessPoints = emptyList(),
         )
     }
 
@@ -645,11 +563,6 @@ internal fun WifiDisabledContent(
             )
         }
     }
-}
-
-private fun MonitorDevice.hasCompleteSuccessfulHandshake(): Boolean = handshakes.any { record ->
-    record.status == MonitorHandshakeStatus.SUCCESS &&
-        record.captureQuality == MonitorHandshakeCaptureQuality.COMPLETE
 }
 
 private enum class WifiGroupTagKind { EXTENSION, CONNECTED, WPS, PIN, WPS_RISK, ACCESS_POINTS, SAVED, HANDSHAKES, HIDDEN_NAMES }

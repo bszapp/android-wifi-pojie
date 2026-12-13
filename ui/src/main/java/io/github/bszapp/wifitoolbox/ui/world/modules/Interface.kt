@@ -22,7 +22,6 @@ import io.github.bszapp.wifitoolbox.ui.world.modules.connection.ConnectionModule
 import io.github.bszapp.wifitoolbox.ui.world.modules.networkInterface.NetworkInterfaceModuleUi
 import io.github.bszapp.wifitoolbox.ui.world.modules.scanner.ScannerModuleUi
 import io.github.bszapp.wifitoolbox.ui.world.modules.securityAudit.SecurityAuditModuleUi
-import io.github.bszapp.wifitoolbox.ui.world.WorldInternalModuleUi
 
 interface WorldModuleUi {
     @Composable
@@ -58,4 +57,4 @@ val worldModuleUis: Map<ModuleKind, WorldModuleUi> = mapOf(
 )
 
 fun worldModuleUi(kind: ModuleKind): WorldModuleUi =
-    worldModuleUis[kind] ?: WorldInternalModuleUi
+    requireNotNull(worldModuleUis[kind]) { "未注册的模块界面：${kind.id}" }

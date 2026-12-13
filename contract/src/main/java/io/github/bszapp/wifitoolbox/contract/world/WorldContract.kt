@@ -7,6 +7,8 @@ import kotlinx.parcelize.Parcelize
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldManagedInputState
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldScan
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
+import io.github.bszapp.wifitoolbox.contract.world.modules.inputPorts
+import io.github.bszapp.wifitoolbox.contract.world.modules.outputPorts
 
 enum class FlowType(val label: String) {
     INTERFACE("网卡接口"),
@@ -23,9 +25,9 @@ data class ModuleKind(
     val external: Boolean = false,
 ) : Parcelable
 
-fun ModuleKind.inputCount(): Int = if (this == WorldSplitterKind) 1 else worldModuleContract(this).inputCount
+fun ModuleKind.leftPortCount(): Int = worldModuleContract(this).inputPorts.size
 
-fun ModuleKind.outputCount(): Int = if (this == WorldSplitterKind) Int.MAX_VALUE else worldModuleContract(this).outputCount
+fun ModuleKind.rightPortCount(): Int = worldModuleContract(this).outputPorts.size
 
 @Parcelize
 data class WorldModule(
@@ -34,26 +36,47 @@ data class WorldModule(
     val status: ModuleStatus = ModuleStatus.IDLE, val recipe: WorldRecipe? = null,
 ) : Parcelable
 
-@Parcelize
-data class WorldPort(val moduleId: Long, val index: Int) : Parcelable
+enum class WorldPortSide { LEFT, RIGHT }
 
 @Parcelize
-data class WorldWire(
-    val id: Long,
-    val from: WorldPort,
-    val to: WorldPort,
-    val type: FlowType?,
+data class WorldPort(
+    val moduleId: Long,
+    val side: WorldPortSide,
+    val index: Int,
+) : Parcelable
+
+@Parcelize
+data class WorldConnection(
+    val id: String,
+    val ports: List<WorldPort>,
+    val types: List<FlowType>,
     val readOnly: Boolean = false,
 ) : Parcelable
 
 @Parcelize
 data class WorldSnapshot(
-    val worldId: String,
     val revision: Long,
     val modules: List<WorldModule>,
-    val wires: List<WorldWire>,
+    val connections: List<WorldConnection>,
     val errors: Map<Long, String>,
 ) : Parcelable
+
+sealed interface WorldEdit : Parcelable {
+    @Parcelize
+    data class AddModule(val kind: ModuleKind, val x: Int, val y: Int) : WorldEdit
+
+    @Parcelize
+    data class RemoveModule(val moduleId: Long) : WorldEdit
+
+    @Parcelize
+    data class Connect(val ports: List<WorldPort>) : WorldEdit
+
+    @Parcelize
+    data class Disconnect(val connectionId: String) : WorldEdit
+
+    @Parcelize
+    data class MoveModule(val moduleId: Long, val x: Int, val y: Int) : WorldEdit
+}
 
 @Parcelize
 data class WorldAction(val id: String) : Parcelable
@@ -61,15 +84,14 @@ data class WorldAction(val id: String) : Parcelable
 interface IWorldController {
     val snapshot: StateFlow<WorldSnapshot?>
     suspend fun transact(
-        worldId: String,
         moduleId: Long,
         request: Parcelable,
         attachment: ParcelFileDescriptor? = null,
     ): ParcelFileDescriptor
-    suspend fun add(worldId: String, kind: ModuleKind, x: Int, y: Int)
-    suspend fun move(worldId: String, id: Long, x: Int, y: Int)
-    suspend fun remove(worldId: String, id: Long)
-    suspend fun wire(worldId: String, from: WorldPort, to: WorldPort)
-    suspend fun unwire(worldId: String, id: Long)
-    suspend fun action(worldId: String, moduleId: Long, action: WorldAction, argument: String = "", value: String = "")
+    suspend fun add(kind: ModuleKind, x: Int, y: Int)
+    suspend fun move(id: Long, x: Int, y: Int)
+    suspend fun remove(id: Long)
+    suspend fun connect(ports: List<WorldPort>)
+    suspend fun disconnect(connectionId: String)
+    suspend fun action(moduleId: Long, action: WorldAction, argument: String = "", value: String = "")
 }

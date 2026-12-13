@@ -3,12 +3,12 @@ package io.github.bszapp.wifitoolbox.ui.world.modules.capture
 import android.content.Context
 import android.net.Uri
 import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationChannel
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationDetailPage
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationPage
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationQuery
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationRecord
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationWindow
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationChannel
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationDetailPage
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationPage
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationQuery
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationRecord
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationWindow
 import io.github.bszapp.wifitoolbox.contract.world.IWorldController
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.CaptureReadDetail
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.CaptureReadRecords
@@ -27,7 +27,6 @@ internal class CaptureRepository(
     private val controller: IWorldController,
 ) {
     private data class DetailOwner(
-        val world: String,
         val module: Long,
         val session: Long,
         val record: MonitorCommunicationRecord,
@@ -35,26 +34,24 @@ internal class CaptureRepository(
     )
 
     private val applicationContext = context.applicationContext
-    private val indexes = ConcurrentHashMap<Pair<String, Long>, CaptureCommunicationIndex>()
+    private val indexes = ConcurrentHashMap<Long, CaptureCommunicationIndex>()
     private val owners = ConcurrentHashMap<String, DetailOwner>()
     private val details = MonitorCommunicationDetailCache(applicationContext, "world-capture-details")
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     suspend fun window(
-        world: String,
         module: Long,
         query: MonitorCommunicationQuery,
         first: Int,
         last: Int,
     ): MonitorCommunicationWindow = withContext(Dispatchers.IO) {
         pruneIndexes()
-        indexes.computeIfAbsent(world to module) {
-            CaptureCommunicationIndex(applicationContext, controller, world, module)
+        indexes.computeIfAbsent(module) {
+            CaptureCommunicationIndex(applicationContext, controller, module)
         }.window(query, first, last)
     }
 
     suspend fun prepare(
-        world: String,
         module: Long,
         session: Long,
         record: MonitorCommunicationRecord,
@@ -63,28 +60,27 @@ internal class CaptureRepository(
         details.prepare(
             session,
             record.id,
-            valid = { owns(world, module) },
+            valid = { owns(module) },
             read = { id, cursor, channel ->
                 runBlocking {
-                    readDetail(world, module, session, record.bssid, record.deviceMac, id, cursor, channel)
+                    readDetail(module, session, record.bssid, record.deviceMac, id, cursor, channel)
                 }
             },
             progress = progress,
         ).also { token ->
-            owners[token] = DetailOwner(world, module, session, record)
-            indexes[world to module]?.markViewed(session, record.id)
+            owners[token] = DetailOwner(module, session, record)
+            indexes[module]?.markViewed(session, record.id)
         }
     }
 
     suspend fun refresh(token: String): Boolean = withContext(Dispatchers.IO) {
         val owner = owners[token] ?: return@withContext false
-        if (!owns(owner.world, owner.module)) return@withContext false
+        if (!owns(owner.module)) return@withContext false
         val ids = listOfNotNull(owner.record.id.toLongOrNull(), owner.record.tcpStreamId.toLongOrNull()).distinct()
         if (ids.isEmpty()) return@withContext false
         val ranges = LongArray(ids.size * 2) { ids[it / 2] }
         val page = PagedDataTransport.decode(
             controller.transact(
-                owner.world,
                 owner.module,
                 CaptureReadRecords(owner.session, ranges, ""),
             ),
@@ -95,7 +91,7 @@ internal class CaptureRepository(
         if (versions == owner.versions || versions.isEmpty()) return@withContext false
         details.refresh(setOf(owner.record.id), token) { bssid, mac, id, offset, channel ->
             runBlocking {
-                readDetail(owner.world, owner.module, owner.session, bssid, mac, id, offset, channel)
+                readDetail(owner.module, owner.session, bssid, mac, id, offset, channel)
             }
         }
         owner.versions = versions
@@ -118,13 +114,12 @@ internal class CaptureRepository(
         cleanupScope.launch { details.release(token) }
     }
 
-    private fun owns(world: String, module: Long): Boolean {
+    private fun owns(module: Long): Boolean {
         val state = controller.snapshot.value ?: return false
-        return state.worldId == world && state.modules.any { it.id == module }
+        return state.modules.any { it.id == module }
     }
 
     private suspend fun readDetail(
-        world: String,
         module: Long,
         session: Long,
         bssid: String,
@@ -134,7 +129,6 @@ internal class CaptureRepository(
         channel: MonitorCommunicationChannel,
     ): MonitorCommunicationDetailPage = PagedDataTransport.decode(
         controller.transact(
-            world,
             module,
             CaptureReadDetail(session, bssid, mac, record, cursor, channel.name),
         ),
@@ -143,7 +137,7 @@ internal class CaptureRepository(
 
     private suspend fun pruneIndexes() {
         val state = controller.snapshot.value
-        val valid = state?.modules?.mapTo(hashSetOf()) { state.worldId to it.id }.orEmpty()
+        val valid = state?.modules?.mapTo(hashSetOf()) { it.id }.orEmpty()
         for ((key, index) in indexes) {
             if (key !in valid && indexes.remove(key, index)) index.close()
         }

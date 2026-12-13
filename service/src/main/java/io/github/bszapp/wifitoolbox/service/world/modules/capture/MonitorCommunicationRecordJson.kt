@@ -1,6 +1,6 @@
 package io.github.bszapp.wifitoolbox.service.world.modules.capture
 
-import io.github.bszapp.wifitoolbox.contract.wifilist.*
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.*
 import org.json.JSONObject
 
 internal fun monitorCommunicationRecord(value: JSONObject) = MonitorCommunicationRecord(

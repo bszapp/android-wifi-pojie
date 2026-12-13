@@ -8,22 +8,13 @@ import android.os.Binder
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
-import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.RemoteCallbackList
-import android.os.SystemClock
 import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.startup.StartupInfo
-import io.github.bszapp.wifitoolbox.contract.wifilist.SavedWifiList
-import io.github.bszapp.wifitoolbox.contract.wifilist.WifiParcelTransport
-import io.github.bszapp.wifitoolbox.contract.wifilist.WifiModeState
-import io.github.bszapp.wifitoolbox.contract.wifilist.WifiState
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationRange
 import java.lang.reflect.InvocationTargetException
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 统一处理 App 与 service 之间的通信：调用方校验、Provider 投递 Binder、callback 预留通道。
@@ -33,12 +24,7 @@ class ServiceCommunication(
     private val startupInfoProvider: () -> StartupInfo,
     private val serviceBinderProvider: () -> IBinder,
 ) {
-    private val clientStates = ConcurrentHashMap<IBinder, ClientDeliveryState>()
-    private val callbacks = object : RemoteCallbackList<IMainServiceCallback>() {
-        override fun onCallbackDied(callback: IMainServiceCallback) {
-            clientStates.remove(callback.asBinder())
-        }
-    }
+    private val callbacks = RemoteCallbackList<IMainServiceCallback>()
     private val serviceLogCallbacks = RemoteCallbackList<IServiceLogCallback>()
     private val terminalManagerCallbacks = RemoteCallbackList<ITerminalManagerCallback>()
     private val logRangeLock = Any()
@@ -47,13 +33,6 @@ class ServiceCommunication(
     private val terminalLogRangeLock = Any()
     private val pendingTerminalLogRanges = mutableMapOf<Long, TerminalLogRangeSnapshot>()
     private val terminalLogDeliveryScheduled = AtomicBoolean(false)
-    private val monitorRecordedBytesLock = Any()
-    private var pendingMonitorRecordedBytes: Pair<Long, Long>? = null
-    private val monitorRecordedBytesDeliveryScheduled = AtomicBoolean(false)
-    private val communicationRangeLock = Any()
-    private var pendingCommunicationRange: MonitorCommunicationRange? = null
-    private val pendingCommunicationIds = linkedSetOf<Long>()
-    private val communicationDeliveryScheduled = AtomicBoolean(false)
     private val callbackBroadcastLock = Any()
     private val deliveryExecutor = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "wifi-ipc-delivery").apply { isDaemon = true }
@@ -63,7 +42,6 @@ class ServiceCommunication(
     private val terminalCallbackDeliveryExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "wifi-terminal-ipc-delivery").apply { isDaemon = true }
     }
-    private val snapshotGeneration = AtomicLong(0L)
     private val publisherLock = Any()
     private val sdk = Build.VERSION.SDK_INT
 
@@ -97,7 +75,6 @@ class ServiceCommunication(
 
     fun registerCallback(callback: IMainServiceCallback) {
         callFromApp {
-            clientStates.putIfAbsent(callback.asBinder(), ClientDeliveryState())
             callbacks.register(callback)
             Unit
         }
@@ -106,7 +83,6 @@ class ServiceCommunication(
     fun unregisterCallback(callback: IMainServiceCallback) {
         callFromApp {
             callbacks.unregister(callback)
-            clientStates.remove(callback.asBinder())
             Unit
         }
     }
@@ -296,365 +272,6 @@ class ServiceCommunication(
                 if (hasPendingRange) scheduleLogDelivery()
             }
         }
-    }
-
-    fun broadcastWifiState(state: WifiState) {
-        forEachCallback { callback -> pushWifiState(callback, state) }
-    }
-
-    fun broadcastSavedWifiList(value: SavedWifiList) {
-        forEachCallback { callback -> pushSavedWifiList(callback, value) }
-    }
-
-    fun broadcastWifiModeState(value: WifiModeState) {
-        forEachCallback { callback -> pushWifiModeState(callback, value) }
-    }
-
-    fun broadcastMonitorRecordedBytes(sessionGeneration: Long, recordedBytes: Long) {
-        synchronized(monitorRecordedBytesLock) {
-            pendingMonitorRecordedBytes = sessionGeneration to recordedBytes
-        }
-        scheduleMonitorRecordedBytesDelivery()
-    }
-
-    fun pushMonitorCommunicationChanged(callback: IMainServiceCallback, range: MonitorCommunicationRange, updatedIds: LongArray = longArrayOf()) {
-        require(updatedIds.size <= 100)
-        runCatching { callback.onMonitorCommunicationChanged(range.sessionGeneration, range.oldestAvailableId, range.latestId, updatedIds) }
-            .onFailure { Log.w(TAG, "推送抓包记录范围失败：${it.message}", it) }
-    }
-
-    fun broadcastMonitorCommunicationChanged(range: MonitorCommunicationRange, updatedIds: LongArray) {
-        synchronized(communicationRangeLock) {
-            val previous = pendingCommunicationRange
-            if (previous != null && previous.sessionGeneration > range.sessionGeneration) return
-            if (previous?.sessionGeneration != range.sessionGeneration) pendingCommunicationIds.clear()
-            pendingCommunicationRange = range
-            pendingCommunicationIds.addAll(updatedIds.toList())
-        }
-        scheduleCommunicationDelivery()
-    }
-
-    private fun scheduleCommunicationDelivery() {
-        if (!communicationDeliveryScheduled.compareAndSet(false, true)) return
-        deliveryExecutor.execute {
-            try {
-                while (true) {
-                    val pending = synchronized(communicationRangeLock) {
-                        val range = pendingCommunicationRange ?: return@synchronized null
-                        val ids = pendingCommunicationIds.take(100).toLongArray()
-                        ids.forEach(pendingCommunicationIds::remove)
-                        if (pendingCommunicationIds.isEmpty()) pendingCommunicationRange = null
-                        range to ids
-                    } ?: break
-                    forEachCallback { pushMonitorCommunicationChanged(it, pending.first, pending.second) }
-                }
-            } finally {
-                communicationDeliveryScheduled.set(false)
-                if (synchronized(communicationRangeLock) { pendingCommunicationRange != null }) scheduleCommunicationDelivery()
-            }
-        }
-    }
-
-    private fun scheduleMonitorRecordedBytesDelivery() {
-        if (!monitorRecordedBytesDeliveryScheduled.compareAndSet(false, true)) return
-        deliveryExecutor.execute {
-            try {
-                while (true) {
-                    val recordedBytes = synchronized(monitorRecordedBytesLock) {
-                        pendingMonitorRecordedBytes.also { pendingMonitorRecordedBytes = null }
-                    } ?: break
-                    forEachCallback { callback ->
-                        runCatching { callback.onMonitorRecordedBytesChanged(recordedBytes.first, recordedBytes.second) }
-                            .onFailure {
-                                Log.w(TAG, "推送监听模式录制大小失败：${it.message}", it)
-                            }
-                    }
-                }
-            } finally {
-                monitorRecordedBytesDeliveryScheduled.set(false)
-                val hasPending = synchronized(monitorRecordedBytesLock) {
-                    pendingMonitorRecordedBytes != null
-                }
-                if (hasPending) scheduleMonitorRecordedBytesDelivery()
-            }
-        }
-    }
-
-    fun broadcastMonitorPcapExported(
-        requestId: String,
-        path: String,
-        fileName: String,
-    ) {
-        forEachCallback { callback ->
-            runCatching {
-                callback.onMonitorPcapExported(requestId, path, fileName)
-            }.onFailure {
-                Log.w(TAG, "推送监听模式 PCAP 导出结果失败：${it.message}", it)
-            }
-        }
-    }
-
-    fun pushWifiState(callback: IMainServiceCallback, state: WifiState) {
-        val client = clientStates[callback.asBinder()] ?: return
-        enqueueSnapshot(
-            callback = callback,
-            client = client,
-            delivery = client.wifiState,
-            value = state,
-            label = "WifiState",
-            encode = WifiParcelTransport::encodeWifiState,
-            notify = IMainServiceCallback::onWifiStateChanged,
-        )
-    }
-
-    fun pushSavedWifiList(callback: IMainServiceCallback, value: SavedWifiList) {
-        val client = clientStates[callback.asBinder()] ?: return
-        enqueueSnapshot(
-            callback = callback,
-            client = client,
-            delivery = client.savedWifiList,
-            value = value,
-            label = "SavedWifiList",
-            encode = WifiParcelTransport::encodeSavedWifiList,
-            notify = IMainServiceCallback::onSavedWifiListChanged,
-        )
-    }
-
-    fun pushWifiModeState(
-        callback: IMainServiceCallback,
-        value: WifiModeState,
-    ) {
-        val client = clientStates[callback.asBinder()] ?: return
-        enqueueSnapshot(
-            callback = callback,
-            client = client,
-            delivery = client.wifiModeState,
-            value = value,
-            label = "Wi-Fi 信息源状态",
-            encode = WifiParcelTransport::encodeWifiModeState,
-            notify = IMainServiceCallback::onWifiModeStateChanged,
-        )
-    }
-
-    fun getWifiStateChunk(
-        callback: IMainServiceCallback,
-        generation: Long,
-        chunkIndex: Int,
-    ): ParcelFileDescriptor = getSnapshotChunk(
-        callback = callback,
-        generation = generation,
-        chunkIndex = chunkIndex,
-        delivery = { it.wifiState },
-    )
-
-    fun getSavedWifiListChunk(
-        callback: IMainServiceCallback,
-        generation: Long,
-        chunkIndex: Int,
-    ): ParcelFileDescriptor = getSnapshotChunk(
-        callback = callback,
-        generation = generation,
-        chunkIndex = chunkIndex,
-        delivery = { it.savedWifiList },
-    )
-
-    fun getWifiModeStateChunk(
-        callback: IMainServiceCallback,
-        generation: Long,
-        chunkIndex: Int,
-    ): ParcelFileDescriptor = getSnapshotChunk(
-        callback = callback,
-        generation = generation,
-        chunkIndex = chunkIndex,
-        delivery = { it.wifiModeState },
-    )
-
-    fun acknowledgeWifiState(callback: IMainServiceCallback, generation: Long) =
-        acknowledgeSnapshot(
-            callback = callback,
-            generation = generation,
-            delivery = { it.wifiState },
-            label = "WifiState",
-            encode = WifiParcelTransport::encodeWifiState,
-            notify = IMainServiceCallback::onWifiStateChanged,
-        )
-
-    fun acknowledgeSavedWifiList(callback: IMainServiceCallback, generation: Long) =
-        acknowledgeSnapshot(
-            callback = callback,
-            generation = generation,
-            delivery = { it.savedWifiList },
-            label = "SavedWifiList",
-            encode = WifiParcelTransport::encodeSavedWifiList,
-            notify = IMainServiceCallback::onSavedWifiListChanged,
-        )
-
-    fun acknowledgeWifiModeState(
-        callback: IMainServiceCallback,
-        generation: Long,
-    ) = acknowledgeSnapshot(
-        callback = callback,
-        generation = generation,
-        delivery = { it.wifiModeState },
-        label = "Wi-Fi 信息源状态",
-        encode = WifiParcelTransport::encodeWifiModeState,
-        notify = IMainServiceCallback::onWifiModeStateChanged,
-    )
-
-    private fun <T> enqueueSnapshot(
-        callback: IMainServiceCallback,
-        client: ClientDeliveryState,
-        delivery: SnapshotDelivery<T>,
-        value: T,
-        label: String,
-        encode: (T) -> WifiParcelTransport.EncodedSnapshot,
-        notify: (IMainServiceCallback, Long, Int, Int) -> Unit,
-    ) {
-        val shouldEncode = synchronized(delivery) {
-            if (delivery.encoding || delivery.inFlight != null) {
-                delivery.pendingLatest = value
-                delivery.diagnosticMerged++
-                false
-            } else {
-                delivery.encoding = true
-                delivery.diagnosticEncodingAt = SystemClock.elapsedRealtime()
-                true
-            }
-        }
-        logModeDelivery(label, delivery, "enqueue", "shouldEncode=$shouldEncode")
-        if (shouldEncode) {
-            encodeAndNotify(callback, client, delivery, value, label, encode, notify)
-        }
-    }
-
-    private fun <T> encodeAndNotify(
-        callback: IMainServiceCallback,
-        client: ClientDeliveryState,
-        delivery: SnapshotDelivery<T>,
-        value: T,
-        label: String,
-        encode: (T) -> WifiParcelTransport.EncodedSnapshot,
-        notify: (IMainServiceCallback, Long, Int, Int) -> Unit,
-    ) {
-        val queuedAt = SystemClock.elapsedRealtime()
-        deliveryExecutor.execute {
-            val started = SystemClock.elapsedRealtime()
-            logModeDelivery(label, delivery, "encodeBegin", "queueWaitMs=${started - queuedAt}", started - queuedAt >= 1000L)
-            val snapshot = runCatching { encode(value) }
-                .getOrElse { error ->
-                    Log.w(TAG, "编码 $label 快照失败：${error.message}", error)
-                    val next = synchronized(delivery) {
-                        delivery.encoding = false
-                        delivery.pendingLatest.also { delivery.pendingLatest = null }
-                    }
-                    broadcastServiceError("Service.Communication", "编码 $label", error)
-                    if (next != null) enqueueSnapshot(callback, client, delivery, next, label, encode, notify)
-                    return@execute
-                }
-            val generation = snapshotGeneration.incrementAndGet()
-            val shouldNotify = synchronized(delivery) {
-                if (clientStates[callback.asBinder()] !== client) {
-                    delivery.encoding = false
-                    false
-                } else {
-                    check(delivery.inFlight == null) { "$label 已存在未确认快照" }
-                    delivery.inFlight = InFlightSnapshot(generation, snapshot)
-                    delivery.encoding = false
-                    true
-                }
-            }
-            if (!shouldNotify) return@execute
-
-            logModeDelivery(label, delivery, "notify", "generation=$generation chunks=${snapshot.chunkCount} " +
-                "bytes=${snapshot.totalBytes} encodeMs=${SystemClock.elapsedRealtime() - started}",
-                SystemClock.elapsedRealtime() - started >= 1000L)
-            runCatching {
-                notify(callback, generation, snapshot.chunkCount, snapshot.totalBytes)
-            }.onFailure { error ->
-                Log.w(TAG, "通知 $label 快照失败：${error.message}", error)
-                failSnapshotDelivery(callback, client)
-            }
-        }
-    }
-
-    private fun getSnapshotChunk(
-        callback: IMainServiceCallback,
-        generation: Long,
-        chunkIndex: Int,
-        delivery: (ClientDeliveryState) -> SnapshotDelivery<*>,
-    ): ParcelFileDescriptor = callFromApp {
-        val client = clientStates[callback.asBinder()]
-            ?: throw IllegalStateException("Wi-Fi 数据回调未注册")
-        val snapshotDelivery = delivery(client)
-        val inFlight = synchronized(snapshotDelivery) {
-            snapshotDelivery.inFlight
-                ?: throw IllegalStateException("Wi-Fi 数据快照不存在")
-        }
-        require(inFlight.generation == generation) {
-            "Wi-Fi 数据快照 generation 已过期：$generation != ${inFlight.generation}"
-        }
-        inFlight.snapshot.openChunk(generation, chunkIndex)
-    }
-
-    private fun <T> acknowledgeSnapshot(
-        callback: IMainServiceCallback,
-        generation: Long,
-        delivery: (ClientDeliveryState) -> SnapshotDelivery<T>,
-        label: String,
-        encode: (T) -> WifiParcelTransport.EncodedSnapshot,
-        notify: (IMainServiceCallback, Long, Int, Int) -> Unit,
-    ) = callFromApp {
-        val client = clientStates[callback.asBinder()] ?: return@callFromApp
-        val snapshotDelivery = delivery(client)
-        var acknowledged = false
-        var flightAge = -1L
-        val next = synchronized(snapshotDelivery) {
-            val inFlight = snapshotDelivery.inFlight ?: return@synchronized null
-            if (inFlight.generation != generation) return@synchronized null
-            acknowledged = true
-            flightAge = SystemClock.elapsedRealtime() - inFlight.diagnosticCreatedAt
-            snapshotDelivery.diagnosticAcknowledged++
-            snapshotDelivery.inFlight = null
-            snapshotDelivery.pendingLatest.also { pending ->
-                snapshotDelivery.pendingLatest = null
-                snapshotDelivery.encoding = pending != null
-                if (pending != null) snapshotDelivery.diagnosticEncodingAt = SystemClock.elapsedRealtime()
-            }
-        }
-        logModeDelivery(label, snapshotDelivery, "ack", "generation=$generation accepted=$acknowledged flightAgeMs=$flightAge",
-            !acknowledged || flightAge >= 1000L)
-        if (next != null) {
-            encodeAndNotify(callback, client, snapshotDelivery, next, label, encode, notify)
-        }
-    }
-
-    private fun <T> logModeDelivery(
-        label: String,
-        delivery: SnapshotDelivery<T>,
-        event: String,
-        details: String,
-        force: Boolean = false,
-    ) {
-        if (label != "Wi-Fi 信息源状态") return
-        synchronized(delivery) {
-            val now = SystemClock.elapsedRealtime()
-            if (!force && now - delivery.diagnosticLoggedAt < 1000L) return
-            delivery.diagnosticLoggedAt = now
-            val flight = delivery.inFlight
-            Log.d(TAG, "[MonitorDiagnostic] delivery event=$event $details encoding=${delivery.encoding} " +
-                "encodingAgeMs=${if (delivery.encoding) now - delivery.diagnosticEncodingAt else -1L} " +
-                "inFlight=${flight?.generation} inFlightAgeMs=${flight?.let { now - it.diagnosticCreatedAt } ?: -1L} " +
-                "pendingLatest=${delivery.pendingLatest != null} merged=${delivery.diagnosticMerged} " +
-                "acknowledged=${delivery.diagnosticAcknowledged}")
-        }
-    }
-
-    private fun failSnapshotDelivery(
-        callback: IMainServiceCallback,
-        client: ClientDeliveryState,
-    ) {
-        callbacks.unregister(callback)
-        clientStates.remove(callback.asBinder(), client)
     }
 
     fun broadcastServiceError(
@@ -968,28 +585,6 @@ class ServiceCommunication(
         0, 1000 -> "android"
         else -> "com.android.shell"
     }
-
-    private class ClientDeliveryState {
-        val wifiState = SnapshotDelivery<WifiState>()
-        val savedWifiList = SnapshotDelivery<SavedWifiList>()
-        val wifiModeState = SnapshotDelivery<WifiModeState>()
-    }
-
-    private class SnapshotDelivery<T> {
-        var encoding: Boolean = false
-        var inFlight: InFlightSnapshot? = null
-        var pendingLatest: T? = null
-        var diagnosticLoggedAt = 0L
-        var diagnosticEncodingAt = 0L
-        var diagnosticMerged = 0L
-        var diagnosticAcknowledged = 0L
-    }
-
-    private data class InFlightSnapshot(
-        val generation: Long,
-        val snapshot: WifiParcelTransport.EncodedSnapshot,
-        val diagnosticCreatedAt: Long = SystemClock.elapsedRealtime(),
-    )
 
     companion object {
         private const val TAG = "ServiceCommunication"

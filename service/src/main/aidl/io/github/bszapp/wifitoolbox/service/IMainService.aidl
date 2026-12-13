@@ -38,30 +38,6 @@ interface IMainService {
     void registerServiceLogCallback(IServiceLogCallback cb);
     void unregisterServiceLogCallback(IServiceLogCallback cb);
 
-    void refreshSavedWifiNetworks();
-    int saveWifiNetwork(String ssid, String password);
-    boolean startWifiScan();
-    void setWifiMode(int source);//TODO:为什么传这么多信息，服务不知道吗？下同
-    void setWifiListDataSource(int source);
-    void setMonitorCapture(boolean enabled, int frequencyMhz, boolean hopping);
-    void clearMonitorCapture(boolean handshakesOnly);
-    void interruptWifiModeSwitch(long operationId);
-    void interruptMonitorClear(long operationId);
-    void enterMonitorMode(String command);
-    ParcelFileDescriptor getMonitorChanges(long sessionGeneration, long afterRevision);
-    ParcelFileDescriptor getMonitorCommunicationRange();
-    // ranges 为闭区间的起止 ID 对；去重后最多请求 100 条记录。
-    ParcelFileDescriptor getMonitorCommunicationRecords(long sessionGeneration, in long[] ranges, String keyword);
-    ParcelFileDescriptor searchMonitorCommunications(long sessionGeneration, String keyword, long afterId, long throughId);
-    ParcelFileDescriptor getMonitorCommunicationDetail(long sessionGeneration, String bssid, String deviceMac, String recordId, long cursor, String channel);
-    void exportMonitorPcap(String requestId, String mode, String bssid, String deviceMac, in String[] subtypeIds);
-    void exportMonitorHandshakePcap(String requestId, String bssid, String deviceMac, String handshakeId);
-    void exportMonitorDisconnectionPcap(String requestId, String bssid, String deviceMac, String disconnectionId);
-    oneway void releaseMonitorPcapExport(String path);
-
-    //TODO:不指定id就stop？
-    //TODO:这啥，有用吗
-
     long[] getAliveTerminalIds();
     long getAliveTerminalGeneration();
     //TODO:Count？不应该只有日志id的范围吗
@@ -96,13 +72,6 @@ interface IMainService {
     void compileHashcatKernels(String programHash, in ParcelFileDescriptor program);
     long deleteHashcat(String taskId);
 
-    ParcelFileDescriptor getWifiStateChunk(IMainServiceCallback cb, long generation, int chunkIndex);
-    ParcelFileDescriptor getSavedWifiListChunk(IMainServiceCallback cb, long generation, int chunkIndex);
-    ParcelFileDescriptor getWifiModeStateChunk(IMainServiceCallback cb, long generation, int chunkIndex);
-    oneway void acknowledgeWifiState(IMainServiceCallback cb, long generation);
-    oneway void acknowledgeSavedWifiList(IMainServiceCallback cb, long generation);
-    oneway void acknowledgeWifiModeState(IMainServiceCallback cb, long generation);
-
     void shutdown();
     void registerCallback(IMainServiceCallback cb);
     void unregisterCallback(IMainServiceCallback cb);
@@ -113,11 +82,9 @@ interface IMainService {
     int[] getRearCameraConfiguration();
     void startCameraPreview(String sessionId, in Surface preview, in Surface analysis, ICameraPreviewCallback callback);
     void stopCameraPreview(String sessionId);
-    void toggleSmartInterfaces();
-    void setMonitorFrequency(int frequencyMhz, boolean hopping);
-    @nullable ParcelFileDescriptor getWorldSnapshot(String knownWorld, long revision);
-    void editWorld(String world, int operation, long first, int firstPort, long second, int secondPort);
-    void worldAction(String world, long module, int action, String argument, String value);
-    ParcelFileDescriptor transactWorldModule(String world, long module,
+    @nullable ParcelFileDescriptor getWorldSnapshot(long revision);
+    void editWorld(in ParcelFileDescriptor edit);
+    void worldAction(long module, int action, String argument, String value);
+    ParcelFileDescriptor transactWorldModule(long module,
         in ParcelFileDescriptor request, in @nullable ParcelFileDescriptor attachment);
 }

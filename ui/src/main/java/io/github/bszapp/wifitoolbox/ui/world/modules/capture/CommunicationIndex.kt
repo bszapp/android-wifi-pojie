@@ -2,10 +2,10 @@ package io.github.bszapp.wifitoolbox.ui.world.modules.capture
 
 import android.content.Context
 import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationPage
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationQuery
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationSearchPage
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorCommunicationWindow
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationPage
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationQuery
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationSearchPage
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationWindow
 import io.github.bszapp.wifitoolbox.contract.world.IWorldController
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.CaptureReadRecords
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.CaptureReadUpdates
@@ -20,7 +20,6 @@ import kotlinx.coroutines.sync.withLock
 internal class CaptureCommunicationIndex(
     context: Context,
     private val controller: IWorldController,
-    private val world: String,
     private val module: Long,
 ) {
     private val index = MonitorCommunicationIndex(
@@ -41,7 +40,7 @@ internal class CaptureCommunicationIndex(
     ): MonitorCommunicationWindow = lock.withLock {
         check(!closed) { "监听模块已移除" }
         val update = PagedDataTransport.decode(
-            controller.transact(world, module, CaptureReadUpdates(cursor)),
+            controller.transact(module, CaptureReadUpdates(cursor)),
             WorldRecordUpdates::class.java,
         )
         if (session != update.range.sessionGeneration || update.reset) {
@@ -56,7 +55,6 @@ internal class CaptureCommunicationIndex(
             val request = index.request() ?: break
             val page = PagedDataTransport.decode(
                 controller.transact(
-                    world,
                     module,
                     CaptureReadRecords(session, request.ranges(), request.keyword),
                 ),
@@ -69,7 +67,6 @@ internal class CaptureCommunicationIndex(
             val request = index.searchRequest() ?: break
             val page = PagedDataTransport.decode(
                 controller.transact(
-                    world,
                     module,
                     CaptureSearchRecords(session, request.keyword, request.after, request.through),
                 ),

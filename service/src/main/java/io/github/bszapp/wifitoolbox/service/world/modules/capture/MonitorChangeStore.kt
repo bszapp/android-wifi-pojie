@@ -1,9 +1,7 @@
 package io.github.bszapp.wifitoolbox.service.world.modules.capture
 
 import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChange
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChangesPage
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorModeStatistics
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.*
 import java.util.TreeMap
 
 /** 由 MonitorModeController 的锁保护。每个实体只留最新版本；补拉游标沿版本前进。 */

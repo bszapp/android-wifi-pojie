@@ -26,7 +26,6 @@ internal data class ManagedConnectRequest(
     val ssid: String,
     val credential: String = "",
     val savedNetworkId: Int = -1,
-    val replaceExisting: Boolean = false,
     val localMac: String? = null,
     val deviceName: String? = null,
     val timeoutMillis: Long,
@@ -93,11 +92,6 @@ internal interface ManagedEventSink {
     fun userLog(text: String, time: Long = System.currentTimeMillis())
     fun connectionState(value: ManagedConnectionState) = Unit
     fun wpsProgress(value: WpsHandshakeProgress) = Unit
-}
-
-internal interface ManagedConnectionFeedbackSink {
-    fun userLog(text: String, time: Long = System.currentTimeMillis())
-    fun state(value: ManagedConnectionState)
 }
 
 internal enum class ManagedConnectionStateType {

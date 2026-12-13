@@ -11,17 +11,30 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.Netw
 import io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerModule
 import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.SecurityAuditModule
 import io.github.bszapp.wifitoolbox.contract.settings.SettingItem
-import io.github.bszapp.wifitoolbox.contract.world.WorldSplitterKind
-import io.github.bszapp.wifitoolbox.contract.world.WorldSplitterRecipes
+import android.os.Parcelable
+import kotlinx.parcelize.Parcelize
+
+enum class WorldModulePortDirection { INPUT, OUTPUT }
+
+@Parcelize
+data class WorldModulePort(
+    val id: String,
+    val direction: WorldModulePortDirection,
+) : Parcelable
 
 interface WorldModuleContract {
     val kind: ModuleKind
     val recipes: List<WorldRecipe>
-    val inputCount: Int
-    val outputCount: Int
+    val ports: List<WorldModulePort>
     val actions: Set<WorldAction>
     fun settings(): List<SettingItem> = emptyList()
 }
+
+val WorldModuleContract.inputPorts: List<WorldModulePort>
+    get() = ports.filter { it.direction == WorldModulePortDirection.INPUT }
+
+val WorldModuleContract.outputPorts: List<WorldModulePort>
+    get() = ports.filter { it.direction == WorldModulePortDirection.OUTPUT }
 
 val worldModuleContracts: List<WorldModuleContract> = listOf(
     AndroidNetworkModule,
@@ -33,16 +46,19 @@ val worldModuleContracts: List<WorldModuleContract> = listOf(
     CaptureModule,
 )
 
-val worldModuleKinds: List<ModuleKind> = worldModuleContracts.map(WorldModuleContract::kind).toMutableList().apply {
-    add(3, WorldSplitterKind)
-}
-val worldRecipes: List<WorldRecipe> = worldModuleContracts.flatMap(WorldModuleContract::recipes) + WorldSplitterRecipes
+val worldModuleKinds: List<ModuleKind> = worldModuleContracts.map(WorldModuleContract::kind)
+val worldRecipes: List<WorldRecipe> = worldModuleContracts.flatMap(WorldModuleContract::recipes)
 val worldActions: List<WorldAction> = worldModuleContracts.flatMap { it.actions }.distinctBy(WorldAction::id)
 
 private val validateWorldModuleContracts = run {
     require(worldModuleKinds.distinctBy(ModuleKind::id).size == worldModuleKinds.size) { "模块ID重复" }
     require(worldRecipes.distinctBy(WorldRecipe::id).size == worldRecipes.size) { "配方ID重复" }
     require(worldActions.distinctBy(WorldAction::id).size == worldActions.size) { "操作ID重复" }
+    worldModuleContracts.forEach { contract ->
+        require(contract.ports.distinctBy(WorldModulePort::id).size == contract.ports.size) {
+            "模块端口ID重复：${contract.kind.id}"
+        }
+    }
     true
 }
 

@@ -9,32 +9,35 @@ enum class ModuleStatus(val label: String) {
 }
 
 @Parcelize
-data class WorldRecipe(
-    val id: String,
-    val kind: ModuleKind,
-    val primary: FlowType? = null,
+data class WorldFlowRequirement(
+    val type: FlowType,
+    val minimum: Int = 1,
     val maximum: Int = 1,
-    val extra: FlowType? = null,
-    val extraMinimum: Int = 1,
-    val extraMaximum: Int = 1,
-    val output: FlowType? = null,
-    val interfaceMode: Int? = null,
 ) : Parcelable {
-
-    fun acceptsIngredients(counts: Map<FlowType, Int>, mode: Int?): Boolean {
-        if (counts.isNotEmpty() && interfaceMode != null && mode != interfaceMode) return false
-        return counts.all { (type, count) ->
-            (type == primary && count <= maximum) || (type == extra && count <= extraMaximum)
-        }
-    }
-
-    fun matches(counts: Map<FlowType, Int>, mode: Int?): Boolean {
-        if (!acceptsIngredients(counts, mode)) return false
-        if (primary == null) return counts.isEmpty()
-        return (counts[primary] ?: 0) in 1..maximum &&
-            (extra == null || (counts[extra] ?: 0) in extraMinimum..extraMaximum)
+    init {
+        require(minimum >= 0) { "最小流数量不能小于0" }
+        require(maximum >= minimum) { "最大流数量不能小于最小流数量" }
     }
 }
 
+@Parcelize
+data class WorldRecipe(
+    val id: String,
+    val kind: ModuleKind,
+    val requirements: List<WorldFlowRequirement> = emptyList(),
+    val outputs: List<FlowType> = emptyList(),
+    val interfaceMode: Int? = null,
+) : Parcelable {
+    fun matches(counts: Map<FlowType, Int>, mode: Int?): Boolean {
+        if (interfaceMode != null && mode != interfaceMode) return false
+        return requirements.all { requirement ->
+            (counts[requirement.type] ?: 0) in requirement.minimum..requirement.maximum
+        }
+    }
+
+    val specificity: Int
+        get() = requirements.sumOf { it.minimum } * 100 + requirements.size
+}
+
 val ModuleKind.recipes: List<WorldRecipe>
-    get() = if (this == WorldSplitterKind) WorldSplitterRecipes else worldModuleContract(this).recipes
+    get() = worldModuleContract(this).recipes

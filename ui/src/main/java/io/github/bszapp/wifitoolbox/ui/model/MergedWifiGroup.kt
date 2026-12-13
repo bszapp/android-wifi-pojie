@@ -7,8 +7,8 @@ import android.net.wifi.ScanResult
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorAccessPoint
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorSsidVisibility
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorAccessPoint
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorSsidVisibility
 import io.github.bszapp.wifitoolbox.contract.wifilist.createScanResultCompat
 
 data class MergedWifiGroup(

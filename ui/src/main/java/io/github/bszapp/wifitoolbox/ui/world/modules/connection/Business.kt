@@ -2,7 +2,6 @@ package io.github.bszapp.wifitoolbox.ui.world.modules.connection
 
 import io.github.bszapp.wifitoolbox.contract.wifilist.createScanResultCompat
 import io.github.bszapp.wifitoolbox.contract.wifilist.supportsWps
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorHandshakeTestOutcome
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.ConnectWifiTaskSheet
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.ConnectWifiSheetSubmission
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.ConnectWifiSheetContent
@@ -22,11 +21,8 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPbcTask
 import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPinTaskInput
 import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPinTaskPayload
 import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPinTaskProgress
-import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
 import io.github.bszapp.wifitoolbox.ui.navigation.Route
-import io.github.bszapp.wifitoolbox.ui.model.MonitorHandshakeTestUiState
 import io.github.bszapp.wifitoolbox.ui.model.WpsPinFormState
-import io.github.bszapp.wifitoolbox.ui.widget.wifilist.MonitorDeviceDetailSheet
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.rounded.RocketLaunch
@@ -43,7 +39,6 @@ import io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiDetailSheet
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import io.github.bszapp.wifitoolbox.ui.model.WifiQrNetwork
-import io.github.bszapp.wifitoolbox.ui.widget.wifilist.formatMonitorByteCount
 import androidx.compose.ui.platform.LocalContext
 import io.github.bszapp.wifitoolbox.contract.world.*
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.RunningTaskCard
@@ -57,7 +52,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import io.github.bszapp.wifitoolbox.contract.wifilist.WifiConfigPatch
 import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WorldSavedNetwork
 import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionTaskSlot
 import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsTaskSlot
@@ -148,16 +142,21 @@ internal fun WorldFunctionPanel(
     onScanQr: () -> Unit,
 ) {
     val commands = rememberWorldCommands()
-    val client = remember(controller, world.worldId, module.id) {
-        ConnectionClient(controller, world.worldId, module.id)
+    val client = remember(controller, module.id) {
+        ConnectionClient(controller, module.id)
     }
-    val inputs = world.wires.filter { it.to.moduleId == module.id }
+    val inputs = world.connections.filter { connection ->
+        connection.ports.any { port ->
+            port.moduleId == module.id && port.side == WorldPortSide.LEFT
+        }
+    }
     val hasScan = module.recipe != null
     val canConnect = hasScan && module.recipe == io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionConnectRecipe
     var scan by remember { mutableStateOf<WorldScan?>(null) }
     var managedInputs by remember { mutableStateOf(emptyList<WorldManagedInputState>()) }
     var systemWifiEnabled by remember { mutableStateOf<Boolean?>(null) }
     var scanError by remember { mutableStateOf<String?>(null) }
+    var scanRequested by remember { mutableStateOf(false) }
     val taskPanel = rememberModuleTasks(client, active)
     var form by remember { mutableStateOf<ConnectWifiSheetContent?>(null) }
     var localMac by remember(form) { mutableStateOf("") }
@@ -167,7 +166,6 @@ internal fun WorldFunctionPanel(
     val controls = buildSet {
         if (connectionInputs.isNotEmpty()) {
             add(io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectAction)
-            add(io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectReplaceAction)
             add(io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectSavedAction)
             add(io.github.bszapp.wifitoolbox.contract.world.modules.connection.DisconnectAction)
         }
@@ -179,8 +177,8 @@ internal fun WorldFunctionPanel(
     }
     val canWps = module.kind == io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionKind && module.recipe == io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionConnectRecipe &&
         wpsInputs.isNotEmpty()
-    var selectedConnectionInputId by remember(module.id) { mutableStateOf<Long?>(null) }
-    var selectedWpsInputId by remember(module.id) { mutableStateOf<Long?>(null) }
+    var selectedConnectionInputId by remember(module.id) { mutableStateOf<String?>(null) }
+    var selectedWpsInputId by remember(module.id) { mutableStateOf<String?>(null) }
     val selectedConnectionInput = connectionInputs.firstOrNull { it.inputId == selectedConnectionInputId }
     val selectedWpsInput = wpsInputs.firstOrNull { it.inputId == selectedWpsInputId }
     LaunchedEffect(connectionInputs.map { it.inputId }) {
@@ -196,7 +194,6 @@ internal fun WorldFunctionPanel(
     var showWpsPbcInput by remember { mutableStateOf(false) }
     var pinTarget by remember { mutableStateOf<WorldNetwork?>(null) }
     var manual by remember { mutableStateOf(false) }
-    var replacement by remember { mutableStateOf<WorldConnectionStart?>(null) }
     var dismissedWpsTaskId by remember { mutableStateOf<Long?>(null) }
     var qrNetwork by remember { mutableStateOf<WifiQrNetwork?>(null) }
     LaunchedEffect(active, qr, canConnect) {
@@ -205,10 +202,6 @@ internal fun WorldFunctionPanel(
             consumeQr()
         }
     }
-    var forget by remember { mutableStateOf<WorldSavedNetwork?>(null) }
-    var editSaved by remember { mutableStateOf(false) }
-    var editing by remember { mutableStateOf<WorldSavedNetwork?>(null) }
-    var manageSaved by remember { mutableStateOf(false) }
     var saved by remember { mutableStateOf(emptyList<WorldSavedNetwork>()) }
     var savedError by remember { mutableStateOf<String?>(null) }
     val connectionTask = taskPanel.rows.firstOrNull { it.slot == ConnectionTaskSlot }
@@ -220,14 +213,12 @@ internal fun WorldFunctionPanel(
             catch (failure: Exception) { savedError = failure.message ?: "读取系统网络配置失败" }
         }
     }
-    fun reloadSaved() = commands.run { saved = client.savedNetworks(); manageSaved = true }
-
     suspend fun readRoutedState() {
         scan = client.scan()
         managedInputs = client.managedInputs()
     }
 
-    LaunchedEffect(world.worldId, module.id, inputs, active) {
+    LaunchedEffect(module.id, inputs, active) {
         scanError = null
         if (!active) return@LaunchedEffect
         while (true) {
@@ -247,7 +238,7 @@ internal fun WorldFunctionPanel(
         }
     }
     fun action(command: WorldAction, arg: String = "", value: String = "") = commands.run {
-        controller.action(world.worldId, module.id, command, arg, value)
+        controller.action(module.id, command, arg, value)
         readRoutedState()
     }
     fun changeSystemWifi(enabled: Boolean) = commands.run {
@@ -256,7 +247,7 @@ internal fun WorldFunctionPanel(
         readRoutedState()
     }
     fun wpsOption(command: WorldAction, enabled: Boolean) = commands.runTaskCommand {
-        controller.action(world.worldId, module.id, command, "", enabled.toString())
+        controller.action(module.id, command, "", enabled.toString())
         taskPanel.refresh()
         readRoutedState()
     }
@@ -268,7 +259,6 @@ internal fun WorldFunctionPanel(
         form = null
         pinTarget = null
         showWpsPbcInput = false
-        replacement = null
         try {
             client.start(input)
             taskPanel.refresh()
@@ -320,11 +310,7 @@ internal fun WorldFunctionPanel(
     fun submit(input: WorldConnectionStart) = commands.run {
         val selected = connectionInputs.firstOrNull { it.inputId == input.managedInputId }
             ?: error("请选择可用的MANAGED输入")
-        if (input.action in setOf(io.github.bszapp.wifitoolbox.contract.world.modules.connection.TestConnectionAction, io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectAction) &&
-            client.savedNetworks().any { it.name == input.ssid }) {
-            replacement = input
-            form = null
-        } else start(input)
+        start(input)
     }
     fun submitWps(input: WorldWpsStart) = commands.run { startWps(input) }
     fun networkForm(name: String, password: String = "") = ConnectWifiSheetContent.Network(name,
@@ -375,9 +361,14 @@ internal fun WorldFunctionPanel(
     val refresh: () -> Unit = {
         if (hasScan && !commands.busy) {
             commands.runScan {
-                val failure = client.requestScan()
-                readRoutedState()
-                failure
+                scanRequested = true
+                try {
+                    val failure = client.requestScan()
+                    readRoutedState()
+                    failure
+                } finally {
+                    scanRequested = false
+                }
             }
         }
     }
@@ -385,7 +376,6 @@ internal fun WorldFunctionPanel(
         if (module.kind == io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionKind) {
             WorldToolbarButton(ListToolbarAction.QR, canConnect, onScanQr)
             val options = buildList {
-                add(ListPageMenuOption("saved", "管理系统已保存网络", onSelect = ::reloadSaved))
                 if (canConnect) {
                     add(ListPageMenuOption("manual", "手动连接网络") { manual = true })
                     add(ListPageMenuOption("state", "连接状态") { connectionDetails = true })
@@ -405,7 +395,7 @@ internal fun WorldFunctionPanel(
             }
         }
         WorldToolbarButton(ListToolbarAction.REFRESH, hasScan && !commands.busy && scan?.scanning != true, refresh)
-    }, refreshing = scan?.scanning == true, refresh = refresh,
+    }, refreshing = scanRequested || scan?.scanning == true, refresh = refresh,
         snackbarHostState = commands.snackbarHostState) { modifier, padding ->
         LazyColumn(modifier, contentPadding = padding, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             moduleTaskItems(taskPanel)
@@ -429,7 +419,7 @@ internal fun WorldFunctionPanel(
                     monitorMode = !canConnect || group.ssid.isEmpty(),
                     onDisconnect = {
                         if (groupConnections.size == 1) {
-                            action(io.github.bszapp.wifitoolbox.contract.world.modules.connection.DisconnectAction, value = groupConnections.single().inputId.toString())
+                            action(io.github.bszapp.wifitoolbox.contract.world.modules.connection.DisconnectAction, value = groupConnections.single().inputId)
                         } else {
                             detail = group
                             detailConnectionInfo = true
@@ -446,13 +436,6 @@ internal fun WorldFunctionPanel(
                     },
                     onConnectSaved = if (canConnect && io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectSavedAction in controls) ::savedForm else null,
                     routedPin = true,
-                    onManageConfig = { id ->
-                        saved.firstOrNull { it.id == id }?.let { editing = it; editSaved = true }
-                    },
-                    onUpdateConfig = { id, patch -> commands.run {
-                        client.changeSavedNetwork(id, patch)
-                        saved = client.savedNetworks()
-                    } },
                     allowWpsPin = canWps && io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPinAction in controls &&
                         results.any { it.ssid == group.ssid && it.acceptsPin() },
                     onWpsPin = {
@@ -489,7 +472,7 @@ internal fun WorldFunctionPanel(
                 Card(Modifier.fillMaxWidth()) {
                     BasicComponent(title = input.displayName(), summary = summary,
                         endActions = if (connected) ({
-                            TextButton("断开", { action(io.github.bszapp.wifitoolbox.contract.world.modules.connection.DisconnectAction, value = input.inputId.toString()) })
+                            TextButton("断开", { action(io.github.bszapp.wifitoolbox.contract.world.modules.connection.DisconnectAction, value = input.inputId) })
                         }) else null)
                 }
             }
@@ -508,7 +491,7 @@ internal fun WorldFunctionPanel(
             managedConnections = groupConnections,
             openConnectionInfo = detailConnectionInfo,
             onDisconnectManagedConnection = { inputId ->
-                action(io.github.bszapp.wifitoolbox.contract.world.modules.connection.DisconnectAction, value = inputId.toString())
+                action(io.github.bszapp.wifitoolbox.contract.world.modules.connection.DisconnectAction, value = inputId)
             },
             onDismiss = { detailOpen = false },
             onDismissFinished = {
@@ -531,15 +514,6 @@ internal fun WorldFunctionPanel(
                     manual = false
                 })
             }
-        }
-    }
-    replacement?.let { input ->
-        val testing = input.action == io.github.bszapp.wifitoolbox.contract.world.modules.connection.TestConnectionAction
-        WindowDialog(show = true, title = if (testing) "移除同名配置并测试" else "覆盖已保存的网络配置",
-            summary = if (testing) input.ssid + "的原配置将被移除，测试结束后清除临时配置。" else input.ssid,
-            onDismissRequest = { replacement = null }) {
-            TextButton(text = if (testing) "确认移除并测试" else "确认覆盖并连接", enabled = canConnect && !commands.busy,
-                onClick = { commands.run { start(input.copy(action = if (testing) input.action else io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectReplaceAction, replaceExisting = true)) } })
         }
     }
     form?.let { content ->
@@ -580,9 +554,7 @@ internal fun WorldFunctionPanel(
                         config = submission.config,
                         managedInputId = sourceId ?: error("请选择可用的MANAGED输入")))
                     is ConnectWifiSheetSubmission.SaveOnly -> commands.run {
-                        client.saveNetwork(name, submission.password, -1)
-                        saved = client.savedNetworks()
-                        form = null
+                        error("连接模块不提供保存网络配置操作")
                     }
                     is ConnectWifiSheetSubmission.NetworkCardTest -> Unit
                 }
@@ -652,67 +624,6 @@ internal fun WorldFunctionPanel(
             qrNetwork = null
         }
     }
-    if (manageSaved) SingleOverlayBottomSheet(show = true, title = "系统已保存网络", onDismissRequest = { manageSaved = false }) {
-        LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            item { BasicComponent(title = "新增网络配置", onClick = { editing = null; editSaved = true }) }
-            if (saved.isEmpty()) item { WorldEmptyContent(Modifier.fillParentMaxSize()) }
-            items(saved, key = { it.id }) { entry ->
-                val options = buildList {
-                    if (canConnect && io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectSavedAction in controls) {
-                        add(ListPageMenuOption("connect", "连接") {
-                            savedForm(entry.id)
-                            manageSaved = false
-                        })
-                    }
-                    add(ListPageMenuOption("edit", "修改密码") { editing = entry; editSaved = true })
-                    add(ListPageMenuOption("enable", "启用配置", selected = entry.enabled) { commands.run {
-                        client.changeSavedNetwork(entry.id, WifiConfigPatch(enabled = !entry.enabled))
-                        saved = client.savedNetworks()
-                    } })
-                    entry.autoJoin?.let { auto ->
-                        add(ListPageMenuOption("auto", "自动连接", selected = auto) { commands.run {
-                            client.changeSavedNetwork(entry.id, WifiConfigPatch(autoJoin = !auto))
-                            saved = client.savedNetworks()
-                        } })
-                    }
-                    add(ListPageMenuOption("remove", "移除配置") { forget = entry })
-                }
-                Card { BasicComponent(title = entry.name, summary = "已保存的配置#" + entry.id,
-                    onClick = { editing = entry; editSaved = true },
-                    endActions = { WorldToolbarMenu(ListToolbarAction.MORE.icon, "管理配置", options) }) }
-            }
-        }
-    }
-    if (editSaved) {
-        var name by remember(editing) { mutableStateOf(editing?.name.orEmpty()) }
-        var password by remember(editing) { mutableStateOf("") }
-        WindowDialog(show = true, title = if (editing == null) "新增网络配置" else "修改网络配置",
-            onDismissRequest = { editSaved = false }) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (editing == null) TextField(value = name, onValueChange = { name = it }, label = "网络名称")
-                else Text(text = name)
-                TextField(value = password, onValueChange = { password = it }, label = "密码，开放网络留空",
-                    visualTransformation = PasswordVisualTransformation())
-                TextButton(text = if (editing == null) "保存" else "确认修改", enabled = !commands.busy && name.isNotBlank(),
-                    onClick = { commands.run {
-                        client.saveNetwork(name, password, editing?.id ?: -1)
-                        saved = client.savedNetworks()
-                        editSaved = false
-                    } })
-            }
-        }
-    }
-    forget?.let { stored ->
-        WindowDialog(show = true, title = "移除已保存网络", summary = stored.name, onDismissRequest = { forget = null }) {
-            TextButton(text = "确认移除", modifier = Modifier.fillMaxWidth(), onClick = {
-                commands.run {
-                    client.forgetSavedNetwork(stored.id)
-                    saved = client.savedNetworks()
-                    forget = null
-                }
-            })
-        }
-    }
     taskPanel.Detail(commands)
     commands.FailureDialog()
 }
@@ -722,8 +633,8 @@ private fun WorldNetwork.acceptsPin(): Boolean = asScanResult().supportsWps()
 @Composable
 private fun ManagedInputSelector(
     inputs: List<WorldManagedInputState>,
-    selectedId: Long?,
-    select: (Long) -> Unit,
+    selectedId: String?,
+    select: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("MANAGED输入源", style = MiuixTheme.textStyles.subtitle)

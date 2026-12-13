@@ -6,7 +6,7 @@ import io.github.bszapp.wifitoolbox.service.TerminalManager
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
-import io.github.bszapp.wifitoolbox.contract.wifilist.MonitorChannel
+import io.github.bszapp.wifitoolbox.contract.world.flow.MonitorChannel
 import java.io.ByteArrayOutputStream
 import java.io.BufferedWriter
 import java.io.File
@@ -343,13 +343,23 @@ private class WorldMonitorPcapTail(private val file: File) : AutoCloseable {
             source.seek(position)
             val header = ByteArray(16)
             source.readFully(header)
-            val length = ByteBuffer.wrap(header).order(requireNotNull(order)).getInt(8)
+            val sourceHeader = ByteBuffer.wrap(header).order(requireNotNull(order))
+            val seconds = sourceHeader.getInt(0)
+            val micros = sourceHeader.getInt(4)
+            val length = sourceHeader.getInt(8)
+            val originalLength = sourceHeader.getInt(12)
             check(length in 0..(16 * 1024 * 1024)) { "监听源帧长度无效" }
             if (source.length() - position - 16 < length) return
             val payload = ByteArray(length)
             source.readFully(payload)
             position += 16 + length
-            accept(header, payload, 0, payload.size)
+            val normalizedHeader = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(seconds)
+                .putInt(micros)
+                .putInt(length)
+                .putInt(originalLength)
+                .array()
+            accept(normalizedHeader, payload, 0, payload.size)
         }
     }
 

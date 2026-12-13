@@ -43,11 +43,6 @@ class DefaultViewModel(app: Application) : AndroidViewModel(app) {
             onConfirmed = { controller.startup.disconnect(exit) },
         )
     }
-    val wifiList by lazy { WifiListUiState(
-        controller = controller,
-        scope = viewModelScope,
-        assets = app.assets,
-    ) }
     private val confirmationDialogManager =
         UiConfirmationDialogManager(viewModelScope)
     val confirmationDialogs = confirmationDialogManager.dialogs

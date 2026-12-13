@@ -66,17 +66,6 @@ class IntSetting(
     }
 }
 
-class LongSetting(
-    key: String,
-    private val defaultValue: Long,
-) : ValueSetting<Long>(key, defaultValue) {
-    override fun toJsonValue(): Any = current
-
-    override fun loadFromJsonValue(value: Any?) {
-        setLoadedValue((value as? Number)?.toLong() ?: defaultValue)
-    }
-}
-
 class FloatSetting(
     key: String,
     private val defaultValue: Float,

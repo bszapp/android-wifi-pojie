@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.bszapp.wifitoolbox.contract.wifilist.*
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.*
 import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
 import io.github.bszapp.wifitoolbox.ui.component.BlockingLoadingDialog
 import io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator
@@ -52,14 +53,6 @@ import io.github.bszapp.wifitoolbox.ui.navigation.Route
 import io.github.bszapp.wifitoolbox.ui.theme.LocalEnableBlur
 import io.github.bszapp.wifitoolbox.ui.util.BlurredBar
 import io.github.bszapp.wifitoolbox.ui.util.rememberBlurBackdrop
-import io.github.bszapp.wifitoolbox.ui.widget.wifilist.formatMonitorByteCount
-import io.github.bszapp.wifitoolbox.ui.widget.wifilist.formatHandshakeStartTime
-import io.github.bszapp.wifitoolbox.ui.widget.wifilist.MonitorCaptureClearSheet
-import io.github.bszapp.wifitoolbox.ui.widget.wifilist.HandshakeDetailsCard
-import io.github.bszapp.wifitoolbox.ui.widget.wifilist.MonitorDeviceDetailSheet
-import io.github.bszapp.wifitoolbox.ui.widget.wifilist.MonitorHandshakeAction
-import io.github.bszapp.wifitoolbox.ui.widget.wifilist.handshakeStatusText
-import io.github.bszapp.wifitoolbox.ui.widget.wifilist.formatHandshakeDuration
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -75,16 +68,15 @@ import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 
 @Composable
-fun CaptureScreen(initialBssid: String = "", initialDeviceMac: String = "", world: String? = null, module: Long = 0, model: CaptureViewModel = viewModel()) {
-    CaptureListContent(initialBssid, initialDeviceMac, world, module, model)
+fun CaptureScreen(initialBssid: String = "", initialDeviceMac: String = "", module: Long, model: CaptureViewModel = viewModel()) {
+    CaptureListContent(initialBssid, initialDeviceMac, module, model)
 }
 
 @Composable
-private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, world: String?, module: Long, model: CaptureViewModel) {
+private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, module: Long, model: CaptureViewModel) {
     val navigator = LocalNavigator.current
     val display by model.state.collectAsStateWithLifecycle()
     val filters by model.filters.collectAsStateWithLifecycle()
-    val mode = if (world == null) model.legacyModeState().collectAsStateWithLifecycle().value else null
     val worldCapture by model.worldCapture.collectAsStateWithLifecycle()
     val opening by model.opening.collectAsStateWithLifecycle()
     val list = rememberLazyListState()
@@ -99,9 +91,9 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, w
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
     var showFilter by rememberSaveable { mutableStateOf(false) }
     var selector by rememberSaveable { mutableStateOf("") }
-    LaunchedEffect(model, initialBssid, initialDeviceMac, world, module) { model.open(initialBssid, initialDeviceMac, world, module) }
+    LaunchedEffect(model, initialBssid, initialDeviceMac, module) { model.open(initialBssid, initialDeviceMac, module) }
     LaunchedEffect(opening?.snapshotId) {
-        model.takePreparedDetail()?.let { navigator.push(Route.CaptureDetail(it, world, module)) }
+        model.takePreparedDetail()?.let { navigator.push(Route.CaptureDetail(it, module)) }
     }
     LaunchedEffect(keyword) { delay(300); model.updateFilters(model.filters.value.copy(keyword = keyword)) }
     LaunchedEffect(list, model) {
@@ -174,7 +166,7 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, w
             }
         }
     }
-    CaptureFilterSheet(showFilter, selector, filters, if (world == null) mode?.monitorStatistics?.accessPoints.orEmpty() else worldCapture?.accessPoints.orEmpty(), display.available,
+    CaptureFilterSheet(showFilter, selector, filters, worldCapture?.accessPoints.orEmpty(), display.available,
         onSelector = { selector = it }, onChange = model::updateFilters, onDismiss = { showFilter = false })
     BlockingLoadingDialog(visible = opening != null && opening?.snapshotId == null,
         operationId = opening?.operationId ?: 0L, text = "正在获取完整详情",
@@ -185,7 +177,7 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, w
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), progress = (value.bytes.toDouble() / value.total).toFloat())
         }
     }
-    MonitorCaptureClearSheet(if (world == null) mode?.captureClearProgress else worldCapture?.clearProgress, model::interruptClear)
+    MonitorCaptureClearSheet(worldCapture?.clearProgress, model::interruptClear)
 }
 
 @Composable
@@ -347,7 +339,7 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
         saver.launch((record?.type?.name?.lowercase() ?: "capture") + "_" + (record?.timestampUnixMillis ?: 0L) +
             "_" + (record?.id ?: route.snapshotId) + "_" + value.name.lowercase() + ".bin")
     }
-    LaunchedEffect(model, route) { model.open(route.snapshotId, route.worldId, route.moduleId) }
+    LaunchedEffect(model, route) { model.open(route.snapshotId, route.moduleId) }
     val pcapSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.tcpdump.pcap")) { uri ->
         record?.let { model.exportWorldPcap(it, uri) }
     }
@@ -388,7 +380,7 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
                                 it.summary + "\n" + it.url + "\n" + it.source + " → " + it.destination + "\n" + it.bssid + " / " + it.deviceMac)
                         }, "分享记录信息")) }
                     }
-                    if (route.worldId != null && handshake == null && record?.deviceMac?.isNotBlank() == true)
+                    if (handshake == null && record?.deviceMac?.isNotBlank() == true)
                         CaptureAction(Icons.Rounded.FileDownload, "导出PCAP") { pcapSaver.launch("通信-${record?.id}.pcap") }
                     if (handshake == null) CaptureAction(Icons.Rounded.FileDownload, "导出原始数据") { showExports = true }
                 })
@@ -486,44 +478,19 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
 @Composable
 private fun CaptureHandshakeContent(record: MonitorCommunicationRecord, model: CaptureDetailViewModel) {
     val handshake = requireNotNull(record.handshake)
-    val worldCapture = model.usesWorldCapture()
-    val savedNetworks: List<android.net.wifi.WifiConfiguration>
-    val test: io.github.bszapp.wifitoolbox.ui.model.MonitorHandshakeTestUiState
-    if (worldCapture) {
-        val worldTest by model.worldHandshakeTest.collectAsStateWithLifecycle()
-        val worldSavedWifi by produceState(emptyList<android.net.wifi.WifiConfiguration>(), model) {
-            value = model.worldSavedNetworks()
-        }
-        savedNetworks = worldSavedWifi
-        test = worldTest
-    } else {
-        val legacySavedWifi by model.legacySavedWifiList().collectAsStateWithLifecycle()
-        val legacyTest by model.legacyHandshakeActions().state.collectAsStateWithLifecycle()
-        savedNetworks = legacySavedWifi?.networks.orEmpty()
-        test = legacyTest
+    val test by model.worldHandshakeTest.collectAsStateWithLifecycle()
+    val savedNetworks by produceState(emptyList<android.net.wifi.WifiConfiguration>(), model) {
+        value = model.worldSavedNetworks()
     }
     val device = remember(record) { MonitorDevice(record.deviceMac, record.deviceName.takeIf(String::isNotBlank), handshakes = listOf(handshake)) }
     val point = remember(record, device) { MonitorAccessPoint(record.bssid, record.ssid.takeIf(String::isNotBlank), devices = listOf(device)) }
     var action by rememberSaveable { mutableStateOf<MonitorHandshakeAction?>(null) }
-    var pcapPath by rememberSaveable { mutableStateOf<String?>(null) }
     var hc22000 by rememberSaveable { mutableStateOf<String?>(null) }
     val pcapSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.tcpdump.pcap")) { uri ->
-        if (model.usesWorldCapture()) model.exportWorldPcap(record, uri)
-        else pcapPath?.let { model.savePcap(it, uri) }
-        pcapPath = null
+        model.exportWorldPcap(record, uri)
     }
     val textSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         hc22000?.let { model.saveHc22000(it, uri) }; hc22000 = null
-    }
-    LaunchedEffect(model) {
-        if (worldCapture) return@LaunchedEffect
-        model.legacyPcapExports().collect { result ->
-            if (model.ownsExport(result.requestId)) {
-                pcapPath?.let { model.savePcap(it, null) }
-                pcapPath = result.path
-                pcapSaver.launch(result.fileName)
-            }
-        }
     }
     Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -538,8 +505,7 @@ private fun CaptureHandshakeContent(record: MonitorCommunicationRecord, model: C
         onClearHandshakeTestResult = model::clearHandshakeTest, onDismiss = { action = null }, onExport = {},
         onTestHandshake = { _, password -> model.testHandshake(record, password) },
         onExportHandshake = {
-            if (model.usesWorldCapture()) pcapSaver.launch("监听-${record.deviceMac.replace(":", "")}.pcap")
-            else model.exportHandshake(record)
+            pcapSaver.launch("监听-${record.deviceMac.replace(":", "")}.pcap")
         },
         onSaveHc22000 = { content, name -> hc22000 = content; textSaver.launch(name) },
         showDeviceDetails = false, renderSheet = false, initialHandshakeId = handshake.id,
