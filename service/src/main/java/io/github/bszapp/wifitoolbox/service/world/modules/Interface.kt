@@ -3,6 +3,7 @@ package io.github.bszapp.wifitoolbox.service.world.modules
 import android.os.Parcelable
 import android.os.ParcelFileDescriptor
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
+import io.github.bszapp.wifitoolbox.contract.world.WorldConfiguration
 import io.github.bszapp.wifitoolbox.contract.world.ModuleStatus
 import io.github.bszapp.wifitoolbox.contract.world.WorldRecipe
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldScan
@@ -34,6 +35,7 @@ internal data class WorldModuleRoutingState(
 internal interface WorldModuleHost {
     val moduleId: Long
     val moduleName: String
+    val configuration: WorldConfiguration?
     val flows: WorldModuleFlows
     fun terminalManager(): TerminalManager
     fun androidService(): AndroidApi
@@ -85,5 +87,8 @@ internal val worldServiceModuleFactories: List<WorldServiceModuleFactory> = list
     ConnectionServiceModule,
     SecurityAuditServiceModule,
     CaptureServiceModule,
+    *lineModuleFactories.toTypedArray(),
+    LogicGeneratorFactory,
+    LogicCalculatorFactory,
 )
 

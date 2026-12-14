@@ -85,7 +85,7 @@ internal class WorldController(
     override suspend fun disconnect(connectionId: String) = edit(WorldEdit.Disconnect(connectionId))
     override suspend fun move(id: Long, x: Int, y: Int) = edit(WorldEdit.MoveModule(id, x, y))
 
-    private suspend fun edit(edit: WorldEdit) {
+    override suspend fun edit(edit: WorldEdit) {
         val remote = requireNotNull(service) { "服务尚未连接" }
         withContext(Dispatchers.IO) {
             PagedDataTransport.encode(edit).use(remote::editWorld)

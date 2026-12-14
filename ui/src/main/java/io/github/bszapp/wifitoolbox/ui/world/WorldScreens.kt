@@ -4,6 +4,10 @@ import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
 import androidx.compose.ui.Alignment
 import io.github.bszapp.wifitoolbox.ui.model.WifiQrNetwork
 import io.github.bszapp.wifitoolbox.contract.world.*
+import io.github.bszapp.wifitoolbox.contract.world.modules.androidNetwork.AndroidNetworkKind
+import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceKind
+import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleKinds
+import io.github.bszapp.wifitoolbox.ui.world.modules.worldModuleUis
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.RunningTaskCard
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.pager.HorizontalPager
@@ -20,8 +24,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -31,6 +37,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -52,84 +59,158 @@ internal fun WorldRoutesScreen(controller: IWorldController, bottom: Dp) {
     val snapshot by controller.snapshot.collectAsStateWithLifecycle()
     val state = snapshot
     val commands = rememberWorldCommands()
+    val beltState = rememberSaveableStateHolder()
+    var editor by rememberSaveable { mutableStateOf(0) }
+    var fitRevision by remember { mutableStateOf<Long?>(null) }
     var focusAt by remember { mutableStateOf<Offset?>(null) }
     var addAt by remember { mutableStateOf<Offset?>(null) }
-    var moduleId by remember { mutableStateOf<Long?>(null) }
-    var connectionId by remember { mutableStateOf<String?>(null) }
+    var moduleId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var configuring by rememberSaveable { mutableStateOf(false) }
+    var connectionIds by remember { mutableStateOf(emptyList<String>()) }
 
-    Scaffold(topBar = { TopAppBar(title = "路由") }) { padding ->
-        Box(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding(), bottom = bottom)) {
+    if (editor == 1 && state != null) {
+        Box(Modifier.fillMaxSize().statusBarsPadding().padding(bottom = bottom)) {
+            beltState.SaveableStateProvider("belt") {
+                WorldBeltEditor(
+                    state, commands,
+                    onBack = { editor = 0 },
+                    onPause = { commands.run { controller.edit(WorldEdit.SetPaused(!state.paused)) } },
+                ) { insert ->
+                    controller.edit(insert)
+                    fitRevision = controller.snapshot.value?.revision
+                    editor = 0
+                }
+            }
+        }
+        commands.FailureDialog()
+        return
+    }
+
+    Scaffold(topBar = {
+        TopAppBar(title = "路由", actions = {
+            if (state != null) {
+                TextButton(
+                    text = if (state.paused) "恢复Tick" else "暂停Tick",
+                    enabled = !commands.busy,
+                    onClick = { commands.run { controller.edit(WorldEdit.SetPaused(!state.paused)) } },
+                )
+            }
+        })
+    }) { padding ->
+        Column(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding(), bottom = bottom)) {
+            TabRow(
+                tabs = listOf("方块拓扑", "终末地"),
+                selectedTabIndex = editor,
+                onTabSelected = { if (!commands.busy) editor = it },
+                modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 6.dp),
+            )
             if (state == null) {
                 BasicComponent(title = "正在读取路由世界")
             } else {
-                WorldRouteCanvas(
-                    world = state, busy = commands.busy, focusAt = focusAt, onFocusHandled = { focusAt = null },
-                    onAdd = { addAt = it }, onModule = { moduleId = it }, onConnection = { connectionId = it },
-                    onConnect = { from, to -> commands.run { controller.connect(listOf(from, to)) } },
-                    onMove = { id, point -> commands.run { controller.move(id, point.x.roundToInt(), point.y.roundToInt()) } },
-                )
+                beltState.SaveableStateProvider("nodes") {
+                    WorldRouteCanvas(
+                        world = state,
+                        busy = commands.busy,
+                        focusAt = focusAt,
+                        onFocusHandled = { focusAt = null },
+                        fitRevision = fitRevision,
+                        onFitted = { fitRevision = null },
+                        onAdd = { addAt = it },
+                        onModule = { moduleId = it; configuring = false },
+                        onConnections = { connectionIds = it },
+                        onConnect = { a, b -> commands.run { controller.edit(WorldEdit.Connect(listOf(a, b))) } },
+                        onMove = { id, point -> commands.run {
+                            controller.edit(WorldEdit.MoveModule(id, point.x.roundToInt(), point.y.roundToInt()))
+                        } },
+                    )
+                }
             }
         }
     }
     val selected = state?.modules?.find { it.id == moduleId }
-    if (state != null && selected != null) {
+    val configuration = selected?.configuration
+    if (selected != null && configuration != null && configuring) {
+        WorldSettingsDialog(configuration, commands.busy, onDismiss = { configuring = false }) { updated ->
+            commands.run {
+                controller.edit(WorldEdit.Configure(selected.id, updated))
+                configuring = false
+            }
+        }
+    } else if (selected != null) {
+        val removeNode: () -> Unit = {
+            commands.run {
+                controller.edit(WorldEdit.RemoveModule(selected.id))
+                moduleId = null
+            }
+        }
         WindowDialog(show = true, title = selected.title(), onDismissRequest = { moduleId = null }) {
             Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(text = selected.status.label)
-                state.errors[selected.id]?.let { Text(text = it) }
-                Text(text = "支持的配方", style = MiuixTheme.textStyles.headline1)
-                selected.kind.recipes.forEach { recipe ->
-                    val current = selected.recipe == recipe && selected.status == ModuleStatus.WORKING
-                    WorldRecipeRow(recipe, current)
+                val recipes = selected.kind.recipes
+                if (recipes.isNotEmpty()) {
+                    Text(text = "支持的配方", style = MiuixTheme.textStyles.headline1)
+                    recipes.forEach { WorldRecipeRow(it) }
                 }
-                io.github.bszapp.wifitoolbox.ui.world.modules.worldModuleUi(selected.kind).RouteActions(
+                if (configuration != null) {
+                    TextButton(text = "配置模块", modifier = Modifier.fillMaxWidth(), enabled = !commands.busy,
+                        onClick = { configuring = true })
+                }
+                worldModuleUis[selected.kind]?.RouteActions(
                     selected, commands.busy,
                     { action, argument, value ->
                         commands.run { controller.action(selected.id, action, argument, value) }
                     },
-                    {
-                        moduleId = null
-                        commands.run { controller.remove(selected.id) }
-                    },
+                    removeNode,
                 )
-                if (!selected.kind.external) {
-                    TextButton(text = "删除模块", enabled = !commands.busy, onClick = {
-                        commands.run { controller.remove(selected.id); moduleId = null }
-                    })
+                TextButton(text = "移除节点", modifier = Modifier.fillMaxWidth(), enabled = !commands.busy, onClick = removeNode)
+            }
+        }
+    }
+    if (state != null && connectionIds.isNotEmpty()) {
+        val connections = state.connections.filter { it.id in connectionIds }
+        val modules = state.modules.associateBy { it.id }
+        WindowDialog(show = connections.isNotEmpty(), title = "连线", onDismissRequest = { connectionIds = emptyList() }) {
+            LazyColumn {
+                itemsIndexed(connections, key = { _, connection -> connection.id }) { index, connection ->
+                    val endpoints = connection.ports.mapNotNull { port ->
+                        val module = modules[port.moduleId] ?: return@mapNotNull null
+                        module.title() + "的" + port.caption(module.kind)
+                    }
+                    BasicComponent(
+                        title = "管线${index + 1}",
+                        summary = endpoints.joinToString("与") + "\n" + connection.types.joinToString("、") { it.label }.ifEmpty { "暂无数据流" },
+                        endActions = {
+                            TextButton(text = "拔线", enabled = !commands.busy, onClick = {
+                                commands.run {
+                                    controller.edit(WorldEdit.Disconnect(connection.id))
+                                    connectionIds = connectionIds - connection.id
+                                }
+                            })
+                        },
+                    )
                 }
             }
         }
     }
-    val connection = state?.connections?.find { it.id == connectionId }
-    if (state != null && connection != null) {
-        val fromPort = connection.ports.firstOrNull { it.side == WorldPortSide.RIGHT } ?: connection.ports.firstOrNull()
-        val toPort = connection.ports.firstOrNull { it.side == WorldPortSide.LEFT && it != fromPort }
-            ?: connection.ports.firstOrNull { it != fromPort }
-        val from = fromPort?.let { port -> state.modules.find { it.id == port.moduleId } }
-        val to = toPort?.let { port -> state.modules.find { it.id == port.moduleId } }
-        val title = connection.types.joinToString("+") { it.label }.ifEmpty { "空类型" }
-        WindowDialog(show = true, title = title, onDismissRequest = { connectionId = null }) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (from != null && to != null) Text(text = "从" + from.title() + "到" + to.title())
-                if (connection.readOnly) Text(text = "系统只读映射")
-                else TextButton(text = "拔线", enabled = !commands.busy, onClick = {
-                    commands.run { controller.disconnect(connection.id); connectionId = null }
-                })
+    val position = addAt
+    if (state != null && position != null) {
+        fun add(kind: ModuleKind, name: String = kind.label) {
+            commands.run {
+                controller.edit(WorldEdit.AddModule(kind, position.x.roundToInt(), position.y.roundToInt(), name))
+                addAt = null
+                focusAt = position
             }
         }
-    }
-    WindowDialog(show = addAt != null, title = "添加模块", onDismissRequest = { addAt = null }) {
-        LazyColumn {
-            items(io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleKinds.filterNot { it.external },
-                key = { it.id }) { kind ->
-                BasicComponent(title = kind.label, onClick = {
-                    val position = addAt
-                    addAt = null
-                    if (position != null && state != null) commands.run {
-                        controller.add(kind, position.x.roundToInt(), position.y.roundToInt())
-                        focusAt = position
-                    }
-                })
+        WindowDialog(show = true, title = "添加模块", onDismissRequest = { addAt = null }) {
+            LazyColumn {
+                item {
+                    BasicComponent(title = "系统WiFi管理", enabled = !commands.busy, onClick = { add(AndroidNetworkKind) })
+                }
+                items(state.interfaces, key = { "interface-$it" }) { name ->
+                    BasicComponent(title = "网卡" + name, enabled = !commands.busy, onClick = { add(NetworkInterfaceKind, name) })
+                }
+                items(worldModuleKinds.filterNot { it.external }, key = { it.id }) { kind ->
+                    BasicComponent(title = kind.label, enabled = !commands.busy, onClick = { add(kind) })
+                }
             }
         }
     }
@@ -145,7 +226,7 @@ internal fun WorldFunctionsScreen(
     val state = snapshot
     var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
     var qrOwner by rememberSaveable { mutableStateOf<Long?>(null) }
-    val modules = state?.modules.orEmpty().filter { it.kind.panel }
+    val modules = state?.modules.orEmpty().filter { it.kind.panel && it.kind in worldModuleUis }
     val selected = modules.find { it.id == selectedId } ?: modules.firstOrNull()
     LaunchedEffect(selected?.id) { selectedId = selected?.id }
     LaunchedEffect(qr, modules.map { it.id }) {
@@ -162,21 +243,14 @@ internal fun WorldFunctionsScreen(
         }
         return
     }
-    key(selected.id, selected.recipe) {
-        io.github.bszapp.wifitoolbox.ui.world.modules.worldModuleUi(selected.kind).Content(
+    key(selected.id) {
+        worldModuleUis.getValue(selected.kind).Content(
             controller, state, selected, navigation, bottom, active,
             qr.takeIf { qrOwner == selected.id }, consumeQr,
         ) {
                 qrOwner = selected.id
                 onScanQr()
         }
-    }
-}
-
-@Composable
-private fun WorldNullRecipePanel(module: WorldModule, navigation: @Composable () -> Unit, bottom: Dp) {
-    Scaffold(topBar = { TopAppBar(title = module.title(), navigationIcon = navigation) }) { padding ->
-        Box(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding(), bottom = bottom))
     }
 }
 

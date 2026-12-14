@@ -30,6 +30,8 @@ data class WorldRecipe(
 ) : Parcelable {
     fun matches(counts: Map<FlowType, Int>, mode: Int?): Boolean {
         if (interfaceMode != null && mode != interfaceMode) return false
+        val declaredTypes = requirements.mapTo(mutableSetOf()) { it.type }
+        if (counts.any { (type, count) -> count > 0 && type !in declaredTypes }) return false
         return requirements.all { requirement ->
             (counts[requirement.type] ?: 0) in requirement.minimum..requirement.maximum
         }

@@ -13,19 +13,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Android
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeviceHub
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.SettingsInputAntenna
-import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -37,12 +33,12 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
-internal fun WorldRecipeRow(recipe: WorldRecipe, active: Boolean) {
+internal fun WorldRecipeRow(recipe: WorldRecipe) {
     val colors = MiuixTheme.colorScheme
     val frame = RoundedCornerShape(12.dp)
-    Box(Modifier.fillMaxWidth().semantics(mergeDescendants = true) { selected = active }
-        .background(if (active) colors.tertiaryContainer else colors.surface, frame)
-        .border(if (active) 2.dp else 1.dp, if (active) colors.primary else colors.dividerLine, frame)) {
+    Box(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}
+        .background(colors.surface, frame)
+        .border(1.dp, colors.dividerLine, frame)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp)) {
             val mode = when (recipe.interfaceMode) {
@@ -68,7 +64,7 @@ internal fun WorldRecipeRow(recipe: WorldRecipe, active: Boolean) {
                 }
             }
             Icon(Icons.AutoMirrored.Rounded.ArrowForward, "输出", Modifier.padding(top = 13.dp).size(20.dp),
-                tint = if (active) colors.primary else colors.onSurfaceVariantSummary)
+                tint = colors.onSurfaceVariantSummary)
             if (recipe.outputs.isEmpty()) {
                 RecipeSlot(null, Modifier.weight(1f), emptyLabel = "无输出")
             } else {
@@ -81,8 +77,6 @@ internal fun WorldRecipeRow(recipe: WorldRecipe, active: Boolean) {
                 }
             }
         }
-        if (active) Icon(Icons.Rounded.CheckCircle, "当前配方",
-            Modifier.align(Alignment.TopEnd).padding(4.dp).size(16.dp), tint = colors.primary)
     }
 }
 
@@ -101,6 +95,7 @@ private fun RecipeSlot(type: FlowType?, modifier: Modifier, emptyLabel: String, 
         FlowType.MANAGED -> Icons.Rounded.Wifi
         FlowType.MONITOR -> Icons.Rounded.SettingsInputAntenna
         FlowType.SCAN -> Icons.Rounded.Radar
+        FlowType.LOGIC -> Icons.Rounded.DeviceHub
         null -> Icons.Rounded.Remove
     }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {

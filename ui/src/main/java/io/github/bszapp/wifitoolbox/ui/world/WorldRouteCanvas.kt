@@ -34,6 +34,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import io.github.bszapp.wifitoolbox.contract.world.*
+import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
+import io.github.bszapp.wifitoolbox.contract.world.modules.leftPorts
+import io.github.bszapp.wifitoolbox.contract.world.modules.rightPorts
+import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import kotlin.math.abs
@@ -42,54 +46,58 @@ import kotlin.math.floor
 import kotlin.math.max
 
 private const val NODE_WIDTH = 170f
-private const val FIRST_PORT = 61f
+private const val FIRST_PORT = 48f
 private const val PORT_SPACING = 34f
 
 private data class Socket(
     val port: WorldPort,
-    val output: Boolean,
-    val connection: WorldConnection?,
+    val connections: List<WorldConnection>,
     val caption: String,
 )
 
-private class Node(val module: WorldModule, val left: List<Socket>, val right: List<Socket>, val rowOffset: Float) {
-    val anchor = Offset(module.x.toFloat(), module.y.toFloat())
-    val position = anchor + Offset(0f, rowOffset)
-    val height = FIRST_PORT + (max(left.size, right.size).coerceAtLeast(1) - 1) * PORT_SPACING + 22f
-    fun bounds(at: Offset) = Rect(at.x, at.y, at.x + NODE_WIDTH, at.y + height)
-    fun point(socket: Socket, at: Offset): Offset {
-        val index = if (socket.output) right.indexOf(socket) else left.indexOf(socket)
-        return at + Offset(if (socket.output) NODE_WIDTH else 0f, FIRST_PORT + index * PORT_SPACING)
+internal fun WorldPort.caption(kind: ModuleKind): String {
+    val definition = worldModuleContract(kind)
+    val ports = if (side == WorldPortSide.LEFT) definition.leftPorts else definition.rightPorts
+    val port = ports[index]
+    val name = when (port.id) {
+        "a", "b", "c", "d" -> port.id.uppercase()
+        else -> (index + 1).toString()
     }
+    return when (port.direction) {
+        WorldModulePortDirection.INPUT -> if (port.id == "logic") "逻辑输入" else "输入$name"
+        WorldModulePortDirection.OUTPUT -> "输出$name"
+        WorldModulePortDirection.LINE -> when (port.id) {
+            "in" -> "数据输入"
+            "out" -> "数据输出"
+            else -> "端口$name"
+        }
+    }
+}
+
+private class Node(val module: WorldModule, val sockets: List<Socket>) {
+    val position = Offset(module.x.toFloat(), module.y.toFloat())
+    val height = FIRST_PORT + (sockets.maxOfOrNull { it.port.index } ?: 0) * PORT_SPACING + 22f
+    fun bounds(at: Offset) = Rect(at.x, at.y, at.x + NODE_WIDTH, at.y + height)
+    fun at(drag: Pair<Long, Offset>?) = if (drag != null && drag.first == module.id) drag.second else position
+    fun point(port: WorldPort, at: Offset) = at + Offset(
+        if (port.side == WorldPortSide.RIGHT) NODE_WIDTH else 0f,
+        FIRST_PORT + port.index * PORT_SPACING,
+    )
 }
 
 private fun buildNodes(world: WorldSnapshot): List<Node> {
     val connections = world.connections.flatMap { connection ->
         connection.ports.map { port -> port to connection }
-    }.toMap()
-    fun sockets(module: WorldModule, output: Boolean): List<Socket> {
-        val side = if (output) WorldPortSide.RIGHT else WorldPortSide.LEFT
-        val count = if (output) module.kind.rightPortCount() else module.kind.leftPortCount()
-        val connected = connections.keys.filter { it.moduleId == module.id && it.side == side }
-        val indices = connected.mapTo(mutableSetOf()) { it.index }
-        indices.addAll(0 until count)
-        return indices.sorted().map { index ->
-            val caption = when {
-                index < 0 -> "系统映射"
-                output -> "输出" + (index + 1)
-                else -> "输入" + (index + 1)
-            }
+    }.groupBy({ it.first }, { it.second })
+    fun sockets(module: WorldModule, side: WorldPortSide): List<Socket> {
+        val count = if (side == WorldPortSide.RIGHT) module.kind.rightPortCount() else module.kind.leftPortCount()
+        return List(count) { index ->
             val port = WorldPort(module.id, side, index)
-            Socket(port, output, connections[port], caption)
+            Socket(port, connections[port].orEmpty(), port.caption(module.kind))
         }
     }
-    val nextRow = mutableMapOf<String, Float>()
     return world.modules.map { module ->
-        val radio = module.radio
-        val offset = if (radio == null) 0f else nextRow[radio] ?: 32f
-        Node(module, sockets(module, false), sockets(module, true), offset).also {
-            if (radio != null) nextRow[radio] = offset + it.height + 7f
-        }
+        Node(module, sockets(module, WorldPortSide.LEFT) + sockets(module, WorldPortSide.RIGHT))
     }
 }
 
@@ -113,39 +121,38 @@ private fun curve(a: Offset, b: Offset, c: Offset, d: Offset): List<Offset> = (0
     a * (u*u*u) + b * (3*u*u*t) + c * (3*u*t*t) + d * (t*t*t)
 }
 
-private fun nodePosition(node: Node, moving: Pair<Long, Offset>?, nodes: List<Node>): Offset {
-    val drag = moving ?: return node.position
-    val origin = nodes.firstOrNull { it.module.id == drag.first } ?: return node.position
-    if (origin !== node && (node.module.radio == null || origin.module.radio != node.module.radio)) return node.position
-    return node.position + drag.second - origin.anchor
-}
+private fun WorldPort.outward(distance: Float) = Offset(if (side == WorldPortSide.LEFT) -distance else distance, 0f)
 
 private fun buildCables(
     connections: List<WorldConnection>,
     nodes: List<Node>,
     moving: Pair<Long, Offset>?,
 ): List<Cable> {
-    val sockets = nodes.flatMap { node ->
-        (node.left + node.right).map { socket -> socket.port to (node to socket) }
-    }.toMap()
-    fun position(node: Node) = nodePosition(node, moving, nodes)
+    val byId = nodes.associateBy { it.module.id }
     return connections.flatMap { connection ->
-        val outputs = connection.ports.filter { it.side == WorldPortSide.RIGHT }
-        val inputs = connection.ports.filter { it.side == WorldPortSide.LEFT }
-        outputs.flatMap { output -> inputs.map { input -> output to input } }.mapNotNull { (output, input) ->
-            val (from, outputSocket) = sockets[output] ?: return@mapNotNull null
-            val (to, inputSocket) = sockets[input] ?: return@mapNotNull null
-            val start = from.point(outputSocket, position(from))
-            val end = to.point(inputSocket, position(to))
-            val points = if (end.x > start.x + 24) {
-                val bend = Offset((end.x - start.x) * .55f, 0f)
-                curve(start, start + bend, end - bend, end)
-            } else {
-                val low = max(position(from).y + from.height, position(to).y + to.height) +
-                    36f + 10f * from.right.indexOf(outputSocket)
-                val middle = Offset((start.x + end.x) * .5f, low)
-                curve(start, start + Offset(68f, 0f), Offset(start.x + 64f, low), middle) +
-                    curve(middle, Offset(end.x - 64f, low), end - Offset(68f, 0f), end).drop(1)
+        val a = connection.ports.firstOrNull() ?: return@flatMap emptyList()
+        val first = byId.getValue(a.moduleId)
+        val start = first.point(a, first.at(moving))
+        connection.ports.drop(1).map { b ->
+            val second = byId.getValue(b.moduleId)
+            val end = second.point(b, second.at(moving))
+            val dx = end.x - start.x
+            val points = when {
+                a.side != b.side && dx * a.outward(1f).x > 24f -> {
+                    val bend = abs(dx) * .55f
+                    curve(start, start + a.outward(bend), end + b.outward(bend), end)
+                }
+                a.side == b.side && abs(dx) < 24f -> {
+                    val bend = 48f + abs(start.y - end.y) * .25f
+                    curve(start, start + a.outward(bend), end + b.outward(bend), end)
+                }
+                else -> {
+                    val low = max(first.at(moving).y + first.height, second.at(moving).y + second.height) +
+                        36f + 10f * max(a.index, b.index)
+                    val middle = Offset((start.x + end.x) * .5f, low)
+                    curve(start, start + a.outward(68f), Offset(start.x, low) + a.outward(64f), middle) +
+                        curve(middle, Offset(end.x, low) + b.outward(64f), end + b.outward(68f), end).drop(1)
+                }
             }
             Cable(connection, points)
         }
@@ -155,7 +162,8 @@ private fun buildCables(
 @Composable
 internal fun WorldRouteCanvas(
     world: WorldSnapshot, busy: Boolean, focusAt: Offset?, onFocusHandled: () -> Unit,
-    onAdd: (Offset) -> Unit, onModule: (Long) -> Unit, onConnection: (String) -> Unit,
+    fitRevision: Long?, onFitted: () -> Unit,
+    onAdd: (Offset) -> Unit, onModule: (Long) -> Unit, onConnections: (List<String>) -> Unit,
     onConnect: (WorldPort, WorldPort) -> Unit, onMove: (Long, Offset) -> Unit,
 ) {
     val nodes = remember(world.modules, world.connections) { buildNodes(world) }
@@ -173,17 +181,23 @@ internal fun WorldRouteCanvas(
         if (nodes.isEmpty() || viewSize.width == 0 || viewSize.height == 0) return
         val bounds = nodes.map { it.bounds(it.position) }
         val left = minOf(bounds.minOf { it.left }, cables.minOfOrNull { c -> c.points.minOf { it.x } } ?: Float.MAX_VALUE)
-        val top = nodes.minOf { it.anchor.y }
+        val top = bounds.minOf { it.top }
         val right = maxOf(bounds.maxOf { it.right }, cables.maxOfOrNull { c -> c.points.maxOf { it.x } } ?: -Float.MAX_VALUE)
         val bottom = maxOf(bounds.maxOf { it.bottom }, cables.maxOfOrNull { c -> c.points.maxOf { it.y } } ?: -Float.MAX_VALUE)
         val width = viewSize.width / density
         val height = viewSize.height / density
         scale = minOf((width - 32f) / (right - left), (height - 80f) / (bottom - top)).coerceIn(.05f, 1.35f)
         shiftX = (width - (left + right) * scale) / 2
-        shiftY = (height - (top + bottom) * scale) / 2
+        shiftY = (height + 52f - (top + bottom) * scale) / 2
         framed = true
     }
-    LaunchedEffect(viewSize) { if (!framed) fit() }
+    LaunchedEffect(viewSize, fitRevision, world.revision) {
+        if (viewSize.width == 0 || viewSize.height == 0) return@LaunchedEffect
+        if (fitRevision != null && world.revision >= fitRevision) {
+            fit()
+            onFitted()
+        } else if (!framed && focusAt == null) fit()
+    }
     LaunchedEffect(focusAt) {
         val at = focusAt ?: return@LaunchedEffect
         val left = locate(Offset(0f, 54f * density))
@@ -192,6 +206,7 @@ internal fun WorldRouteCanvas(
             shiftX = viewSize.width / (2f * density) - (at.x + NODE_WIDTH / 2) * scale
             shiftY = viewSize.height / (2f * density) - (at.y + 50f) * scale
         }
+        framed = true
         onFocusHandled()
     }
     val latestNodes by rememberUpdatedState(nodes)
@@ -200,13 +215,12 @@ internal fun WorldRouteCanvas(
     val connect by rememberUpdatedState(onConnect)
     val move by rememberUpdatedState(onMove)
     val openNode by rememberUpdatedState(onModule)
-    val openConnection by rememberUpdatedState(onConnection)
-    fun socketAt(point: Offset, inputOnly: Boolean = false): Socket? {
+    val openConnections by rememberUpdatedState(onConnections)
+    fun socketAt(point: Offset): Socket? {
         for (node in latestNodes.asReversed()) {
-            val sockets = if (inputOnly) node.left else node.left + node.right
-            val at = nodePosition(node, moving, latestNodes)
-            val closest = sockets.minByOrNull { (node.point(it, at) - point).getDistanceSquared() }
-            if (closest != null && (node.point(closest, at) - point).getDistance() <= (17f / scale).coerceIn(10f, 21f)) return closest
+            val at = node.at(moving)
+            val closest = node.sockets.minByOrNull { (node.point(it.port, at) - point).getDistanceSquared() }
+            if (closest != null && (node.point(closest.port, at) - point).getDistance() <= (17f / scale).coerceIn(10f, 21f)) return closest
             if (node.bounds(at).contains(point)) return null
         }
         return null
@@ -216,7 +230,6 @@ internal fun WorldRouteCanvas(
     val card = colors.surfaceContainer.toArgb()
     val ink = colors.onSurface.toArgb()
     val muted = colors.onSurfaceVariantSummary.toArgb()
-    val errorColor = colors.error.toArgb()
     val accent = colors.primary.toArgb()
     val outline = colors.outline.toArgb()
     val paint = remember { Paint(Paint.ANTI_ALIAS_FLAG) }
@@ -228,7 +241,7 @@ internal fun WorldRouteCanvas(
                 customActions = nodes.map { n -> CustomAccessibilityAction(n.module.title()) { onModule(n.module.id); true } } +
                     world.connections.map { connection ->
                         CustomAccessibilityAction("查看连线" + connection.id) {
-                            onConnection(connection.id)
+                            onConnections(listOf(connection.id))
                             true
                         }
                     }
@@ -239,10 +252,10 @@ internal fun WorldRouteCanvas(
                     down.consume()
                     val start = locate(down.position)
                     val socket = socketAt(start)
-                    val node = latestNodes.lastOrNull {
-                        it.bounds(it.position).contains(start) || (it.rowOffset == 32f &&
-                            Rect(it.anchor, it.position + Offset(NODE_WIDTH, 0f)).contains(start))
-                    }
+                    val dragThreshold = if (socket != null) {
+                        minOf(viewConfiguration.touchSlop, PORT_SPACING * scale * density * .5f)
+                    } else viewConfiguration.touchSlop
+                    val node = latestNodes.lastOrNull { it.bounds(it.position).contains(start) }
                     var dragged = false
                     var transforming = false
                     var end = start
@@ -267,12 +280,10 @@ internal fun WorldRouteCanvas(
                             } else {
                                 val touch = event.changes.first()
                                 end = locate(touch.position)
-                                if ((touch.position - down.position).getDistance() > viewConfiguration.touchSlop) dragged = true
+                                if ((touch.position - down.position).getDistance() > dragThreshold) dragged = true
                                 if (dragged) when {
-                                    socket != null -> if (!latestBusy && socket.output && socket.connection == null) {
-                                        draft = socket.port to end
-                                    }
-                                    node != null -> if (!latestBusy) moving = node.module.id to (node.anchor + end - start)
+                                    socket != null -> if (!latestBusy) draft = socket.port to end
+                                    node != null -> if (!latestBusy) moving = node.module.id to (node.position + end - start)
                                     else -> {
                                         val delta = (touch.position - touch.previousPosition) / density
                                         shiftX += delta.x
@@ -286,13 +297,21 @@ internal fun WorldRouteCanvas(
                             val line = draft
                             val destination = moving
                             when {
-                                line != null && !latestBusy -> socketAt(end, true)?.takeIf { it.connection == null }?.let { connect(line.first, it.port) }
+                                line != null && !latestBusy -> {
+                                    val target = socketAt(end)?.port
+                                    if (target != null && target != line.first) connect(line.first, target)
+                                }
                                 destination != null && !latestBusy -> move(destination.first, destination.second)
-                                !dragged && socket?.connection != null -> openConnection(socket.connection.id)
+                                !dragged && socket != null && socket.connections.isNotEmpty() -> {
+                                    openConnections(socket.connections.map { it.id })
+                                }
                                 !dragged && node != null -> openNode(node.module.id)
-                                !dragged -> latestCables.minByOrNull { it.distance(end) }?.takeIf {
-                                    it.distance(end) < 15f / scale || (it.label - end).getDistance() < 18f
-                                }?.let { openConnection(it.connection.id) }
+                                !dragged -> {
+                                    val hits = latestCables.filter {
+                                        it.distance(end) < 15f / scale || (it.label - end).getDistance() < 18f
+                                    }
+                                    if (hits.isNotEmpty()) openConnections(hits.map { it.connection.id }.distinct())
+                                }
                             }
                         }
                     } finally {
@@ -326,22 +345,16 @@ internal fun WorldRouteCanvas(
                 for (j in floor(bounds.top / grid).toInt()..ceil(bounds.bottom / grid).toInt())
                     canvas.drawCircle(i * grid, j * grid, .9f / scale, paint)
             for (cable in cables) {
-                val color = if (cable.connection.types.isEmpty() || cable.connection.readOnly) muted else accent
+                val color = if (cable.connection.types.isEmpty()) muted else accent
                 fill(color)
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 2.4f
-                if (cable.connection.types.isEmpty() || cable.connection.readOnly) paint.pathEffect = dash
+                if (cable.connection.types.isEmpty()) paint.pathEffect = dash
                 canvas.drawPath(cable.path, paint)
-                val end = cable.points.last()
-                fill(color)
-                val arrow = Path().apply {
-                    moveTo(end.x - 7f, end.y); lineTo(end.x - 16f, end.y - 4f); lineTo(end.x - 16f, end.y + 4f); close()
-                }
-                canvas.drawPath(arrow, paint)
             }
             for (cable in cables) {
                 val pos = cable.label
-                val text = cable.connection.types.joinToString("+") { it.label }.ifEmpty { "空类型" }
+                val text = cable.connection.types.joinToString("+") { it.label }.ifEmpty { "暂无数据流" }
                 paint.typeface = Typeface.DEFAULT
                 paint.textSize = 11f
                 val width = paint.measureText(text) / 2 + 4f
@@ -349,21 +362,8 @@ internal fun WorldRouteCanvas(
                 canvas.drawRoundRect(pos.x - width, pos.y - 16f, pos.x + width, pos.y - 1f, 4f, 4f, paint)
                 label(text, pos.x, pos.y - 5f, 11f, ink, Paint.Align.CENTER)
             }
-            for ((radio, members) in nodes.filter { it.module.radio != null }.groupBy { it.module.radio }) {
-                val first = members.first()
-                val origin = nodePosition(first, moving, nodes) - Offset(0f, first.rowOffset)
-                val last = members.last()
-                val bottom = nodePosition(last, moving, nodes).y + last.height
-                fill(card)
-                canvas.drawRoundRect(origin.x - 9f, origin.y, origin.x + NODE_WIDTH + 9f, bottom + 8f, 14f, 14f, paint)
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = 1.5f
-                paint.color = muted
-                canvas.drawRoundRect(origin.x - 9f, origin.y, origin.x + NODE_WIDTH + 9f, bottom + 8f, 14f, 14f, paint)
-                label("网卡" + radio, origin.x + 7f, origin.y + 22f, 14f, ink, bold = true)
-            }
             for (node in nodes) {
-                val at = nodePosition(node, moving, nodes)
+                val at = node.at(moving)
                 val r = node.bounds(at)
                 if (!r.overlaps(bounds)) continue
                 fill(card)
@@ -373,36 +373,33 @@ internal fun WorldRouteCanvas(
                 paint.strokeWidth = 1f
                 canvas.drawRoundRect(r.left, r.top, r.right, r.bottom, 12f, 12f, paint)
                 label(node.module.title(), r.left + 12f, r.top + 24f, 14f, ink, bold = true)
-                val status = node.module.status.label
-                val statusColor = when (node.module.status) {
-                    ModuleStatus.ERROR, ModuleStatus.BLOCKED -> errorColor
-                    ModuleStatus.WORKING -> accent
-                    ModuleStatus.IDLE -> muted
-                }
-                label(status, r.left + 12f, r.top + 42f, 10f, statusColor)
-                for (socket in node.left + node.right) {
-                    val p = node.point(socket, at)
-                    fill(if (socket.connection?.types?.isNotEmpty() == true) accent else surface)
+                for (socket in node.sockets) {
+                    val p = node.point(socket.port, at)
+                    val right = socket.port.side == WorldPortSide.RIGHT
+                    val hasFlow = socket.connections.any { it.types.isNotEmpty() }
+                    fill(if (hasFlow) accent else surface)
                     canvas.drawCircle(p.x, p.y, 5.5f, paint)
                     paint.style = Paint.Style.STROKE
                     paint.strokeWidth = 2f
-                    paint.color = if (socket.connection?.types?.isEmpty() == true) muted else accent
+                    paint.color = if (socket.connections.isNotEmpty() && !hasFlow) muted else accent
                     canvas.drawCircle(p.x, p.y, 5.5f, paint)
-                    label(socket.caption, p.x + if (socket.output) -12f else 12f, p.y + 4f, 11f, ink,
-                        if (socket.output) Paint.Align.RIGHT else Paint.Align.LEFT)
+                    label(socket.caption, p.x + if (right) -12f else 12f, p.y + 4f, 11f, ink,
+                        if (right) Paint.Align.RIGHT else Paint.Align.LEFT)
                 }
             }
             draft?.let { (port, end) ->
                 val node = nodes.find { it.module.id == port.moduleId }
-                val socket = node?.right?.find { it.port == port }
-                if (node != null && socket != null) {
-                    val start = node.point(socket, node.position)
+                if (node != null) {
+                    val start = node.point(port, node.position)
                     val bend = max(32f, abs(start.x - end.x) * .45f)
+                    val delta = port.outward(bend)
                     val path = Path().apply {
                         moveTo(start.x, start.y)
-                        cubicTo(start.x + bend, start.y, end.x - bend, end.y, end.x, end.y)
+                        cubicTo(start.x + delta.x, start.y, end.x - delta.x, end.y, end.x, end.y)
                     }
-                    fill(accent); paint.style = Paint.Style.STROKE; paint.strokeWidth = 3f
+                    fill(accent)
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 3f
                     canvas.drawPath(path, paint)
                     canvas.drawCircle(end.x, end.y, 6f, paint)
                 }

@@ -16,6 +16,7 @@ import io.github.bszapp.wifitoolbox.service.FlowCommandResult
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldModuleHost
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModule
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModuleFactory
+import io.github.bszapp.wifitoolbox.service.world.modules.inputState
 import kotlinx.coroutines.runBlocking
 
 internal object SecurityAuditServiceModule : WorldServiceModuleFactory {
@@ -49,6 +50,8 @@ private class SecurityAuditRuntime(
     override fun prepare() = auditTasks.prepare()
 
     override fun activitySummary(): String? = auditTasks.activitySummary()
+
+    override fun routingState() = contract.inputState(host.flows.inputs(SecurityAuditInputPort.id))
 
     override fun setContainerAvailable(available: Boolean) {
         if (!available) auditTasks.stopAll()

@@ -42,10 +42,12 @@ object WorldTransport {
                 out.write(bytes)
             }
             out.writeLong(snapshot.revision)
+            out.writeBoolean(snapshot.paused)
+            out.writeInt(snapshot.interfaces.size)
+            snapshot.interfaces.forEach(out::writeUTF)
             out.writeInt(snapshot.modules.size)
             for ((index, module) in snapshot.modules.withIndex()) {
                 item(module, "模块[${index + 1}/${snapshot.modules.size}] ID=${module.id} 类型=${module.kind}")
-                out.writeUTF(snapshot.errors[module.id].orEmpty())
             }
             out.writeInt(snapshot.connections.size)
             snapshot.connections.forEachIndexed { index, connection ->
@@ -84,7 +86,9 @@ object WorldTransport {
                 }
                 val revision = input.readLong()
                 trace = "接收 修订=$revision"
-                val errors = mutableMapOf<Long, String>()
+                stage = "周期状态与网卡列表"
+                val paused = input.readBoolean()
+                val interfaces = List(input.readInt()) { input.readUTF() }
                 stage = "模块数"
                 val moduleCount = input.readInt()
                 Log.i(TAG, "$trace 模块数=$moduleCount 下一偏移=${counted.offset}")
@@ -93,8 +97,6 @@ object WorldTransport {
                         val entry = "模块[${index + 1}/$moduleCount]"
                         val module = item(WorldModule::class.java, entry)
                         add(module)
-                        stage = "$entry ID=${module.id} 状态文本"
-                        input.readUTF().takeIf { it.isNotEmpty() }?.let { errors[module.id] = it }
                         Log.d(TAG, "$trace $entry ID=${module.id} 类型=${module.kind} 下一偏移=${counted.offset}")
                     }
                 }
@@ -112,7 +114,7 @@ object WorldTransport {
                 stage = "流结尾"
                 check(input.read() == -1) { "世界快照含有多余数据" }
                 Log.i(TAG, "$trace 读取完成 字节数=${counted.offset}")
-                WorldSnapshot(revision, modules, connections, errors)
+                WorldSnapshot(revision, modules, connections, interfaces, paused)
             }
         } catch (error: Exception) {
             Log.e(TAG, "$trace 读取失败 阶段=$stage 已读字节数=${counted.offset}", error)

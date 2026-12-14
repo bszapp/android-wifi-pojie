@@ -3,6 +3,8 @@ package io.github.bszapp.wifitoolbox.contract.world.modules
 import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.WorldRecipe
+import io.github.bszapp.wifitoolbox.contract.world.WorldConfiguration
+import io.github.bszapp.wifitoolbox.contract.world.WorldPortSide
 import io.github.bszapp.wifitoolbox.contract.world.modules.androidNetwork.AndroidNetworkModule
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.CaptureModule
 import io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerModule
@@ -14,12 +16,13 @@ import io.github.bszapp.wifitoolbox.contract.settings.SettingItem
 import android.os.Parcelable
 import kotlinx.parcelize.Parcelize
 
-enum class WorldModulePortDirection { INPUT, OUTPUT }
+enum class WorldModulePortDirection { INPUT, OUTPUT, LINE }
 
 @Parcelize
 data class WorldModulePort(
     val id: String,
     val direction: WorldModulePortDirection,
+    val side: WorldPortSide = if (direction == WorldModulePortDirection.OUTPUT) WorldPortSide.RIGHT else WorldPortSide.LEFT,
 ) : Parcelable
 
 interface WorldModuleContract {
@@ -27,6 +30,7 @@ interface WorldModuleContract {
     val recipes: List<WorldRecipe>
     val ports: List<WorldModulePort>
     val actions: Set<WorldAction>
+    val defaultConfiguration: WorldConfiguration? get() = null
     fun settings(): List<SettingItem> = emptyList()
 }
 
@@ -36,6 +40,12 @@ val WorldModuleContract.inputPorts: List<WorldModulePort>
 val WorldModuleContract.outputPorts: List<WorldModulePort>
     get() = ports.filter { it.direction == WorldModulePortDirection.OUTPUT }
 
+val WorldModuleContract.leftPorts: List<WorldModulePort>
+    get() = ports.filter { it.side == WorldPortSide.LEFT }
+
+val WorldModuleContract.rightPorts: List<WorldModulePort>
+    get() = ports.filter { it.side == WorldPortSide.RIGHT }
+
 val worldModuleContracts: List<WorldModuleContract> = listOf(
     AndroidNetworkModule,
     NetworkInterfaceModule,
@@ -44,6 +54,12 @@ val worldModuleContracts: List<WorldModuleContract> = listOf(
     ConnectionModule,
     SecurityAuditModule,
     CaptureModule,
+    SplitterModule,
+    FilterModule,
+    OneWayValveModule,
+    ControlValveModule,
+    LogicGeneratorModule,
+    LogicCalculatorModule,
 )
 
 val worldModuleKinds: List<ModuleKind> = worldModuleContracts.map(WorldModuleContract::kind)

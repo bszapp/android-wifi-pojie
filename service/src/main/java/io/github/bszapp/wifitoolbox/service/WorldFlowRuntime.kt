@@ -1,43 +1,32 @@
 package io.github.bszapp.wifitoolbox.service
 
-import android.os.SystemClock
-import android.util.Log
-import io.github.bszapp.wifitoolbox.contract.world.FlowType
-import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
-import io.github.bszapp.wifitoolbox.contract.world.modules.inputPorts
-import io.github.bszapp.wifitoolbox.contract.world.modules.outputPorts
-import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
-import io.github.bszapp.wifitoolbox.service.world.flow.managed.ManagedEventSink
-import io.github.bszapp.wifitoolbox.service.world.flow.managed.ManagedConnectionState
-import io.github.bszapp.wifitoolbox.service.world.flow.managed.ManagedRequest
-import io.github.bszapp.wifitoolbox.service.world.flow.managed.ManagedResult
-import io.github.bszapp.wifitoolbox.service.world.flow.managed.ManagedState
+import io.github.bszapp.wifitoolbox.contract.world.*
+import io.github.bszapp.wifitoolbox.contract.world.modules.*
 import java.util.UUID
-import java.util.concurrent.Executors
-import java.util.concurrent.Future
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.receiveAsFlow
 
-internal data class WorldInputSource(
-    val id: String,
-    val type: FlowType,
-)
+internal data class WorldInputSource(val id: String, val type: FlowType)
 
 internal interface WorldPublishedFlow : AutoCloseable {
-    val id: String
     val type: FlowType
     val demands: StateFlow<Set<String>>
     val suppliedDemandIds: Set<String>
+    var onNotificationFailure: ((String, IllegalStateException) -> Unit)?
     fun supply(demandId: String, value: WorldFlow)
     fun withdraw(demandId: String)
+    fun notifyChanged(demandId: String)
+}
+
+/** 由拥有者显式调用。需求汇总本身不改变任何普通流的供给。 */
+internal fun WorldPublishedFlow.supplyAll(value: WorldFlow) {
+    val current = demands.value
+    (suppliedDemandIds - current).forEach(::withdraw)
+    current.forEach { demandId -> supply(demandId, value) }
 }
 
 internal interface WorldModuleFlows {
@@ -51,499 +40,402 @@ internal interface WorldModuleFlows {
     fun monitorBackend(endpoint: Long, backend: MonitorFlowBackend): MonitorFlow
 }
 
-internal fun WorldPublishedFlow.supplyAll(value: WorldFlow) {
-    val current = demands.value
-    (suppliedDemandIds - current).forEach(::withdraw)
-    current.forEach { demandId -> supply(demandId, value) }
-}
-
-/** 当前应用的普通直连兼容层；模块侧接口与完整世界保持一致。 */
+/** 物理编辑和Tick在世界队列串行执行。模块随时可以通过自己的端口访问当前供给。 */
 internal class WorldFlowRuntime(
     private val router: WorldRouter,
+    private val lock: Any,
+    private val isOpen: (Long) -> Boolean,
 ) : AutoCloseable {
-    private data class InputPortKey(val module: Long, val port: String)
-    private data class DemandKey(val input: InputPortKey, val flow: String)
-    private data class Demand(val id: String, val key: DemandKey)
-    private data class InputBinding(val id: String, val demand: String)
+    // 定位失败只描述本次调用，向模块暴露内部调用栈会泄露单向阀等线路结构。
+    private class LocationFailure : IllegalStateException("通信定位失败") {
+        override fun fillInStackTrace(): Throwable = this
+    }
 
-    private inner class Publication(
-        val owner: Long,
-        val port: String,
-        override val type: FlowType,
-        val name: String,
-    ) : WorldPublishedFlow {
-        override val id: String = newIdentity()
-        private val mutableDemands = MutableStateFlow<Set<String>>(emptySet())
-        override val demands: StateFlow<Set<String>> = mutableDemands.asStateFlow()
-        private val supplies = linkedMapOf<String, WorldFlow>()
-        private var closed = false
+    private data class Key(val flow: Long, val demand: String)
+    private data class Observation(val type: FlowType, val contributors: Set<Long>)
+    private sealed interface Supply {
+        class Direct(val value: WorldFlow, val notifications: Job?) : Supply
+        class Proxy(val upstream: Key) : Supply
+    }
 
-        override val suppliedDemandIds: Set<String>
-            @Synchronized get() = supplies.keys.toSet()
+    private class Binding(val source: WorldInputSource) {
+        // 订阅时先索取一次。后续信号只触发重读，不携带状态或任务结果。
+        val changes = MutableSharedFlow<Unit>(replay = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+            .apply { tryEmit(Unit) }
+    }
 
-        @Synchronized
-        override fun supply(demandId: String, value: WorldFlow) {
-            check(!closed) { "数据流已撤销" }
-            require(flowType(value) == type) { "供给协议与数据流类型不一致" }
-            require(demandId in mutableDemands.value) { "供需身份不属于当前数据流" }
-            supplies[demandId] = value
+    private inner class Input(val port: WorldPort) {
+        val demands = linkedSetOf<Key>()
+        var bindings = emptyMap<Key, Binding>()
+        private var nextSource = 1L
+
+        fun update(visible: Set<Long>) {
+            demands.removeAll { it.flow !in visible }
+            val retained = demands.mapTo(hashSetOf()) { it.flow }
+            for (id in visible) if (id !in retained) request(id)
         }
 
-        @Synchronized
-        override fun withdraw(demandId: String) {
-            supplies.remove(demandId)
+        fun request(id: Long): Key {
+            // 旧观察仍可指向已销毁的原流。这种申请没有可接收汇总的拥有者。
+            val demand = flows[id]?.allocateDemand() ?: UUID.randomUUID().toString()
+            return Key(id, demand).also { demands.add(it) }
         }
 
-        @Synchronized
-        fun supply(demandId: String): WorldFlow? = supplies[demandId]
-
-        fun updateDemands(value: Set<String>) {
-            synchronized(this) {
-                supplies.keys.retainAll(value)
-                mutableDemands.value = value
+        fun deliver(records: Map<Key, FlowType>): Boolean {
+            if (records.keys == bindings.keys) return false
+            bindings = records.mapValues { (key, type) ->
+                bindings[key] ?: run {
+                    val source = UUID(UUID.randomUUID().mostSignificantBits, nextSource++).toString()
+                    Binding(WorldInputSource(source, type))
+                }
             }
+            return true
+        }
+    }
+
+    private val backends = WorldFlowBackends()
+    private val adapters = WorldFlowAdapters(backends)
+    private val modules = mutableMapOf<Long, Access>()
+    private val inputs = linkedMapOf<WorldPort, Input>()
+    private var nextFlow = 1L
+    private val flows = linkedMapOf<Long, Publication>()
+    private val references = mutableMapOf<WorldPort, MutableMap<Long, Set<Long>>>()
+    private val propagation = mutableMapOf<WorldPort, Map<Long, Observation>>()
+    private val valves = mutableMapOf<Long, Valve>()
+
+    private inner class Publication(val port: WorldPort, override val type: FlowType) : WorldPublishedFlow {
+        val id = nextFlow++
+        val supplies = mutableMapOf<String, Supply>()
+        private val summary = MutableStateFlow<Set<String>>(emptySet())
+        private val demandIds = hashMapOf<String, Boolean>()
+        override val demands = summary.asStateFlow()
+        override val suppliedDemandIds get() = synchronized(lock) { supplies.keys.toSet() }
+        @Volatile override var onNotificationFailure: ((String, IllegalStateException) -> Unit)? = null
+
+        fun allocateDemand(): String {
+            var demand: String
+            do {
+                demand = UUID.randomUUID().toString()
+            } while (demandIds.putIfAbsent(demand, false) != null)
+            return demand
+        }
+
+        fun deliver(ids: Set<String>) {
+            if (summary.value == ids) return
+            for (id in ids) demandIds[id] = true
+            summary.value = java.util.Collections.unmodifiableSet(ids)
+            if (port.moduleId !in valves) modules.getValue(port.moduleId).changed()
+        }
+
+        override fun supply(demandId: String, value: WorldFlow) {
+            synchronized(lock) {
+                check(flows[id] === this) { "数据流已销毁" }
+                require(demandIds[demandId] == true) { "供需身份未交付" }
+                require(value.protocolType == type) { "供给协议与数据流类型不符" }
+                if ((supplies[demandId] as? Supply.Direct)?.value === value) return
+                withdraw(demandId)
+                val job = adapters.observe(value) {
+                    try {
+                        notifyChanged(demandId)
+                    } catch (failure: LocationFailure) {
+                        onNotificationFailure?.invoke(demandId, failure)
+                    }
+                }
+                supplies[demandId] = Supply.Direct(value, job)
+            }
+        }
+
+        override fun withdraw(demandId: String) {
+            synchronized(lock) { (supplies.remove(demandId) as? Supply.Direct)?.notifications?.cancel() }
+        }
+
+        override fun notifyChanged(demandId: String) {
+            val binding = synchronized(lock) { downstream(Key(id, demandId)) }
+            binding.changes.tryEmit(Unit)
         }
 
         override fun close() {
-            synchronized(this) {
-                if (closed) return
-                closed = true
-                supplies.clear()
-                mutableDemands.value = emptySet()
+            synchronized(lock) {
+                if (flows.remove(id) == null) return
+                onNotificationFailure = null
+                supplies.keys.toList().forEach(::withdraw)
+                references.values.forEach { it.remove(id) }
+                demandIds.clear()
+                summary.value = emptySet()
             }
-            removePublication(id)
         }
     }
 
-    private inner class ModuleAccess(private val module: Long) : WorldModuleFlows {
-        override fun inputs(portId: String): List<WorldInputSource> = synchronized(lock) {
-            requireInputPort(module, portId)
-            inputResults[InputPortKey(module, portId)].orEmpty()
-        }
-
-        override fun interfaceFlow(portId: String, inputSourceId: String): InterfaceFlow =
-            resolve(module, portId, inputSourceId, FlowType.INTERFACE) as InterfaceFlow
-
-        override fun managedFlow(portId: String, inputSourceId: String): ManagedFlow {
-            val proxy = synchronized(lock) {
-                resolve(module, portId, inputSourceId, FlowType.MANAGED)
-                managedProxies.getOrPut(Triple(module, portId, inputSourceId)) {
-                    ManagedInputProxy(module, portId, inputSourceId)
-                }
-            }
-            proxy.refresh()
-            return proxy
-        }
-
-        override fun monitorFlow(portId: String, inputSourceId: String): MonitorFlow =
-            MonitorInputProxy(module, portId, inputSourceId)
-
-        override fun scanFlow(portId: String, inputSourceId: String): ScanFlow {
-            val proxy = synchronized(lock) {
-                resolve(module, portId, inputSourceId, FlowType.SCAN)
-                scanProxies.getOrPut(Triple(module, portId, inputSourceId)) {
-                    ScanInputProxy(module, portId, inputSourceId)
-                }
-            }
-            proxy.refresh()
-            return proxy
-        }
-
-        override fun publish(portId: String, type: FlowType, name: String): WorldPublishedFlow =
-            publishFlow(module, portId, type, name)
-
-        override fun managedBackend(endpoint: Long, backend: ManagedFlowBackend): ManagedFlow =
-            BackendManagedFlow(endpoint, backend)
-
-        override fun monitorBackend(endpoint: Long, backend: MonitorFlowBackend): MonitorFlow =
-            BackendMonitorFlow(endpoint, backend)
+    private fun publish(port: WorldPort, type: FlowType, contributors: Set<Long>): Publication {
+        val publication = Publication(port, type)
+        flows[publication.id] = publication
+        references.getOrPut(port) { mutableMapOf() }[publication.id] = contributors
+        return publication
     }
 
-    private val lock = Any()
-    private val publications = linkedMapOf<String, Publication>()
-    private val demands = linkedMapOf<DemandKey, Demand>()
-    private val inputBindings = linkedMapOf<InputPortKey, LinkedHashMap<String, InputBinding>>()
-    private val inputResults = linkedMapOf<InputPortKey, List<WorldInputSource>>()
-    private val moduleAccess = linkedMapOf<Long, ModuleAccess>()
-    private val managedProxies = linkedMapOf<Triple<Long, String, String>, ManagedInputProxy>()
-    private val scanProxies = linkedMapOf<Triple<Long, String, String>, ScanInputProxy>()
-    private val usedIdentities = hashSetOf<String>()
-    private val executor = Executors.newCachedThreadPool { task ->
-        Thread(task, "world-flow-operation").apply { isDaemon = true }
-    }
+    private inner class Access(
+        val module: Long,
+        val ports: Map<String, WorldPort>,
+        val outputs: Set<String>,
+        val changed: () -> Unit,
+    ) : WorldModuleFlows {
+        private fun input(portId: String): Input = requireNotNull(inputs[ports[portId]]) { "输入口不存在" }
 
-    fun module(module: Long): WorldModuleFlows = synchronized(lock) {
-        router.requireModule(module)
-        moduleAccess.getOrPut(module) { ModuleAccess(module) }
-    }
-
-    fun tick() {
-        val proxies = synchronized(lock) {
-            val modules = router.snapshot().modules
-            val liveModules = modules.mapTo(hashSetOf()) { it.id }
-            publications.values.filter { it.owner !in liveModules }.map { it.id }.forEach(::removePublication)
-            demands.keys.filter { it.input.module !in liveModules }.forEach(demands::remove)
-
-            val visible = linkedMapOf<InputPortKey, List<Publication>>()
-            modules.forEach { item ->
-                val contract = worldModuleContract(item.kind)
-                contract.inputPorts.forEach { port ->
-                    val key = InputPortKey(item.id, port.id)
-                    visible[key] = publications.values.filter { publication ->
-                        router.samePotential(
-                            router.port(publication.owner, publication.port, WorldModulePortDirection.OUTPUT),
-                            router.port(item.id, port.id, WorldModulePortDirection.INPUT),
-                        )
-                    }
-                }
-            }
-
-            val wanted = visible.flatMap { (input, flows) ->
-                flows.map { flow -> DemandKey(input, flow.id) }
-            }.toSet()
-            demands.keys.filter { it !in wanted }.forEach(demands::remove)
-            wanted.forEach { key -> demands.getOrPut(key) { Demand(newIdentity(), key) } }
-
-            publications.values.forEach { publication ->
-                publication.updateDemands(demands.values.filter { it.key.flow == publication.id }
-                    .mapTo(linkedSetOf()) { it.id })
-            }
-
-            visible.forEach { (input, flows) ->
-                val bindings = inputBindings.getOrPut(input) { linkedMapOf() }
-                val activeDemands = flows.mapNotNull { flow -> demands[DemandKey(input, flow.id)] }.associateBy(Demand::id)
-                bindings.keys.filter { demandId ->
-                    val demand = activeDemands[demandId]
-                    demand == null || publications[demand.key.flow]?.supply(demandId) == null
-                }.forEach(bindings::remove)
-                activeDemands.values.forEach { demand ->
-                    val publication = publications[demand.key.flow] ?: return@forEach
-                    if (publication.supply(demand.id) != null) {
-                        bindings.getOrPut(demand.id) { InputBinding(newIdentity(), demand.id) }
-                    }
-                }
-                inputResults[input] = bindings.values.mapNotNull { binding ->
-                    val demand = activeDemands[binding.demand] ?: return@mapNotNull null
-                    val publication = publications[demand.key.flow] ?: return@mapNotNull null
-                    WorldInputSource(binding.id, publication.type)
-                }
-            }
-            inputResults.keys.filter { it !in visible }.forEach(inputResults::remove)
-            inputBindings.keys.filter { it !in visible }.forEach(inputBindings::remove)
-            managedProxies.values.toList() to scanProxies.values.toList()
+        override fun inputs(portId: String) = synchronized(lock) {
+            input(portId).bindings.values.map { it.source }
         }
-        proxies.first.forEach(ManagedInputProxy::refresh)
-        proxies.second.forEach(ScanInputProxy::refresh)
+
+        override fun publish(portId: String, type: FlowType, name: String) = synchronized(lock) {
+            check(modules[module] === this) { "模块已移除" }
+            require(portId in outputs) { "输出口不存在" }
+            publish(ports.getValue(portId), type, setOf(module))
+        }
+
+        private fun channel(portId: String, sourceId: String): FlowChannel {
+            fun locate(): Map.Entry<Key, Binding> = inputs[ports[portId]]?.bindings?.entries
+                ?.firstOrNull { it.value.source.id == sourceId } ?: throw LocationFailure()
+            val changes = synchronized(lock) { locate().value.changes }
+            return FlowChannel(changes, read = {
+                synchronized(lock) { upstream(locate().key) }
+            }, receive = { provider ->
+                synchronized(lock) {
+                    val entry = locate()
+                    val key = origin(entry.key)
+                    val current = supply(key) as Supply.Direct
+                    if (current.value !== provider || downstream(key) !== entry.value) throw LocationFailure()
+                }
+            })
+        }
+
+        override fun interfaceFlow(portId: String, inputSourceId: String) =
+            adapters.interfaceFlow(channel(portId, inputSourceId))
+        override fun managedFlow(portId: String, inputSourceId: String) =
+            adapters.managed(channel(portId, inputSourceId))
+        override fun monitorFlow(portId: String, inputSourceId: String) =
+            adapters.monitor(channel(portId, inputSourceId))
+        override fun scanFlow(portId: String, inputSourceId: String) =
+            adapters.scan(channel(portId, inputSourceId))
+        override fun managedBackend(endpoint: Long, backend: ManagedFlowBackend) = backends.managed(endpoint, backend)
+        override fun monitorBackend(endpoint: Long, backend: MonitorFlowBackend) = backends.monitor(endpoint, backend)
     }
 
-    fun removeModule(module: Long) = synchronized(lock) {
-        publications.values.filter { it.owner == module }.map { it.id }.forEach(::removePublication)
-        demands.keys.filter { it.input.module == module }.forEach(demands::remove)
-        inputBindings.keys.filter { it.module == module }.forEach(inputBindings::remove)
-        inputResults.keys.filter { it.module == module }.forEach(inputResults::remove)
-        moduleAccess.remove(module)
-        managedProxies.keys.filter { it.first == module }.forEach(managedProxies::remove)
-        scanProxies.keys.filter { it.first == module }.forEach(scanProxies::remove)
+    private fun supply(key: Key): Supply = flows[key.flow]?.supplies?.get(key.demand) ?: throw LocationFailure()
+
+    private fun origin(start: Key): Key {
+        var key = start
+        while (true) {
+            val proxy = supply(key) as? Supply.Proxy ?: return key
+            key = proxy.upstream
+        }
+    }
+
+    private fun upstream(key: Key): WorldFlow = (supply(origin(key)) as Supply.Direct).value
+
+    private fun downstream(start: Key): Binding {
+        var key = start
+        while (true) {
+            supply(key)
+            val input = inputs.values.firstOrNull { key in it.demands } ?: throw LocationFailure()
+            val binding = input.bindings[key] ?: throw LocationFailure()
+            val valve = valves[input.port.moduleId] ?: return binding
+            key = valve.downstream(key)
+        }
+    }
+
+    fun attach(item: WorldModule, topology: WorldTopology, changed: () -> Unit): WorldModuleFlows = synchronized(lock) {
+        val contract = worldModuleContract(item.kind)
+        val ports = contract.ports.associate { it.id to topology.port(item.id, it.id) }
+        val outputs = contract.outputPorts.mapTo(mutableSetOf()) { it.id }
+        val access = Access(item.id, ports, outputs, changed)
+        modules[item.id] = access
+        for (port in contract.inputPorts) {
+            val physical = ports.getValue(port.id)
+            inputs[physical] = Input(physical)
+        }
+        when (contract) {
+            OneWayValveModule -> {
+                val input = Input(ports.getValue("in"))
+                inputs[input.port] = input
+                valves[item.id] = Valve(input, ports.getValue("out"))
+                propagation[input.port] = emptyMap()
+            }
+            FilterModule, ControlValveModule -> {
+                propagation[ports.getValue("a")] = emptyMap()
+                propagation[ports.getValue("b")] = emptyMap()
+            }
+        }
+        access
+    }
+
+    fun removeModule(id: Long) = synchronized(lock) {
+        val module = modules.remove(id) ?: return@synchronized
+        valves.remove(id)
+        for (port in module.ports.values) {
+            inputs.remove(port)
+            propagation.remove(port)
+            references.remove(port)
+        }
+        flows.values.filter { it.port.moduleId == id }.forEach { it.close() }
+    }
+
+    private fun observe(port: WorldPort): Map<Long, Observation> {
+        val result = linkedMapOf<Long, Observation>()
+        for (neighbor in router.topology.potential(port)) {
+            for ((id, contributors) in references[neighbor].orEmpty()) {
+                val merged = result[id]?.contributors.orEmpty() + contributors
+                result[id] = Observation(flows.getValue(id).type, merged)
+            }
+        }
+        return result
     }
 
     fun connectionTypes(): Map<String, Set<FlowType>> = synchronized(lock) {
-        router.connectionIds().associateWith { connection ->
-            publications.values.filter { publication ->
-                router.connectionSharesPotential(
-                    connection,
-                    router.port(publication.owner, publication.port, WorldModulePortDirection.OUTPUT),
-                )
-            }.mapTo(linkedSetOf()) { it.type }
+        router.topology.connections.associate { pipe ->
+            pipe.id to observe(pipe.ports.first()).values.mapTo(mutableSetOf()) { it.type }
         }
     }
 
-    private fun publishFlow(module: Long, portId: String, type: FlowType, name: String): Publication =
-        synchronized(lock) {
-            requireOutputPort(module, portId)
-            Publication(module, portId, type, name).also { publications[it.id] = it }
+    private fun transmit(source: WorldPort, target: WorldPort, allowed: (FlowType) -> Boolean) {
+        val result = mutableMapOf<Long, Set<Long>>()
+        for ((id, observation) in propagation.getValue(source)) {
+            if (source.moduleId !in observation.contributors && id in flows && allowed(observation.type)) {
+                result[id] = observation.contributors + source.moduleId
+            }
+        }
+        references[target] = result
+    }
+
+    private inner class CopyFlow(val publication: Publication) {
+        val pairs = linkedMapOf<String, Key>()
+    }
+
+    private inner class Valve(val input: Input, val output: WorldPort) {
+        private val copies = linkedMapOf<Long, CopyFlow>()
+
+        fun propagate() {
+            val eligible = propagation.getValue(input.port).filterValues { output.moduleId !in it.contributors }
+            for (original in copies.keys - eligible.keys) {
+                val copy = copies.remove(original)!!
+                input.demands.removeAll(copy.pairs.values.toSet())
+                copy.publication.close()
+            }
+            for ((original, observation) in eligible) {
+                val contributors = observation.contributors + output.moduleId
+                val copy = copies.getOrPut(original) { CopyFlow(publish(output, observation.type, contributors)) }
+                references.getValue(output)[copy.publication.id] = contributors
+                updateSupplies(copy)
+            }
         }
 
-    private fun removePublication(id: String) = synchronized(lock) {
-        publications.remove(id) ?: return@synchronized
-        demands.keys.filter { it.flow == id }.forEach(demands::remove)
-    }
-
-    private fun resolve(module: Long, portId: String, inputSourceId: String, type: FlowType): WorldFlow =
-        synchronized(lock) {
-            requireInputPort(module, portId)
-            val input = InputPortKey(module, portId)
-            val binding = inputBindings[input].orEmpty().values.singleOrNull { it.id == inputSourceId }
-                ?: error("输入源已移除")
-            val demand = demands.values.singleOrNull { it.id == binding.demand }
-                ?: error("输入需求已移除")
-            val publication = publications[demand.key.flow] ?: error("数据流已撤销")
-            require(publication.type == type) { "输入源类型不匹配" }
-            publication.supply(demand.id) ?: error("供给已撤销")
+        fun select(limit: Int?) {
+            for ((original, copy) in copies) {
+                val demands = copy.publication.demands.value
+                val retained = copy.pairs.keys.filter { it in demands }
+                val selected = (retained + (demands - retained)).take(limit ?: demands.size).toSet()
+                for (id in copy.pairs.keys - selected) input.demands.remove(copy.pairs.remove(id))
+                for (id in selected) copy.pairs.getOrPut(id) { input.request(original) }
+                updateSupplies(copy)
+            }
         }
 
-    private fun requireInputPort(module: Long, portId: String) {
-        val contract = worldModuleContract(router.requireModule(module).kind)
-        require(contract.inputPorts.any { it.id == portId }) { "模块输入口不存在" }
-    }
-
-    private fun requireOutputPort(module: Long, portId: String) {
-        val contract = worldModuleContract(router.requireModule(module).kind)
-        require(contract.outputPorts.any { it.id == portId }) { "模块输出口不存在" }
-    }
-
-    private fun newIdentity(): String = generateSequence { UUID.randomUUID().toString() }
-        .first(usedIdentities::add)
-
-    private fun flowType(value: WorldFlow): FlowType = when (value) {
-        is InterfaceFlow -> FlowType.INTERFACE
-        is ManagedFlow -> FlowType.MANAGED
-        is MonitorFlow -> FlowType.MONITOR
-        is ScanFlow -> FlowType.SCAN
-    }
-
-    private inner class ManagedInputProxy(
-        private val module: Long,
-        private val port: String,
-        private val source: String,
-    ) : ManagedFlow {
-        private val mutableState = MutableStateFlow(resolveFlow().state.value)
-        override val state: StateFlow<ManagedState> = mutableState.asStateFlow()
-        override val upstreamName: String
-            get() = publicationName(module, port, source, FlowType.MANAGED)
-
-        fun refresh() {
-            runCatching {
-                val flow = resolveFlow()
-                if (flow is BackendManagedFlow) flow.refresh()
-                flow.state.value
-            }.onSuccess { mutableState.value = it }
+        private fun updateSupplies(copy: CopyFlow) {
+            val supplies = copy.publication.supplies
+            for (id in supplies.keys.toList()) {
+                val key = (supplies[id] as Supply.Proxy).upstream
+                if (copy.pairs[id] != key || key !in input.bindings) supplies.remove(id)
+            }
+            for ((id, key) in copy.pairs) {
+                if (key in input.bindings) supplies.getOrPut(id) { Supply.Proxy(key) }
+            }
         }
 
-        override fun <Result> execute(command: ManagedCommand<Result>): ManagedOperation<Result> =
-            resolveFlow().execute(command)
-
-        private fun resolveFlow() = resolve(module, port, source, FlowType.MANAGED) as ManagedFlow
-    }
-
-    private inner class MonitorInputProxy(
-        private val module: Long,
-        private val port: String,
-        private val source: String,
-    ) : MonitorFlow {
-        override fun open(): MonitorInput =
-            (resolve(module, port, source, FlowType.MONITOR) as MonitorFlow).open()
-    }
-
-    private inner class ScanInputProxy(
-        private val module: Long,
-        private val port: String,
-        private val source: String,
-    ) : ScanFlow {
-        private val mutableState = MutableStateFlow(resolveFlow().state.value)
-        override val state: StateFlow<ScanState> = mutableState.asStateFlow()
-
-        fun refresh() {
-            runCatching { resolveFlow().state.value }.onSuccess { mutableState.value = it }
+        fun downstream(key: Key): Key {
+            val copy = copies[key.flow] ?: throw LocationFailure()
+            val entry = copy.publication.supplies.entries.firstOrNull {
+                (it.value as Supply.Proxy).upstream == key
+            } ?: throw LocationFailure()
+            return Key(copy.publication.id, entry.key)
         }
-
-        override suspend fun scan(): FlowCommandResult = resolveFlow().scan()
-        private fun resolveFlow() = resolve(module, port, source, FlowType.SCAN) as ScanFlow
     }
 
-    private fun publicationName(module: Long, port: String, source: String, type: FlowType): String =
-        synchronized(lock) {
-            val input = InputPortKey(module, port)
-            val binding = inputBindings[input].orEmpty().values.singleOrNull { it.id == source }
-                ?: error("输入源已移除")
-            val demand = demands.values.singleOrNull { it.id == binding.demand }
-                ?: error("输入需求已移除")
-            val publication = publications[demand.key.flow] ?: error("数据流已撤销")
-            require(publication.type == type) { "输入源类型不匹配" }
-            publication.name
+    fun configure(id: Long) = synchronized(lock) {
+        val configuration = router.topology.modules.getValue(id).configuration
+        if (configuration is WorldConfiguration.Valve) valves.getValue(id).select(configuration.limit)
+    }
+
+    private fun propagate(module: WorldModule) {
+        val ports = modules.getValue(module.id).ports
+        val allowed: (FlowType) -> Boolean = when (worldModuleContract(module.kind)) {
+            OneWayValveModule -> return valves.getValue(module.id).propagate()
+            FilterModule -> (module.configuration as WorldConfiguration.Filter).types::contains
+            ControlValveModule -> {
+                val open = isOpen(module.id)
+                return transmitBoth(ports) { open }
+            }
+            else -> return
         }
+        transmitBoth(ports, allowed)
+    }
 
-    private inner class BackendManagedFlow(
-        private val endpoint: Long,
-        private val backend: ManagedFlowBackend,
-    ) : ManagedFlow {
-        private val mutableState = MutableStateFlow(readState())
-        override val state: StateFlow<ManagedState> = mutableState.asStateFlow()
-        override val upstreamName: String = ""
+    private fun transmitBoth(ports: Map<String, WorldPort>, allowed: (FlowType) -> Boolean) {
+        val a = ports.getValue("a")
+        val b = ports.getValue("b")
+        transmit(a, b, allowed)
+        transmit(b, a, allowed)
+    }
 
-        override fun <Result> execute(command: ManagedCommand<Result>): ManagedOperation<Result> {
-            val submittedAt = SystemClock.elapsedRealtime()
-            return BufferedManagedOperation(executor, { backend.accepts(endpoint) }, {
-                if (command is ManagedCommand.Wps) backend.cancelWps(endpoint)
-            }) { sink ->
-                val backendStartedAt = SystemClock.elapsedRealtime()
-                try {
-                    @Suppress("UNCHECKED_CAST")
-                    when (command) {
-                        ManagedCommand.Scan -> backend.execute(endpoint, ManagedRequest.Scan, sink).let { Unit }
-                        is ManagedCommand.Connect -> backend.execute(
-                            endpoint, ManagedRequest.Connect(command.request), sink,
-                        ) as ManagedResult.Connection
-                        is ManagedCommand.Disconnect -> backend.execute(
-                            endpoint, ManagedRequest.Disconnect(command.connectionId), sink,
-                        ).let { Unit }
-                        is ManagedCommand.Wps -> backend.execute(
-                            endpoint, ManagedRequest.Wps(command.request), sink,
-                        ) as ManagedResult.Wps
-                    } as Result
-                } finally {
-                    refresh()
-                    if (Log.isLoggable("WorldAuditPerfTest", Log.DEBUG)) {
-                        Log.d("WorldAuditPerfTest", "flow.end endpoint=$endpoint " +
-                            "command=${command.javaClass.simpleName} " +
-                            "backendMs=${SystemClock.elapsedRealtime() - backendStartedAt} " +
-                            "totalMs=${SystemClock.elapsedRealtime() - submittedAt}")
+    fun tick() {
+        val topology = router.topology
+        if (topology.paused) return
+
+        // 1. 逐口取得，普通输入更新需求，单向阀使用已维护的需求。
+        val observations = propagation.keys.associateWith { synchronized(lock) { observe(it) } }
+        val records = inputs.values.associateWith { input ->
+            synchronized(lock) {
+                if (input.port.moduleId !in valves) input.update(observe(input.port).keys)
+                buildMap {
+                    for (key in input.demands) {
+                        val flow = flows[key.flow] ?: continue
+                        if (key.demand in flow.supplies) put(key, flow.type)
                     }
                 }
             }
         }
 
-        fun refresh() {
-            mutableState.value = readState()
+        // 2. 先完成同一模块全部端口的交付，再通知其独立的业务队列。
+        synchronized(lock) {
+            propagation.putAll(observations)
+            val changed = linkedSetOf<Long>()
+            for ((input, result) in records) {
+                if (input.deliver(result) && input.port.moduleId !in valves) changed.add(input.port.moduleId)
+            }
+            changed.forEach { modules.getValue(it).changed() }
         }
 
-        private fun readState(): ManagedState = runCatching { backend.state(endpoint) }.getOrNull()
-            ?: ManagedState(false, false, emptyList(), null, false, false)
-    }
+        // 3. 两个方向只读已交付的观察记录。
+        for (id in observations.keys.mapTo(linkedSetOf()) { it.moduleId }) {
+            synchronized(lock) { propagate(topology.modules.getValue(id)) }
+        }
 
-    private inner class BackendMonitorFlow(
-        private val endpoint: Long,
-        private val backend: MonitorFlowBackend,
-    ) : MonitorFlow {
-        override fun open(): MonitorInput = object : MonitorInput {
-            private val closed = AtomicBoolean()
-            private val mutableState = MutableStateFlow(readState())
-            private val packetChannel = Channel<PcapRecord>(Channel.UNLIMITED)
-            private var subscription: AutoCloseable? = null
-            override val state: StateFlow<MonitorState> = mutableState.asStateFlow()
-            override val packets: Flow<PcapRecord> = packetChannel.receiveAsFlow()
-
-            override suspend fun setReceiving(enabled: Boolean): FlowCommandResult = runCatching {
-                ensureValid()
-                if (enabled && subscription == null) {
-                    backend.initialize(endpoint)
-                    subscription = backend.subscribe(endpoint, object : MonitorFlowBackend.Sink {
-                        override fun frame(header: ByteArray, bytes: ByteArray, offset: Int, length: Int) {
-                            if (!closed.get()) packetChannel.trySend(
-                                PcapRecord(header.copyOf(), bytes.copyOfRange(offset, offset + length)),
-                            )
-                        }
-                    })
-                } else if (!enabled) {
-                    subscription?.close()
-                    subscription = null
-                }
-                mutableState.value = readState()
-            }.fold({ FlowCommandResult(true, null) }, { FlowCommandResult(false, it.message) })
-
-            override suspend fun setChannel(value: MonitorChannelSetting): FlowCommandResult = runCatching {
-                ensureValid()
-                val applied = backend.setFrequency(endpoint, value.primaryMhz, value)
-                mutableState.value = MonitorState(backend.state(endpoint).channels, applied)
-            }.fold({ FlowCommandResult(true, null) }, { FlowCommandResult(false, it.message) })
-
-            private fun ensureValid() {
-                check(!closed.get()) { "MONITOR输入已关闭" }
-                check(backend.accepts(endpoint)) { "MONITOR供给已撤销" }
+        // 4. 先分别汇总所有流，避免本轮单向阀选取影响其他汇总。
+        val summaries = synchronized(lock) {
+            val result = flows.values.associateWith { linkedSetOf<String>() }
+            for (input in inputs.values) {
+                for (key in input.demands) flows[key.flow]?.let { result.getValue(it).add(key.demand) }
             }
+            result
+        }
 
-            private fun readState(): MonitorState = runCatching { backend.state(endpoint) }
-                .getOrElse { MonitorState(emptyList(), null) }
-
-            override fun close() {
-                if (!closed.compareAndSet(false, true)) return
-                runCatching { subscription?.close() }
-                subscription = null
-                packetChannel.close()
-            }
+        // 5. 交付时可能已有流被拥有者撤销。
+        synchronized(lock) {
+            for ((flow, ids) in summaries) if (flows[flow.id] === flow) flow.deliver(ids)
+            valves.keys.forEach(::configure)
         }
     }
 
     override fun close() {
-        synchronized(lock) {
-            publications.values.toList().forEach(WorldPublishedFlow::close)
-            demands.clear()
-            inputBindings.clear()
-            inputResults.clear()
-            moduleAccess.clear()
-            managedProxies.clear()
-            scanProxies.clear()
-        }
-        executor.shutdownNow()
-    }
-}
-
-private class BufferedManagedOperation<Result>(
-    executor: java.util.concurrent.ExecutorService,
-    private val stillValid: () -> Boolean,
-    private val cancelBackend: () -> Unit,
-    private val block: (ManagedEventSink) -> Result,
-) : ManagedOperation<Result> {
-    private val cancelled = AtomicBoolean()
-    private val started = AtomicBoolean()
-    private val finished = AtomicBoolean()
-    private val channel = Channel<ManagedEvent>(Channel.UNLIMITED)
-    private val completion = CompletableDeferred<Result>()
-    private val future = AtomicReference<Future<*>?>()
-    override val events: Flow<ManagedEvent> = channel.receiveAsFlow()
-
-    init {
-        val submitted = executor.submit {
-            started.set(true)
-            try {
-                val result = block(object : ManagedEventSink {
-                    override fun ensureRunning() {
-                        if (cancelled.get() || Thread.currentThread().isInterrupted) {
-                            throw InterruptedException("操作已取消")
-                        }
-                        check(stillValid()) { "供给已撤销" }
-                    }
-                    override fun userLog(text: String, time: Long) {
-                        channel.trySend(ManagedEvent.Log(time, text))
-                    }
-                    override fun connectionState(value: ManagedConnectionState) {
-                        channel.trySend(ManagedEvent.ConnectionProgress(value))
-                    }
-                    override fun wpsProgress(value: io.github.bszapp.wifitoolbox.contract.world.flow.WpsHandshakeProgress) {
-                        channel.trySend(ManagedEvent.WpsProgress(value))
-                    }
-                })
-                if (cancelled.get()) finishCancelled() else finishSuccess(result)
-            } catch (_: InterruptedException) {
-                finishCancelled()
-                Thread.interrupted()
-            } catch (error: Throwable) {
-                if (cancelled.get()) finishCancelled() else finishFailure(error)
-            }
-        }
-        future.set(submitted)
-        if (cancelled.get()) submitted.cancel(true)
-    }
-
-    override suspend fun await(): Result = completion.await()
-    override fun cancel() {
-        if (!cancelled.compareAndSet(false, true)) return
-        runCatching(cancelBackend)
-        future.get()?.cancel(true)
-        if (!started.get()) finishCancelled()
-    }
-    private fun finishSuccess(result: Result) {
-        if (!finished.compareAndSet(false, true)) return
-        channel.close()
-        completion.complete(result)
-    }
-    private fun finishFailure(error: Throwable) {
-        if (!finished.compareAndSet(false, true)) return
-        channel.close()
-        completion.completeExceptionally(error)
-    }
-    private fun finishCancelled() {
-        if (!finished.compareAndSet(false, true)) return
-        channel.close()
-        completion.cancel(CancellationException("操作已取消"))
+        synchronized(lock) { modules.keys.toList().forEach(::removeModule) }
+        adapters.close()
+        backends.close()
     }
 }

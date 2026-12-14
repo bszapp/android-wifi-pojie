@@ -4,17 +4,16 @@ import android.os.Parcelable
 import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.parcelize.Parcelize
-import io.github.bszapp.wifitoolbox.contract.world.flow.WorldManagedInputState
-import io.github.bszapp.wifitoolbox.contract.world.flow.WorldScan
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
-import io.github.bszapp.wifitoolbox.contract.world.modules.inputPorts
-import io.github.bszapp.wifitoolbox.contract.world.modules.outputPorts
+import io.github.bszapp.wifitoolbox.contract.world.modules.leftPorts
+import io.github.bszapp.wifitoolbox.contract.world.modules.rightPorts
 
 enum class FlowType(val label: String) {
     INTERFACE("网卡接口"),
     MANAGED("managed控制流"),
     MONITOR("monitor控制流"),
     SCAN("扫描控制流"),
+    LOGIC("逻辑流"),
 }
 
 @Parcelize
@@ -25,15 +24,19 @@ data class ModuleKind(
     val external: Boolean = false,
 ) : Parcelable
 
-fun ModuleKind.leftPortCount(): Int = worldModuleContract(this).inputPorts.size
+fun ModuleKind.leftPortCount(): Int = worldModuleContract(this).leftPorts.size
 
-fun ModuleKind.rightPortCount(): Int = worldModuleContract(this).outputPorts.size
+fun ModuleKind.rightPortCount(): Int = worldModuleContract(this).rightPorts.size
 
 @Parcelize
 data class WorldModule(
     val id: Long, val kind: ModuleKind, val name: String,
-    val x: Int, val y: Int, val radio: String? = null,
-    val status: ModuleStatus = ModuleStatus.IDLE, val recipe: WorldRecipe? = null,
+    val x: Int, val y: Int,
+    val configuration: WorldConfiguration? = null,
+    // 仅由对应模块向自己的面板报告。物理图和供需管理不读取这些展示值。
+    val status: ModuleStatus = ModuleStatus.IDLE,
+    val recipe: WorldRecipe? = null,
+    val error: String? = null,
 ) : Parcelable
 
 enum class WorldPortSide { LEFT, RIGHT }
@@ -50,7 +53,6 @@ data class WorldConnection(
     val id: String,
     val ports: List<WorldPort>,
     val types: List<FlowType>,
-    val readOnly: Boolean = false,
 ) : Parcelable
 
 @Parcelize
@@ -58,12 +60,31 @@ data class WorldSnapshot(
     val revision: Long,
     val modules: List<WorldModule>,
     val connections: List<WorldConnection>,
-    val errors: Map<Long, String>,
-) : Parcelable
+    val interfaces: List<String> = emptyList(),
+    val paused: Boolean = false,
+) : Parcelable {
+    val errors: Map<Long, String> get() = modules.mapNotNull { module ->
+        module.error?.let { module.id to it }
+    }.toMap()
+}
 
 sealed interface WorldEdit : Parcelable {
     @Parcelize
-    data class AddModule(val kind: ModuleKind, val x: Int, val y: Int) : WorldEdit
+    data class AddModule(
+        val kind: ModuleKind, val x: Int, val y: Int,
+        val name: String = kind.label,
+        val configuration: WorldConfiguration? = null,
+    ) : WorldEdit
+
+    /** 端口的moduleId仅在该命令内表示modules的下标。 */
+    @Parcelize
+    data class Insert(val modules: List<AddModule>, val connections: List<List<WorldPort>>) : WorldEdit
+
+    @Parcelize
+    data class Configure(val moduleId: Long, val configuration: WorldConfiguration) : WorldEdit
+
+    @Parcelize
+    data class SetPaused(val paused: Boolean) : WorldEdit
 
     @Parcelize
     data class RemoveModule(val moduleId: Long) : WorldEdit
@@ -83,6 +104,7 @@ data class WorldAction(val id: String) : Parcelable
 
 interface IWorldController {
     val snapshot: StateFlow<WorldSnapshot?>
+    suspend fun edit(edit: WorldEdit)
     suspend fun transact(
         moduleId: Long,
         request: Parcelable,

@@ -17,6 +17,7 @@ import io.github.bszapp.wifitoolbox.service.WorldModuleTasks
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldModuleHost
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModule
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModuleFactory
+import io.github.bszapp.wifitoolbox.service.world.modules.inputState
 import kotlinx.coroutines.runBlocking
 
 internal object ConnectionServiceModule : WorldServiceModuleFactory {
@@ -29,6 +30,9 @@ private class ConnectionRuntime(
     private val host: WorldModuleHost,
 ) : WorldServiceModule {
     override val contract = ConnectionModule
+
+    override fun routingState() = contract.inputState(host.flows.inputs(ConnectionInputPort.id))
+
     private val module = host.moduleId
     private val tasks = WorldModuleTasks(host.taskLogs())
     private val connectionTasks = WorldConnectionTasks(host.flows, module, tasks)

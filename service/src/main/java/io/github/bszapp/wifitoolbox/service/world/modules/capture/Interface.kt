@@ -12,6 +12,7 @@ import io.github.bszapp.wifitoolbox.service.WorldModuleTasks
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldModuleHost
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModule
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModuleFactory
+import io.github.bszapp.wifitoolbox.service.world.modules.inputState
 
 internal object CaptureServiceModule : WorldServiceModuleFactory {
     override val contract = CaptureModule
@@ -27,6 +28,9 @@ private class CaptureRuntime(
     private val host: WorldModuleHost,
 ) : CaptureService {
     override val contract = CaptureModule
+
+    override fun routingState() = contract.inputState(host.flows.inputs(CaptureInputPort.id))
+
     private val module = host.moduleId
     private val tasks = WorldModuleTasks(host.taskLogs())
     private val captures = WorldCapturePool(

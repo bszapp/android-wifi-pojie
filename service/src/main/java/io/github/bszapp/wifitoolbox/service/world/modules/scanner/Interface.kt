@@ -2,6 +2,7 @@ package io.github.bszapp.wifitoolbox.service.world.modules.scanner
 
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldScan
+import io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerInputPort
 import io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerModule
 import io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerOutputPort
 import io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerScanAction
@@ -12,6 +13,7 @@ import io.github.bszapp.wifitoolbox.service.supplyAll
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModule
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModuleFactory
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldModuleHost
+import io.github.bszapp.wifitoolbox.service.world.modules.inputState
 
 internal object ScannerServiceModule : WorldServiceModuleFactory {
     override val contract = ScannerModule
@@ -23,15 +25,22 @@ private class Instance(private val host: WorldModuleHost) : WorldServiceModule {
     override val contract = ScannerModule
     private val controllers = WorldScanControllers(host.flows)
     private val flow = controllers.flow()
-    private val publication: WorldPublishedFlow = host.flows.publish(
-        ScannerOutputPort.id,
-        FlowType.SCAN,
-        host.moduleName,
-    )
+    private var publication: WorldPublishedFlow? = null
+
+    override fun routingState() = contract.inputState(host.flows.inputs(ScannerInputPort.id))
 
     override fun refresh() {
-        controllers.refresh()
-        publication.supplyAll(flow)
+        val inputs = host.flows.inputs(ScannerInputPort.id)
+        if (contract.inputState(inputs).recipe == null) {
+            publication?.close()
+            publication = null
+            controllers.refresh(emptyList())
+            return
+        }
+        controllers.refresh(inputs)
+        val output = publication ?: host.flows.publish(ScannerOutputPort.id, FlowType.SCAN, host.moduleName)
+            .also { publication = it }
+        output.supplyAll(flow)
     }
 
     override fun scanState(): WorldScan = controllers.state()
@@ -50,5 +59,8 @@ private class Instance(private val host: WorldModuleHost) : WorldServiceModule {
         return true
     }
 
-    override fun close() = publication.close()
+    override fun close() {
+        publication?.close()
+        controllers.close()
+    }
 }

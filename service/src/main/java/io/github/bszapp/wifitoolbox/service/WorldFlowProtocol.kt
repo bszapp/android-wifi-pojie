@@ -14,9 +14,12 @@ import kotlinx.coroutines.launch
 
 internal sealed interface WorldFlow
 
-internal data class InterfaceFlow(
-    val interfaceName: String,
-) : WorldFlow
+internal class InterfaceFlow(private val read: () -> String) : WorldFlow {
+    constructor(interfaceName: String) : this({ interfaceName })
+    val interfaceName: String get() = read()
+}
+
+internal data object LogicFlow : WorldFlow
 
 internal sealed interface ManagedCommand<out Result> {
     data object Scan : ManagedCommand<Unit>
@@ -41,14 +44,9 @@ internal suspend fun <Result> ManagedOperation<Result>.awaitEvents(
     receive: (ManagedEvent) -> Unit,
 ): Result = coroutineScope {
     val collector = launch { events.collect(receive) }
-    try {
-        await()
-    } catch (error: Throwable) {
-        cancel()
-        throw error
-    } finally {
-        collector.join()
-    }
+    val result = await()
+    collector.join()
+    result
 }
 
 internal interface ManagedFlow : WorldFlow {
