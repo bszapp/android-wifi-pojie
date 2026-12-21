@@ -7,7 +7,7 @@ import android.util.Log
 import androidx.annotation.Keep
 import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
-import io.github.bszapp.wifitoolbox.contract.world.WorldEdit
+import io.github.bszapp.wifitoolbox.contract.world.WorldPatch
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldActionAt
 import io.github.bszapp.wifitoolbox.contract.androidapi.AndroidApiRequest
 import io.github.bszapp.wifitoolbox.contract.androidapi.AndroidApiResponse
@@ -16,9 +16,12 @@ import io.github.bszapp.wifitoolbox.contract.container.ContainerState
 import io.github.bszapp.wifitoolbox.contract.log.ServiceLogTransport
 import io.github.bszapp.wifitoolbox.contract.startup.StartupInfo
 import io.github.bszapp.wifitoolbox.contract.terminal.TerminalLogTransport
+import io.github.bszapp.wifitoolbox.contract.terminal.TerminalMcpConfiguration
+import io.github.bszapp.wifitoolbox.contract.terminal.TerminalMcpStatus
 import io.github.bszapp.wifitoolbox.contract.task.TaskLogTransport
 import io.github.bszapp.wifitoolbox.service.container.ContainerSystemManager
 import io.github.bszapp.wifitoolbox.service.container.ContainerMountManager
+import io.github.bszapp.wifitoolbox.service.terminalmcp.TerminalMcpService
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -88,6 +91,11 @@ open class MainService(
         onTerminalLogRangeChanged = communication::broadcastTerminalLogRangeChanged,
     )
 
+    private val terminalMcpService = TerminalMcpService(
+        terminals = terminalManager,
+        onStatusChanged = communication::broadcastTerminalMcpStatusChanged,
+    )
+
     private val world = WorldRuntime(
         taskLogCollector = worldLogs,
         systemLogs = systemWifiLogRecorder,
@@ -96,6 +104,8 @@ open class MainService(
         reportError = { operation, error ->
             communication.broadcastServiceError("Service.World", operation, error)
         },
+        onWorldChanged = communication::broadcastWorldChanged,
+        onWorldModuleChanged = communication::broadcastWorldModuleChanged,
     )
 
     private val containerSystemManager: ContainerSystemManager = ContainerSystemManager(
@@ -219,6 +229,7 @@ open class MainService(
         val completed = initializer.initialize(startupInfo)
         val containerEnvironment = initializer.requireContainerEnvironment()
         terminalManager.initialize(containerEnvironment.appDataPath)
+        terminalMcpService.initialize(containerEnvironment.appDataPath)
         containerSystemManager.initialize(containerEnvironment)
         serviceNotifications.start()
         world.start()
@@ -389,10 +400,21 @@ open class MainService(
         terminalManager.terminalSnapshots().forEach { range ->
             communication.pushTerminalLogRangeChanged(cb, range)
         }
+        communication.pushTerminalMcpStatusChanged(cb, terminalMcpService.status())
     }
 
     override fun unregisterTerminalManagerCallback(cb: ITerminalManagerCallback) {
         communication.unregisterTerminalManagerCallback(cb)
+    }
+
+    override fun getTerminalMcpStatus(): TerminalMcpStatus = communication.callFromApp {
+        terminalMcpService.status()
+    }
+
+    override fun configureTerminalMcp(
+        configuration: TerminalMcpConfiguration,
+    ): TerminalMcpStatus = communication.callFromApp {
+        terminalMcpService.configure(configuration)
     }
 
     override fun getWorldSnapshot(revision: Long): ParcelFileDescriptor? =
@@ -402,8 +424,18 @@ open class MainService(
             else io.github.bszapp.wifitoolbox.contract.world.WorldTransport.graph(current)
         }
 
-    override fun editWorld(edit: ParcelFileDescriptor) = communication.callFromApp {
-        edit.use { world.edit(PagedDataTransport.decode(it, WorldEdit::class.java)) }
+    override fun patchWorld(patch: ParcelFileDescriptor): ParcelFileDescriptor = communication.callFromApp {
+        Log.i("ToolboxMainService", "收到世界补丁")
+        patch.use {
+            val decoded = PagedDataTransport.decode(it, WorldPatch::class.java)
+            Log.i("ToolboxMainService", "世界补丁解码完成 新增模块=${decoded.addModules.size} " +
+                "移除模块=${decoded.removeModules.size} 新增传送带=${decoded.addBelts.size} 核心出口=${decoded.coreSources.size}")
+            val result = world.patch(decoded)
+            Log.i("ToolboxMainService", "世界补丁提交完成 修订=${result.snapshot.revision}")
+            PagedDataTransport.encode(result).also {
+                Log.i("ToolboxMainService", "世界补丁结果已编码")
+            }
+        }
     }
 
     override fun worldAction(module: Long, action: Int, argument: String, value: String) =
@@ -506,6 +538,7 @@ open class MainService(
         world.close()
         worldLogs.close()
         serviceNotifications.close()
+        terminalMcpService.close()
         terminalManager.close()
         containerSystemManager.close()
         initializer.close()

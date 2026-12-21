@@ -39,20 +39,26 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.bszapp.wifitoolbox.contract.world.ModuleStatus
+import io.github.bszapp.wifitoolbox.contract.world.WorldBeltType
+import io.github.bszapp.wifitoolbox.contract.world.WorldBeltEdge
+import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private val gridColor = Color(0xff5c6773)
 private val selectionColor = Color(0xffffa500)
 private val portTint = ColorFilter.tint(Color(0xff334155))
-private val crossTint = ColorFilter.tint(Color(0xffff4b24))
 private val scanlineTint = ColorFilter.tint(Color(0xff666666))
 // 原版物流精灵逐通道乘色，保留蓝图带面的纹理和透明度。
 private val beltTint = ColorFilter.tint(Color(0xffd9822b), BlendMode.Modulate)
@@ -62,13 +68,24 @@ private val beltInvalidTint = ColorFilter.tint(Color.Red, BlendMode.Modulate)
 private val touchAccent = Color(0xff1f7fb3)
 
 private class DeviceImages(val body: ImageBitmap, val avatar: ImageBitmap?)
-private class BeltImages(val straight: ImageBitmap, val clockwise: ImageBitmap, val counterclockwise: ImageBitmap)
-private class PortImages(val input: ImageBitmap, val output: ImageBitmap, val cross: ImageBitmap)
+private class BeltImages(val straight: ImageBitmap, val turn: ImageBitmap)
+private class PortImages(val input: ImageBitmap, val output: ImageBitmap)
 
 @Composable
-internal fun WorldBeltCanvas(editor: BeltEditorState, enabled: Boolean) {
+internal fun WorldBeltCanvas(
+    editor: BeltEditorState,
+    world: WorldSnapshot,
+    enabled: Boolean,
+    shortcuts: Map<PlannerShortcut, String>,
+    numericKinds: List<io.github.bszapp.wifitoolbox.contract.world.ModuleKind>,
+) {
     val spriteNames by remember(editor) {
-        derivedStateOf { editor.devices.map { plannerSprite(it.kind) }.distinct() }
+        derivedStateOf {
+            buildSet {
+                editor.devices.mapTo(this) { plannerSprite(it.kind) }
+                editor.previewJunctions.values.filterNotNull().mapTo(this, ::plannerSprite)
+            }.toList()
+        }
     }
     val devices = spriteNames.associateWith { sprite ->
         key(sprite) {
@@ -81,23 +98,22 @@ internal fun WorldBeltCanvas(editor: BeltEditorState, enabled: Boolean) {
     val belts = BeltImages(
         rememberPlannerImage("blueprint-view/sprites/belt_straight_1x1.webp"),
         rememberPlannerImage("blueprint-view/sprites/belt_turn_cw_1x1.webp"),
-        rememberPlannerImage("blueprint-view/sprites/belt_turn_ccw_1x1.webp"),
     )
     val suffix = if (editor.mouse) "" else "-mobile"
     val ports = PortImages(
         rememberPlannerImage("textures/solid-port-chevron-input$suffix.webp"),
         rememberPlannerImage("textures/solid-port-chevron-output$suffix.webp"),
-        rememberPlannerImage("textures/port-cross$suffix.webp"),
     )
     val scanline = rememberPlannerImage("textures/scanline-45deg-50opacity.webp")
     val overlay = rememberPlannerImage("textures/blueprint-overlay-tile.webp")
     val scanBrush = remember(scanline) { ShaderBrush(ImageShader(scanline, TileMode.Repeated, TileMode.Repeated)) }
     val overlayBrush = remember(overlay) { ShaderBrush(ImageShader(overlay, TileMode.Repeated, TileMode.Repeated)) }
     val measurer = rememberTextMeasurer()
+    val moduleStatuses = remember(world) { world.modules.associate { it.id to it.status } }
     val hoverStart by remember(editor) {
         derivedStateOf {
             if (editor.mouse && editor.wiring && editor.stroke == null) {
-                editor.hover?.let { editor.sockets[it] }?.takeIf { it.output || it.flexible }
+                editor.hover?.let { editor.sockets[it] }
             } else null
         }
     }
@@ -121,8 +137,8 @@ internal fun WorldBeltCanvas(editor: BeltEditorState, enabled: Boolean) {
         }
     }
     Canvas(
-        Modifier.fillMaxSize().clipToBounds().beltInput(editor, enabled).semantics {
-            contentDescription = "传送带画布，${editor.draft.devices.size}台设备，${editor.draft.belts.size}条传送带"
+        Modifier.fillMaxSize().clipToBounds().beltInput(editor, enabled, shortcuts, numericKinds).semantics {
+            contentDescription = "传送带画布，${editor.draft.devices.size}台设备，${editor.draft.belts.size}节传送带"
         },
     ) {
         val view = BlueprintView(editor.camera, size, 16.dp.toPx() * editor.camera.zoom)
@@ -135,18 +151,25 @@ internal fun WorldBeltCanvas(editor: BeltEditorState, enabled: Boolean) {
             }
             drawRect(Color(0xff0f2f66), bounds.topLeft, bounds.size, alpha = .5f)
         }
-        editor.paths.forEachIndexed { index, path ->
-            val belt = editor.belts[index]
-            val moving = belt.start.moduleId in previewIds && belt.end?.moduleId in previewIds
+        for (cell in editor.beltCells) {
+            val moving = cell in editor.previewBeltCells
             val tint = when {
-                moving || editor.isBeltInSelection(index, path) -> beltGroupTint
-                editor.selected?.pathIndex == index -> beltFocusTint
+                moving || cell in editor.selectedBelts -> beltGroupTint
+                editor.selected?.cell == cell -> beltFocusTint
                 else -> beltTint
             }
-            drawBelt(view, belts, editor, belt, path, tint, if (moving) focus else null)
+            drawBeltCell(
+                view, belts, cell, editor.beltTypeAt(cell), tint,
+                if (moving) focus else null, editor.beltPreviewInvalid(cell),
+            )
         }
-        editor.stroke?.let { stroke ->
-            drawBelt(view, belts, editor, stroke, stroke.path(editor.sockets, editor.cursor), beltFocusTint, focus)
+        for ((cell, kind) in editor.previewJunctions) {
+            val junctionImage = devices[plannerSprite(kind)]
+            junctionImage?.let { image ->
+                val bounds = square(view.position(cell), view.cell)
+                drawSprite(image.body, bounds, view.camera.turns)
+                drawFocus(bounds, focus, single = false, group = true, invalid = editor.wireError != null)
+            }
         }
         hoverStart?.let { start ->
             val bounds = square(view.position(start.outside), view.cell)
@@ -154,29 +177,84 @@ internal fun WorldBeltCanvas(editor: BeltEditorState, enabled: Boolean) {
             drawBeltPreview(bounds, focus, invalid = false)
         }
         for (device in editor.devices) {
+            if (editor.mouse && device.id < 0 && editor.hoverCell == null) continue
             val bounds = view.bounds(device)
             if (!bounds.overlaps(view.viewport)) continue
             val image = devices[plannerSprite(device.kind)] ?: continue
-            drawSprite(image.body, bounds, device.turns + view.camera.turns)
+            drawSprite(image.body, bounds, (if (device.junction) 0 else device.turns) + view.camera.turns)
             image.avatar?.let { drawSprite(it, square(bounds.center, view.cell * 14f / 16f)) }
             val preview = editor.preview?.id == device.id
             val groupPreview = device.id in previewIds
-            val endpoint = hoverStart?.port?.moduleId == device.id || editor.stroke?.start?.moduleId == device.id ||
-                editor.stroke?.end?.moduleId == device.id
+            val endpoint = hoverStart?.port?.moduleId == device.id || editor.stroke?.start?.portOrNull?.moduleId == device.id ||
+                editor.stroke?.end?.portOrNull?.moduleId == device.id
             drawFocus(
                 bounds, focus,
                 single = preview || endpoint || editor.selected?.device?.id == device.id,
                 group = groupPreview || device.id in editor.selection,
-                invalid = (preview || groupPreview) && editor.placementBlocked,
+                invalid = (preview || groupPreview) && editor.placementInvalid,
             )
+            drawDeviceLabels(bounds, view.cell, device.name, moduleStatuses[device.id], measurer)
         }
         drawPorts(view, ports, editor, hoverStart)
-        if (editor.mouse && editor.stroke == null && editor.preview == null && editor.previewGroup.isEmpty()) {
+        if (editor.mouse && editor.stroke == null && !editor.previewActive && editor.selected == null && !editor.hasSelection) {
             editor.hoverCell?.let { drawHover(view, editor, it) }
         }
         editor.marquee?.let { (a, b) -> drawMarquee(view, a.beltCell(), b.beltCell(), frame, measurer) }
         editor.pressing?.let { drawPressIndicator(view.position(it), pressProgress) }
     }
+}
+
+private fun DrawScope.drawDeviceLabels(
+    bounds: Rect,
+    cell: Float,
+    name: String,
+    status: ModuleStatus?,
+    measurer: TextMeasurer,
+) {
+    val nameLayout = measurer.measure(
+        text = name,
+        style = TextStyle(
+            color = Color(0xff111111),
+            fontSize = (cell / 2f).toSp(),
+            lineHeight = (cell * .58f).toSp(),
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+        ),
+        softWrap = true,
+        maxLines = 3,
+        constraints = Constraints(maxWidth = max(cell * 1.5f, bounds.width * .88f).roundToInt()),
+    )
+    drawText(
+        nameLayout,
+        topLeft = Offset(
+            bounds.center.x - nameLayout.size.width / 2f,
+            bounds.center.y - nameLayout.size.height / 2f,
+        ),
+    )
+    if (status == null) return
+    val statusColor = when (status) {
+        ModuleStatus.IDLE -> Color(0xff64748b)
+        ModuleStatus.WORKING -> Color(0xff16815d)
+        ModuleStatus.BLOCKED -> Color(0xffb55d00)
+        ModuleStatus.ERROR -> Color(0xffc23a3a)
+    }
+    val statusLayout = measurer.measure(
+        text = status.label,
+        style = TextStyle(
+            color = statusColor,
+            fontSize = (cell * 7f / 16f).toSp(),
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+        ),
+        maxLines = 1,
+    )
+    drawText(
+        statusLayout,
+        topLeft = Offset(
+            bounds.center.x - statusLayout.size.width / 2f,
+            bounds.bottom - statusLayout.size.height - cell * .12f,
+        ),
+    )
 }
 
 private fun square(center: Offset, side: Float) = Rect(center - Offset(side / 2, side / 2), Size(side, side))
@@ -262,71 +340,36 @@ private fun BeltCell.heading() = when {
     else -> 3
 }
 
-private fun BeltEditorState.isBeltInSelection(index: Int, path: List<BeltCell>): Boolean {
-    val selected = index in selectedBelts
-    val (start, end) = marquee ?: return selected
-    val left = min(start.x, end.x)
-    val right = max(start.x, end.x)
-    val top = min(start.y, end.y)
-    val bottom = max(start.y, end.y)
-    for (i in 1..path.lastIndex) {
-        val a = path[i - 1]
-        val b = path[i]
-        if (min(a.x, b.x) <= right && max(a.x, b.x) >= left && min(a.y, b.y) <= bottom && max(a.y, b.y) >= top) {
-            return !reverse
-        }
-    }
-    return selected
-}
-
-private fun DrawScope.drawBelt(
+private fun DrawScope.drawBeltCell(
     view: BlueprintView,
     images: BeltImages,
-    editor: BeltEditorState,
-    stroke: BeltStroke,
-    path: List<BeltCell>,
+    cell: BeltCell,
+    type: WorldBeltType,
     tint: ColorFilter,
     preview: BlueprintFocus?,
+    invalid: Boolean,
 ) {
-    val first = editor.sockets.getValue(stroke.start)
-    val last = stroke.end?.let(editor.sockets::getValue)
-    val reverse = if (first.flexible) last != null && !last.flexible && last.output else !first.output
-    val invalid = preview != null && (editor.placementBlocked || last != null && editor.wireError != null)
-    for (i in 1..path.lastIndex) {
-        val from = path[i - 1]
-        val to = path[i]
-        val delta = to - from
-        val horizontal = delta.x != 0
-        if (horizontal && from.y !in view.rows || !horizontal && from.x !in view.columns) continue
-        val axis = if (horizontal) view.columns else view.rows
-        val origin = if (horizontal) from.x else from.y
-        val distance = if (horizontal) delta.x else delta.y
-        val direction = distance.compareTo(0)
-        val boundA = (axis.first - origin) * direction
-        val boundB = (axis.last - origin) * direction
-        val begin = max(1, min(boundA, boundB))
-        val end = min(abs(distance), max(boundA, boundB))
-        for (step in begin..end) {
-            val atCorner = step == abs(distance)
-            if (atCorner && i == path.lastIndex && last != null) continue
-            val here = if (horizontal) BeltCell(from.x + step * direction, from.y) else BeltCell(from.x, from.y + step * direction)
-            val before = delta.heading()
-            val after = if (atCorner && i < path.lastIndex) (path[i + 1] - to).heading() else before
-            val incoming = if (reverse) (after + 2) % 4 else before
-            val outgoing = if (reverse) (before + 2) % 4 else after
-            // 原图基准流向分别是西到东、东到北、北到东。
-            val turn = (outgoing - incoming + 4) % 4
-            val image = when (turn) {
-                1 -> images.clockwise
-                3 -> images.counterclockwise
-                else -> images.straight
-            }
-            val turns = if (turn == 1) outgoing + 1 else outgoing
-            val bounds = square(view.position(here), view.cell)
-            drawSprite(image, bounds, turns + view.camera.turns, tint)
-            if (preview != null) drawBeltPreview(bounds, preview, invalid)
-        }
+    val bounds = square(view.position(cell), view.cell)
+    val north = WorldBeltEdge.NORTH.mask
+    val east = WorldBeltEdge.EAST.mask
+    val south = WorldBeltEdge.SOUTH.mask
+    val west = WorldBeltEdge.WEST.mask
+    when (type.connections) {
+        east or west -> drawSprite(images.straight, bounds, view.camera.turns, tint)
+        north or south -> drawSprite(images.straight, bounds, 1 + view.camera.turns, tint)
+        north or east -> drawSprite(images.turn, bounds, view.camera.turns, tint)
+        east or south -> drawSprite(images.turn, bounds, 1 + view.camera.turns, tint)
+        south or west -> drawSprite(images.turn, bounds, 2 + view.camera.turns, tint)
+        west or north -> drawSprite(images.turn, bounds, 3 + view.camera.turns, tint)
     }
+    if (preview != null) drawBeltPreview(bounds, preview, invalid)
+}
+
+private fun WorldBeltEdge.heading() = when (this) {
+    WorldBeltEdge.EAST -> 0
+    WorldBeltEdge.SOUTH -> 1
+    WorldBeltEdge.WEST -> 2
+    WorldBeltEdge.NORTH -> 3
 }
 
 private class BlueprintFocus(val scanline: Brush, val overlay: Brush, val phase: Float, val cell: Float)
@@ -366,46 +409,29 @@ private fun DrawScope.drawFocus(bounds: Rect, focus: BlueprintFocus, single: Boo
 private fun DrawScope.drawPorts(view: BlueprintView, images: PortImages, editor: BeltEditorState, hoverStart: BeltSocket?) {
     val targetId = editor.preview?.id ?: editor.selected?.device?.id
     if (targetId == null && !editor.wiring) return
-    val first = hoverStart ?: editor.stroke?.let { editor.sockets.getValue(it.start) }
-    val crosses = mutableMapOf<BeltCell, BeltSocket>()
-    val available = mutableSetOf<BeltCell>()
+    val first = hoverStart ?: editor.stroke?.start?.portOrNull?.let { editor.sockets.getValue(it) }
+    val junctionIds = editor.devices.filterTo(hashSetOf(), BeltDevice::junction).mapTo(hashSetOf(), BeltDevice::id)
     for (socket in editor.sockets.values) {
         if (!editor.wiring && socket.port.moduleId != targetId) continue
-        if (socket.port == first?.port || socket.port == editor.stroke?.end) continue
+        if (socket.port == first?.port || socket.port == editor.stroke?.end?.portOrNull) continue
         val tile = socket.outside
         if (tile.x !in view.columns || tile.y !in view.rows) continue
-        val blocked = editor.wiring && !socket.flexible && when {
-            first == null -> !socket.output
-            first.flexible -> false
-            else -> first.output == socket.output
-        }
-        if (blocked && !editor.mouse) {
-            crosses[tile] = socket
-            continue
-        }
-        val output = if (socket.flexible && editor.wiring) first == null else socket.output
         val image = when {
-            blocked -> images.cross
-            output -> images.output
+            socket.port.moduleId in junctionIds && editor.stroke == null -> images.output
+            socket.port.moduleId in junctionIds -> images.input
+            socket.output -> images.output
             else -> images.input
         }
-        if (!editor.mouse) available.add(tile)
         drawSprite(
             image, square(view.position(tile), view.cell),
-            socket.outward.heading() + 1 + view.camera.turns, if (blocked) crossTint else portTint,
+            socket.outward.heading() + 1 + view.camera.turns, portTint,
         )
-    }
-    // 触屏纹理占满整格，同一格里的可用箭头优先于叉号。
-    for ((tile, socket) in crosses) {
-        if (tile !in available) {
-            drawSprite(images.cross, square(view.position(tile), view.cell), socket.outward.heading() + 1 + view.camera.turns, crossTint)
-        }
     }
 }
 
 private fun DrawScope.drawHover(view: BlueprintView, editor: BeltEditorState, tile: BeltCell) {
     val device = editor.deviceAt(tile)
-    if (device == null && !editor.wiring && editor.paths.none { it.distanceTo(tile.point) == 0f }) return
+    if (device == null && !editor.wiring && tile !in editor.draft.belts) return
     val center = view.position(tile)
     if (editor.wiring) {
         val cursor = square(center, view.cell * 2 / 3)

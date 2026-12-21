@@ -33,7 +33,7 @@ object WorldTransport {
 
     fun graph(snapshot: WorldSnapshot) = PipeTransport.open(writers, "世界快照") { stream ->
         val trace = "发送 修订=${snapshot.revision}"
-        Log.i(TAG, "$trace 模块数=${snapshot.modules.size} 连接数=${snapshot.connections.size}")
+        Log.i(TAG, "$trace 模块数=${snapshot.modules.size} 传送带数=${snapshot.belts.size} 物理连接数=${snapshot.physicalConnections.size}")
         DataOutputStream(stream.buffered()).use { out ->
             fun item(value: Parcelable, entry: String) {
                 val bytes = PagedDataTransport.bytes(value)
@@ -43,15 +43,30 @@ object WorldTransport {
             }
             out.writeLong(snapshot.revision)
             out.writeBoolean(snapshot.paused)
+            out.writeInt(snapshot.corePlacement.x)
+            out.writeInt(snapshot.corePlacement.y)
+            out.writeInt(snapshot.corePlacement.turns)
             out.writeInt(snapshot.interfaces.size)
             snapshot.interfaces.forEach(out::writeUTF)
             out.writeInt(snapshot.modules.size)
             for ((index, module) in snapshot.modules.withIndex()) {
                 item(module, "模块[${index + 1}/${snapshot.modules.size}] ID=${module.id} 类型=${module.kind}")
             }
-            out.writeInt(snapshot.connections.size)
-            snapshot.connections.forEachIndexed { index, connection ->
-                item(connection, "连接[${index + 1}/${snapshot.connections.size}] ID=${connection.id}")
+            out.writeInt(snapshot.belts.size)
+            snapshot.belts.forEachIndexed { index, belt ->
+                item(belt, "传送带[${index + 1}/${snapshot.belts.size}] 坐标=${belt.cell.x},${belt.cell.y}")
+            }
+            out.writeInt(snapshot.beltFlows.size)
+            snapshot.beltFlows.forEachIndexed { index, flows ->
+                item(flows, "传送带数据[${index + 1}/${snapshot.beltFlows.size}] 坐标=${flows.cell.x},${flows.cell.y}")
+            }
+            out.writeInt(snapshot.physicalConnections.size)
+            snapshot.physicalConnections.forEachIndexed { index, connection ->
+                item(connection, "物理连接[${index + 1}/${snapshot.physicalConnections.size}] ID=${connection.id}")
+            }
+            out.writeInt(snapshot.coreSources.size)
+            snapshot.coreSources.forEachIndexed { index, source ->
+                item(source, "核心来源[${index + 1}/${snapshot.coreSources.size}] 槽位=${source.slot}")
             }
             out.size()
         }.also { size ->
@@ -86,8 +101,9 @@ object WorldTransport {
                 }
                 val revision = input.readLong()
                 trace = "接收 修订=$revision"
-                stage = "周期状态与网卡列表"
+                stage = "周期状态、核心摆放与网卡列表"
                 val paused = input.readBoolean()
+                val corePlacement = WorldCorePlacement(input.readInt(), input.readInt(), input.readInt())
                 val interfaces = List(input.readInt()) { input.readUTF() }
                 stage = "模块数"
                 val moduleCount = input.readInt()
@@ -100,21 +116,46 @@ object WorldTransport {
                         Log.d(TAG, "$trace $entry ID=${module.id} 类型=${module.kind} 下一偏移=${counted.offset}")
                     }
                 }
-                stage = "连接数"
+                stage = "传送带数"
+                val beltCount = input.readInt()
+                Log.i(TAG, "$trace 传送带数=$beltCount 下一偏移=${counted.offset}")
+                val belts = buildList {
+                    repeat(beltCount.also { require(it >= 0) }) { index ->
+                        val entry = "传送带[${index + 1}/$beltCount]"
+                        val belt = item(WorldBelt::class.java, entry)
+                        add(belt)
+                        Log.d(TAG, "$trace $entry 坐标=${belt.cell.x},${belt.cell.y} 下一偏移=${counted.offset}")
+                    }
+                }
+                stage = "传送带数据数"
+                val beltFlowCount = input.readInt()
+                val beltFlows = buildList {
+                    repeat(beltFlowCount.also { require(it >= 0) }) { index ->
+                        add(item(WorldBeltFlows::class.java, "传送带数据[${index + 1}/$beltFlowCount]"))
+                    }
+                }
+                stage = "物理连接数"
                 val connectionCount = input.readInt()
-                Log.i(TAG, "$trace 连接数=$connectionCount 下一偏移=${counted.offset}")
+                Log.i(TAG, "$trace 物理连接数=$connectionCount 下一偏移=${counted.offset}")
                 val connections = buildList {
                     repeat(connectionCount.also { require(it >= 0) }) { index ->
-                        val entry = "连接[${index + 1}/$connectionCount]"
-                        val connection = item(WorldConnection::class.java, entry)
+                        val entry = "物理连接[${index + 1}/$connectionCount]"
+                        val connection = item(WorldPhysicalConnection::class.java, entry)
                         add(connection)
                         Log.d(TAG, "$trace $entry ID=${connection.id} 下一偏移=${counted.offset}")
+                    }
+                }
+                stage = "核心来源数"
+                val coreSourceCount = input.readInt()
+                val coreSources = buildList {
+                    repeat(coreSourceCount.also { require(it >= 0) }) { index ->
+                        add(item(WorldCoreSource::class.java, "核心来源[${index + 1}/$coreSourceCount]"))
                     }
                 }
                 stage = "流结尾"
                 check(input.read() == -1) { "世界快照含有多余数据" }
                 Log.i(TAG, "$trace 读取完成 字节数=${counted.offset}")
-                WorldSnapshot(revision, modules, connections, interfaces, paused)
+                WorldSnapshot(revision, modules, belts, beltFlows, connections, corePlacement, coreSources, interfaces, paused)
             }
         } catch (error: Exception) {
             Log.e(TAG, "$trace 读取失败 阶段=$stage 已读字节数=${counted.offset}", error)

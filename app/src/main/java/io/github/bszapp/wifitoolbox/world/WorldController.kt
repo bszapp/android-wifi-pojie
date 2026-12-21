@@ -1,25 +1,27 @@
 package io.github.bszapp.wifitoolbox.world
 
+import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.world.WorldTransport
 import android.os.ParcelFileDescriptor
 import io.github.bszapp.wifitoolbox.contract.world.IWorldController
-import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
-import io.github.bszapp.wifitoolbox.contract.world.WorldPort
+import io.github.bszapp.wifitoolbox.contract.world.WorldPatch
+import io.github.bszapp.wifitoolbox.contract.world.WorldPatchResult
 import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
-import io.github.bszapp.wifitoolbox.contract.world.WorldEdit
+import io.github.bszapp.wifitoolbox.contract.world.WorldModuleChange
 import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldActionIndex
 import io.github.bszapp.wifitoolbox.service.IMainService
 import io.github.bszapp.wifitoolbox.service.IMainServiceCallback
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -30,11 +32,25 @@ internal class WorldController(
 ) : IWorldController {
     private val state = MutableStateFlow<WorldSnapshot?>(null)
     override val snapshot = state.asStateFlow()
+    private val moduleChangeEvents = MutableSharedFlow<WorldModuleChange>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    override val moduleChanges = moduleChangeEvents
     @Volatile private var service: IMainService? = null
     private var subscription: Job? = null
+    private val changes = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val callback = object : IMainServiceCallback.Stub() {
         override fun onServiceError(source: String, operation: String, message: String, details: String) {
             reportError(source, operation, IllegalStateException(message), details)
+        }
+
+        override fun onWorldChanged() {
+            changes.tryEmit(Unit)
+        }
+
+        override fun onWorldModuleChanged(module: Long, revision: Long) {
+            moduleChangeEvents.tryEmit(WorldModuleChange(module, revision))
         }
     }
 
@@ -52,21 +68,21 @@ internal class WorldController(
         service = remote
         remote.registerCallback(callback)
         subscription = scope.launch {
-            var lastError: String? = null
-            while (isActive) {
+            try {
+                refresh(remote)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                reportError("App.World", "读取路由世界", error, null)
+            }
+            changes.collectLatest {
                 try {
                     refresh(remote)
-                    lastError = null
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
-                    val message = error.message ?: error.javaClass.name
-                    if (message != lastError) {
-                        reportError("App.World", "读取路由世界", error, null)
-                        lastError = message
-                    }
+                    reportError("App.World", "读取路由世界", error, null)
                 }
-                delay(650)
             }
         }
     }
@@ -79,18 +95,22 @@ internal class WorldController(
         state.value = null
     }
 
-    override suspend fun add(kind: ModuleKind, x: Int, y: Int) = edit(WorldEdit.AddModule(kind, x, y))
-    override suspend fun remove(id: Long) = edit(WorldEdit.RemoveModule(id))
-    override suspend fun connect(ports: List<WorldPort>) = edit(WorldEdit.Connect(ports))
-    override suspend fun disconnect(connectionId: String) = edit(WorldEdit.Disconnect(connectionId))
-    override suspend fun move(id: Long, x: Int, y: Int) = edit(WorldEdit.MoveModule(id, x, y))
-
-    override suspend fun edit(edit: WorldEdit) {
+    override suspend fun patch(patch: WorldPatch): WorldPatchResult {
         val remote = requireNotNull(service) { "服务尚未连接" }
-        withContext(Dispatchers.IO) {
-            PagedDataTransport.encode(edit).use(remote::editWorld)
+        Log.i("WorldController", "开始提交世界补丁 新增模块=${patch.addModules.size} " +
+            "移除模块=${patch.removeModules.size} 新增传送带=${patch.addBelts.size} 核心出口=${patch.coreSources.size}")
+        val result = withContext(Dispatchers.IO) {
+            PagedDataTransport.encode(patch).use { encoded ->
+                Log.i("WorldController", "世界补丁编码完成，调用服务")
+                remote.patchWorld(encoded).use {
+                    Log.i("WorldController", "服务返回世界补丁结果，开始解码")
+                    PagedDataTransport.decode(it, WorldPatchResult::class.java)
+                }
+            }
         }
-        refresh(remote)
+        Log.i("WorldController", "世界补丁解码完成 修订=${result.snapshot.revision}")
+        if (service === remote) state.value = result.snapshot
+        return result
     }
 
     private suspend fun refresh(remote: IMainService) {

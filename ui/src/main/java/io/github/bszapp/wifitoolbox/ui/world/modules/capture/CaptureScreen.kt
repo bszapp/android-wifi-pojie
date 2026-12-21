@@ -78,6 +78,7 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
     val display by model.state.collectAsStateWithLifecycle()
     val filters by model.filters.collectAsStateWithLifecycle()
     val worldCapture by model.worldCapture.collectAsStateWithLifecycle()
+    val accessPoints by model.accessPoints.collectAsStateWithLifecycle()
     val opening by model.opening.collectAsStateWithLifecycle()
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -166,7 +167,7 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
             }
         }
     }
-    CaptureFilterSheet(showFilter, selector, filters, worldCapture?.accessPoints.orEmpty(), display.available,
+    CaptureFilterSheet(showFilter, selector, filters, accessPoints.map { it.asAccessPoint() }, display.available,
         onSelector = { selector = it }, onChange = model::updateFilters, onDismiss = { showFilter = false })
     BlockingLoadingDialog(visible = opening != null && opening?.snapshotId == null,
         operationId = opening?.operationId ?: 0L, text = "正在获取完整详情",

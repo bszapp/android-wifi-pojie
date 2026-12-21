@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.StateFlow
 interface ITerminalController {
     val state: StateFlow<TerminalManagerState>
     val appState: StateFlow<TerminalManagerState>
+    val mcpStatus: StateFlow<TerminalMcpStatus?>
 
     fun createServiceTerminal()
 
@@ -21,4 +22,6 @@ interface ITerminalController {
     fun closeTerminal(terminalId: Long)
 
     fun closeAppTerminal(terminalId: Long)
+
+    fun configureMcp(configuration: TerminalMcpConfiguration)
 }

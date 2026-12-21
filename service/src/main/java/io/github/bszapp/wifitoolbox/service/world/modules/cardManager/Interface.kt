@@ -45,6 +45,7 @@ private class CardManagerRuntime(
         val state = routingState()
         when (state.recipe) {
             CardManagerManagedRecipe -> {
+                host.flows.refreshManagedState(managedFlow)
                 monitorPublication?.close()
                 monitorPublication = null
                 val publication = managedPublication ?: host.flows.publish(

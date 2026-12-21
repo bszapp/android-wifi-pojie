@@ -25,6 +25,7 @@ internal class WorldCapturePool(
     private val savedNetworks: () -> List<WifiConfiguration>,
     private val reportError: (String, Throwable) -> Unit,
     private val module: Long,
+    private val onChanged: () -> Unit,
 ) : AutoCloseable {
     private val finalizers = Executors.newSingleThreadExecutor { task ->
         Thread(task, "world-capture-close").apply { isDaemon = true }
@@ -184,7 +185,7 @@ internal class WorldCapturePool(
         if (enabled) {
             check(available) { "容器维护中" }
             val recorder = recorders.getOrPut(module) {
-                WorldCaptureRecorder(module, terminalManager, savedNetworks, reportError)
+                WorldCaptureRecorder(module, terminalManager, savedNetworks, reportError, onChanged)
             }
             recorder.start()
             fileErrors.remove(module)
@@ -251,6 +252,7 @@ internal class WorldCapturePool(
         val names = inputs.map(::inputLabel)
         val recorder = recorders[module]
         val range = recorder?.range()
+        val entityCounts = recorder?.entityCounts()
         WorldCaptureState(
             recording = recorder?.recording == true,
             clearProgress = recorder?.clearProgress(),
@@ -268,7 +270,9 @@ internal class WorldCapturePool(
             },
             communicationSession = range?.sessionGeneration ?: 0L,
             latestCommunicationId = range?.latestId ?: 0L,
-            accessPoints = recorder?.accessPoints().orEmpty(),
+            accessPointCount = entityCounts?.first ?: 0,
+            disconnectionCount = entityCounts?.second ?: 0,
+            metadataRevision = entityCounts?.third ?: 0L,
             channels = inputs.associate { inputSourceId -> inputLabel(inputSourceId) to
                 runCatching { session(inputSourceId).control.state().channels }.getOrDefault(emptyList()) },
             frequencies = inputs.mapNotNull { inputSourceId ->
@@ -284,6 +288,12 @@ internal class WorldCapturePool(
     }
 
     fun changes(session: Long, revision: Long) = requireRecorder().changes(session, revision)
+
+    fun accessPoints(session: Long, after: String?) = requireRecorder().accessPoints(session, after)
+    fun devices(session: Long, bssid: String, after: String?) = requireRecorder().devices(session, bssid, after)
+    fun handshakes(session: Long, bssid: String, mac: String, after: String?) =
+        requireRecorder().handshakes(session, bssid, mac, after)
+    fun disconnections(session: Long, after: String?) = requireRecorder().disconnections(session, after)
 
     fun nonHandshakeBytes() = requireRecorder().nonHandshakeBytes()
 

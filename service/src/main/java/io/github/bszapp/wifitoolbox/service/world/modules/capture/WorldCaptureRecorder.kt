@@ -18,6 +18,7 @@ internal class WorldCaptureRecorder(
     private val terminals: TerminalManager,
     savedNetworks: () -> List<android.net.wifi.WifiConfiguration>,
     reportError: (String, Throwable) -> Unit,
+    onChanged: () -> Unit,
 ) : AutoCloseable {
     private val stem = "wc-$id-" + UUID.randomUUID()
     private val relative = "tmp/$stem.pcap"
@@ -35,13 +36,14 @@ internal class WorldCaptureRecorder(
         terminalManager = terminals,
         captureChannel = { null },
         savedNetworks = savedNetworks,
-        onStatisticsChanged = {},
-        onRecordedBytesChanged = { _, _ -> },
+        onStatisticsChanged = { onChanged() },
+        onRecordedBytesChanged = { _, _ -> onChanged() },
         onCommunicationChanged = { _, ids ->
             synchronized(changedIds) {
                 for (id in ids) changedIds.addLast(++changeSequence to id)
                 while (changedIds.size > 4096) changedIds.removeFirst()
             }
+            onChanged()
         },
         onExportCompleted = { request, path, _ ->
             pendingExports[request]?.complete(path)
@@ -163,12 +165,19 @@ internal class WorldCaptureRecorder(
         analyzer.communicationDetail(session, bssid, mac, record, cursor, channel)
 
     fun accessPoints() = analyzer.worldAccessPoints()
+    fun entityCounts() = analyzer.worldEntityCounts()
+    fun accessPoints(session: Long, after: String?) = analyzer.accessPointPage(session, after)
+    fun devices(session: Long, bssid: String, after: String?) = analyzer.devicePage(session, bssid, after)
+    fun handshakes(session: Long, bssid: String, mac: String, after: String?) =
+        analyzer.handshakePage(session, bssid, mac, after)
+    fun disconnections(session: Long, after: String?) = analyzer.disconnectionPage(session, after)
     fun nonHandshakeBytes() = analyzer.statisticsHeader().nonHandshakeBytes
     private fun parts(): List<File> {
         val tail = output.canonicalFile
         return analyzer.worldCaptureFiles().map { it.canonicalFile }.distinct().filter { it != tail } + tail
     }
-    fun bytes(): Long = 24L + parts().sumOf { (it.length() - 24L).coerceAtLeast(0L) } + if (staging) staged.length() else 0L
+    fun bytes(): Long = parts().sumOf { (it.length() - 24L).coerceAtLeast(0L) } +
+        if (staging) staged.length() else 0L
 
     fun export(): ParcelFileDescriptor {
         settleClear()

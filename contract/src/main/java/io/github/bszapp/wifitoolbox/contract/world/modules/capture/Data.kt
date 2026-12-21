@@ -5,9 +5,6 @@ import io.github.bszapp.wifitoolbox.contract.world.flow.MonitorChannel
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldNetwork
 import kotlinx.parcelize.Parcelize
 
-const val RecordingTaskSlot = "recording"
-const val ClearTaskSlot = "clear"
-
 @Parcelize
 data class WorldCaptureState(
     val recording: Boolean,
@@ -16,8 +13,9 @@ data class WorldCaptureState(
     val sources: List<String>,
     val activeSources: List<String>,
     val errors: Map<String, String>,
-    val accessPoints: List<MonitorAccessPoint>,
-    val disconnections: List<MonitorDisconnectionRecord> = emptyList(),
+    val accessPointCount: Int,
+    val disconnectionCount: Int,
+    val metadataRevision: Long,
     val channels: Map<String, List<MonitorChannel>>,
     val frequencies: Map<String, Int>,
     val hopping: List<String>,

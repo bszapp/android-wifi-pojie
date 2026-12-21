@@ -70,6 +70,10 @@ import androidx.compose.ui.unit.sp
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import io.github.bszapp.wifitoolbox.contract.world.LogicMatch
 import io.github.bszapp.wifitoolbox.contract.world.WorldConfiguration
+import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
+import io.github.bszapp.wifitoolbox.contract.world.WorldBeltFlow
+import io.github.bszapp.wifitoolbox.contract.world.modules.BuiltinContract
+import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import kotlin.math.roundToInt
 
 private val Ink = Color(0xff334155)
@@ -84,9 +88,15 @@ private val PanelShape = RoundedCornerShape(8.dp)
 private val FieldShape = RoundedCornerShape(6.dp)
 
 @Composable
-internal fun WorldPlannerInspector(editor: BeltEditorState, interfaces: List<String>) {
+internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot, busy: Boolean) {
     if (!editor.configuring) return
-    val device = editor.selected?.device ?: return
+    val hit = editor.selected ?: return
+    val cell = hit.cell
+    if (cell != null) {
+        WorldBeltInspector(editor, editor.draft.beltFlows[cell].orEmpty(), cell, busy)
+        return
+    }
+    val device = hit.device ?: return
     fun close() {
         editor.sourceIndex = null
         editor.configuring = false
@@ -132,7 +142,50 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, interfaces: List<Str
                     }
                 }
             }
-            if (device.isCore) editor.sourceIndex?.let { SourceChooser(editor, it, interfaces) }
+            if (device.isCore) editor.sourceIndex?.let { SourceChooser(editor, it, world.interfaces) }
+        }
+    }
+}
+
+@Composable
+private fun WorldBeltInspector(
+    editor: BeltEditorState,
+    flows: List<WorldBeltFlow>,
+    cell: BeltCell?,
+    busy: Boolean,
+) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Box(Modifier.matchParentSize().pointerInput(editor) { detectTapGestures { editor.configuring = false } })
+        Column(
+            Modifier.padding(12.dp).widthIn(max = 420.dp).fillMaxWidth().inspectorWindow().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                InspectorText("传送带", Modifier.weight(1f), 16, bold = true)
+                WindowButton("x", "关闭") { editor.configuring = false }
+            }
+            InspectorSection("当前数据流") {
+                if (flows.isEmpty()) {
+                    InspectorText("暂无数据流", color = Muted)
+                } else {
+                    flows.forEach { flow ->
+                        InspectorText("${flow.name}（${flow.type.label}，数据流${flow.id}）")
+                    }
+                }
+            }
+            cell?.let { InspectorText("选中坐标${it.x},${it.y}", color = Muted) }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.weight(1f)) {
+                    InspectorAction("收纳传送带", "trash-2", compact = false, enabled = !busy && cell != null) {
+                        editor.removeSelectedBelt()
+                    }
+                }
+                Box(Modifier.weight(1f)) {
+                    InspectorAction("收纳整条产线", "trash-2", compact = false, enabled = !busy) {
+                        editor.removeSelectedBeltComponent()
+                    }
+                }
+            }
         }
     }
 }
@@ -246,6 +299,12 @@ private fun DeviceProperties(editor: BeltEditorState, device: BeltDevice, modifi
                     close()
                     editor.move(device)
                 }
+                if (!device.isCore && device.kind?.let { worldModuleContract(it) !is BuiltinContract } == true) {
+                    InspectorAction("打开模块", "external-link", compact = compact) {
+                    close()
+                    editor.openModule(device)
+                }
+                }
                 InspectorAction("删除", "trash-2", compact = compact, enabled = !device.isCore) {
                     close()
                     editor.removeSelection()
@@ -348,7 +407,10 @@ private fun String?.sourceLabel() = when (this) {
 private fun SourceChooser(editor: BeltEditorState, index: Int, interfaces: List<String>) {
     Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .38f)), contentAlignment = Alignment.Center) {
         Box(Modifier.matchParentSize().pointerInput(editor) { detectTapGestures { editor.sourceIndex = null } })
-        Column(Modifier.padding(8.dp).widthIn(max = 340.dp).fillMaxWidth().inspectorWindow().padding(14.dp)) {
+        Column(
+            Modifier.padding(8.dp).widthIn(max = 340.dp).fillMaxWidth()
+                .shadow(18.dp, PanelShape).background(Color.White).border(1.dp, Line, PanelShape).padding(14.dp),
+        ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 InspectorText("P${index + 1}选择网卡", Modifier.weight(1f), 15, bold = true)
                 WindowButton("x", "关闭") { editor.sourceIndex = null }
@@ -364,7 +426,9 @@ private fun SourceChooser(editor: BeltEditorState, index: Int, interfaces: List<
                         Modifier.fillMaxWidth().heightIn(min = 40.dp).clip(FieldShape)
                             .background(if (selected) Color(0xffe3f1fb) else Surface)
                             .border(1.dp, if (selected) Accent else Line, FieldShape)
-                            .selectable(selected, role = Role.RadioButton) { editor.chooseSource(index, choice) }
+                            .clickable(role = Role.RadioButton) {
+                                editor.chooseSource(index, choice)
+                            }
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {

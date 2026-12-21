@@ -12,6 +12,7 @@ import android.os.Process
 import android.os.RemoteCallbackList
 import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.startup.StartupInfo
+import io.github.bszapp.wifitoolbox.contract.terminal.TerminalMcpStatus
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -33,6 +34,12 @@ class ServiceCommunication(
     private val terminalLogRangeLock = Any()
     private val pendingTerminalLogRanges = mutableMapOf<Long, TerminalLogRangeSnapshot>()
     private val terminalLogDeliveryScheduled = AtomicBoolean(false)
+    private val worldChangeLock = Any()
+    private var worldChangePending = false
+    private var worldChangeDeliveryScheduled = false
+    private val worldModuleChangeLock = Any()
+    private val pendingWorldModuleChanges = mutableMapOf<Long, Long>()
+    private var worldModuleChangeDeliveryScheduled = false
     private val callbackBroadcastLock = Any()
     private val deliveryExecutor = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "wifi-ipc-delivery").apply { isDaemon = true }
@@ -128,6 +135,23 @@ class ServiceCommunication(
         terminalCallbackDeliveryExecutor.execute {
             forEachTerminalManagerCallback { callback ->
                 pushAliveTerminalsChanged(callback, snapshot)
+            }
+        }
+    }
+
+    internal fun pushTerminalMcpStatusChanged(
+        callback: ITerminalManagerCallback,
+        status: TerminalMcpStatus,
+    ) {
+        runCatching {
+            callback.onTerminalMcpStatusChanged(status)
+        }.onFailure { terminalManagerCallbacks.unregister(callback) }
+    }
+
+    internal fun broadcastTerminalMcpStatusChanged(status: TerminalMcpStatus) {
+        terminalCallbackDeliveryExecutor.execute {
+            forEachTerminalManagerCallback { callback ->
+                pushTerminalMcpStatusChanged(callback, status)
             }
         }
     }
@@ -291,6 +315,65 @@ class ServiceCommunication(
                 )
             }.onFailure {
                 Log.w(TAG, "推送 Service 错误失败：${it.message}", it)
+            }
+        }
+    }
+
+    fun broadcastWorldChanged() {
+        val schedule = synchronized(worldChangeLock) {
+            worldChangePending = true
+            if (worldChangeDeliveryScheduled) false else {
+                worldChangeDeliveryScheduled = true
+                true
+            }
+        }
+        if (!schedule) return
+        deliveryExecutor.execute {
+            while (true) {
+                val deliver = synchronized(worldChangeLock) {
+                    if (!worldChangePending) {
+                        worldChangeDeliveryScheduled = false
+                        false
+                    } else {
+                        worldChangePending = false
+                        true
+                    }
+                }
+                if (!deliver) break
+                forEachCallback { callback ->
+                    runCatching { callback.onWorldChanged() }.onFailure {
+                        Log.w(TAG, "推送世界变化失败：${it.message}", it)
+                    }
+                }
+            }
+        }
+    }
+
+    fun broadcastWorldModuleChanged(module: Long, revision: Long) {
+        val schedule = synchronized(worldModuleChangeLock) {
+            pendingWorldModuleChanges[module] = maxOf(pendingWorldModuleChanges[module] ?: 0L, revision)
+            if (worldModuleChangeDeliveryScheduled) false else {
+                worldModuleChangeDeliveryScheduled = true
+                true
+            }
+        }
+        if (!schedule) return
+        deliveryExecutor.execute {
+            while (true) {
+                val changes = synchronized(worldModuleChangeLock) {
+                    if (pendingWorldModuleChanges.isEmpty()) {
+                        worldModuleChangeDeliveryScheduled = false
+                        emptyMap()
+                    } else pendingWorldModuleChanges.toMap().also { pendingWorldModuleChanges.clear() }
+                }
+                if (changes.isEmpty()) break
+                forEachCallback { callback ->
+                    changes.forEach { (moduleId, moduleRevision) ->
+                        runCatching { callback.onWorldModuleChanged(moduleId, moduleRevision) }.onFailure {
+                            Log.w(TAG, "推送模块变化失败：${it.message}", it)
+                        }
+                    }
+                }
             }
         }
     }

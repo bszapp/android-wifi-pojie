@@ -8,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.focus.FocusRequester
@@ -41,11 +42,17 @@ internal fun Offset.turn(quarters: Int) = when (quarters and 3) {
     else -> this
 }
 
-internal fun Modifier.beltInput(editor: BeltEditorState, enabled: Boolean): Modifier {
+internal fun Modifier.beltInput(
+    editor: BeltEditorState,
+    enabled: Boolean,
+    shortcuts: Map<PlannerShortcut, String>,
+    numericKinds: List<io.github.bszapp.wifitoolbox.contract.world.ModuleKind>,
+): Modifier {
     if (!enabled) return this
     return composed {
         val focus = remember { FocusRequester() }
         var rotating by remember(editor) { mutableStateOf(false) }
+        var panActions by remember(editor) { mutableStateOf(emptySet<PlannerShortcut>()) }
         LaunchedEffect(editor) { focus.requestFocus() }
         LaunchedEffect(rotating) {
             if (rotating) {
@@ -54,19 +61,57 @@ internal fun Modifier.beltInput(editor: BeltEditorState, enabled: Boolean): Modi
                 rotating = false
             }
         }
+        LaunchedEffect(panActions) {
+            if (panActions.isEmpty()) return@LaunchedEffect
+            val started = withFrameNanos { it }
+            var previous = started
+            while (panActions.isNotEmpty()) {
+                val frame = withFrameNanos { it }
+                val seconds = (frame - previous) / 1_000_000_000f
+                val held = (frame - started) / 1_000_000_000f
+                val speed = (8f + held * 18f).coerceAtMost(32f)
+                val x = (if (PlannerShortcut.PanRight in panActions) 1f else 0f) -
+                    (if (PlannerShortcut.PanLeft in panActions) 1f else 0f)
+                val y = (if (PlannerShortcut.PanDown in panActions) 1f else 0f) -
+                    (if (PlannerShortcut.PanUp in panActions) 1f else 0f)
+                val direction = Offset(x, y)
+                if (direction != Offset.Zero) {
+                    val normalized = direction / direction.getDistance().coerceAtLeast(1f)
+                    editor.camera = editor.camera.centered(
+                        editor.camera.center + normalized.turn(-editor.camera.turns) * speed * seconds,
+                    )
+                }
+                previous = frame
+            }
+        }
         focusRequester(focus)
-            .onFocusChanged { if (!it.isFocused) rotating = false }
+            .onFocusChanged {
+                if (!it.isFocused) {
+                    rotating = false
+                    panActions = emptySet()
+                }
+            }
             .onPreviewKeyEvent { event ->
                 val key = event.nativeKeyEvent
-                val rotationReleased = key.keyCode == KeyEvent.KEYCODE_R ||
+                val panAction = shortcuts.panAction(key)
+                val rotationKey = shortcuts.getValue(PlannerShortcut.RotateViewport).substringAfterLast('+').toIntOrNull()
+                val rotationReleased = key.keyCode == rotationKey ||
                     key.keyCode == KeyEvent.KEYCODE_CTRL_LEFT || key.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT
                 when {
+                    key.action == KeyEvent.ACTION_UP && panAction != null -> {
+                        panActions = panActions - panAction
+                        true
+                    }
                     key.action == KeyEvent.ACTION_UP && rotating && rotationReleased -> {
                         rotating = false
                         if (!key.isCanceled) editor.camera = editor.camera.copy(turns = (editor.camera.turns + 1) and 3)
                         true
                     }
-                    key.action == KeyEvent.ACTION_DOWN -> editor.shortcut(key) { rotating = true }
+                    key.action == KeyEvent.ACTION_DOWN && panAction != null -> {
+                        panActions = panActions + panAction
+                        true
+                    }
+                    key.action == KeyEvent.ACTION_DOWN -> editor.shortcut(key, shortcuts, numericKinds) { rotating = true }
                     else -> false
                 }
             }
@@ -83,58 +128,70 @@ internal fun Modifier.beltInput(editor: BeltEditorState, enabled: Boolean): Modi
     }
 }
 
-private fun BeltEditorState.shortcut(key: KeyEvent, holdRotation: () -> Unit): Boolean {
+private fun Map<PlannerShortcut, String>.panAction(key: KeyEvent): PlannerShortcut? {
+    if (key.isCtrlPressed || key.isAltPressed || key.isMetaPressed || key.isShiftPressed) return null
+    val configured = listOf(
+        PlannerShortcut.PanUp, PlannerShortcut.PanDown, PlannerShortcut.PanLeft, PlannerShortcut.PanRight,
+    ).firstOrNull { matches(it, key) }
+    if (configured != null) return configured
+    return when (key.keyCode) {
+        KeyEvent.KEYCODE_DPAD_UP -> PlannerShortcut.PanUp
+        KeyEvent.KEYCODE_DPAD_DOWN -> PlannerShortcut.PanDown
+        KeyEvent.KEYCODE_DPAD_LEFT -> PlannerShortcut.PanLeft
+        KeyEvent.KEYCODE_DPAD_RIGHT -> PlannerShortcut.PanRight
+        else -> null
+    }
+}
+
+private fun BeltEditorState.shortcut(
+    key: KeyEvent,
+    shortcuts: Map<PlannerShortcut, String>,
+    numericKinds: List<io.github.bszapp.wifitoolbox.contract.world.ModuleKind>,
+    holdRotation: () -> Unit,
+): Boolean {
     // 当前工具的旋转和布带快捷键允许附加修饰键，连续放置时也能使用。
-    if (key.repeatCount > 0) return exactShortcut(key, holdRotation)
+    if (key.repeatCount > 0) return false
     when {
-        key.keyCode == KeyEvent.KEYCODE_R && (previewCenter != null || wiring) -> rotate()
-        key.keyCode == KeyEvent.KEYCODE_E && previewCenter == null && !selecting -> startWiring()
-        key.keyCode == KeyEvent.KEYCODE_F && previewCenter != null -> removeSelection()
-        else -> return exactShortcut(key, holdRotation)
+        shortcuts.matches(PlannerShortcut.Rotate, key) && (previewCenter != null || wiring) -> rotate()
+        shortcuts.matches(PlannerShortcut.Wire, key) && previewCenter == null && !selecting -> startWiring()
+        shortcuts.matches(PlannerShortcut.Delete, key) && previewCenter != null -> removeSelection()
+        else -> return exactShortcut(key, shortcuts, numericKinds, holdRotation)
     }
     mouse = true
     return true
 }
 
-private fun BeltEditorState.exactShortcut(key: KeyEvent, holdRotation: () -> Unit): Boolean {
-    if (key.isAltPressed || key.isMetaPressed || key.isShiftPressed) return false
-    if (key.isCtrlPressed) {
-        if (key.repeatCount > 0) return false
-        when (key.keyCode) {
-            KeyEvent.KEYCODE_Z -> undo()
-            KeyEvent.KEYCODE_Y -> redo()
-            KeyEvent.KEYCODE_R -> holdRotation()
-            KeyEvent.KEYCODE_X, KeyEvent.KEYCODE_C -> {
+private fun BeltEditorState.exactShortcut(
+    key: KeyEvent,
+    shortcuts: Map<PlannerShortcut, String>,
+    numericKinds: List<io.github.bszapp.wifitoolbox.contract.world.ModuleKind>,
+    holdRotation: () -> Unit,
+): Boolean {
+    when {
+        shortcuts.matches(PlannerShortcut.Undo, key) -> undo()
+        shortcuts.matches(PlannerShortcut.Redo, key) -> redo()
+        shortcuts.matches(PlannerShortcut.RotateViewport, key) -> holdRotation()
+        shortcuts.matches(PlannerShortcut.Cut, key) || shortcuts.matches(PlannerShortcut.Copy, key) -> {
                 if (!selecting) return false
-                copySelection(cut = key.keyCode == KeyEvent.KEYCODE_X)
-            }
-            KeyEvent.KEYCODE_V -> paste()
-            else -> return false
+                copySelection(cut = shortcuts.matches(PlannerShortcut.Cut, key))
         }
-    } else {
-        val pan = when (key.keyCode) {
-            KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_DPAD_UP -> Offset(0f, -1f)
-            KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_DPAD_DOWN -> Offset(0f, 1f)
-            KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_DPAD_LEFT -> Offset(-1f, 0f)
-            KeyEvent.KEYCODE_D, KeyEvent.KEYCODE_DPAD_RIGHT -> Offset(1f, 0f)
-            else -> Offset.Zero
+        shortcuts.matches(PlannerShortcut.Paste, key) -> paste()
+        key.isCtrlPressed || key.isAltPressed || key.isMetaPressed || key.isShiftPressed -> return false
+        key.keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> {
+            val digit = key.keyCode - KeyEvent.KEYCODE_0
+            val index = if (digit == 0) 9 else digit - 1
+            val kind = numericKinds.getOrNull(index) ?: return false
+            build(kind)
         }
-        if (pan != Offset.Zero) {
-            camera = camera.centered(camera.center + pan.turn(-camera.turns))
-            return true
-        }
-        if (key.repeatCount > 0) return false
-        when (key.keyCode) {
-            KeyEvent.KEYCODE_ESCAPE -> resetTools()
-            KeyEvent.KEYCODE_P -> openPanel(PlannerPanel.Placement)
-            KeyEvent.KEYCODE_L -> openPanel(PlannerPanel.Blueprint)
-            KeyEvent.KEYCODE_H -> openPanel(PlannerPanel.History)
-            KeyEvent.KEYCODE_K -> openPanel(PlannerPanel.Base)
-            KeyEvent.KEYCODE_X -> toggleMarquee()
-            KeyEvent.KEYCODE_M -> if (previewCenter == null && !wiring) moveSelection() else return false
-            KeyEvent.KEYCODE_F -> removeSelection()
-            else -> return false
-        }
+        key.keyCode == KeyEvent.KEYCODE_ESCAPE -> resetTools()
+        shortcuts.matches(PlannerShortcut.Placement, key) -> openPanel(PlannerPanel.Placement)
+        shortcuts.matches(PlannerShortcut.Blueprint, key) -> openPanel(PlannerPanel.Blueprint)
+        shortcuts.matches(PlannerShortcut.History, key) -> openPanel(PlannerPanel.History)
+        shortcuts.matches(PlannerShortcut.Base, key) -> openPanel(PlannerPanel.Base)
+        shortcuts.matches(PlannerShortcut.Marquee, key) -> toggleMarquee()
+        shortcuts.matches(PlannerShortcut.Move, key) -> if (previewCenter == null && !wiring) moveSelection() else return false
+        shortcuts.matches(PlannerShortcut.Delete, key) -> removeSelection()
+        else -> return false
     }
     mouse = true
     return true
@@ -153,7 +210,7 @@ internal data class BeltCamera(
 
     fun transform(pivot: Offset, pan: Offset, unit: Float, scale: Float = 1f, rotate: Int = 0): BeltCamera {
         val anchor = grid(pivot, unit)
-        val next = copy(zoom = (zoom * scale).coerceIn(.35f, 3.4f), turns = (turns + rotate) and 3)
+        val next = copy(zoom = (zoom * scale).coerceIn(.5f, 8f), turns = (turns + rotate) and 3)
         return next.centered(anchor - (pivot + pan).turn(-next.turns) / (unit * next.zoom))
     }
 }
@@ -241,12 +298,25 @@ private fun BeltCamera.transformFingers(event: PointerEvent, viewCenter: Offset,
 
 private fun BeltEditorState.previewBounds(): Rect? {
     val devices = previewGroup.ifEmpty { listOfNotNull(preview) }
-    if (devices.isEmpty()) return null
+    val belts = previewBeltCells
+    if (devices.isEmpty() && belts.isEmpty()) return null
     return Rect(
-        left = devices.minOf { it.center.x - it.radiusX } - .5f,
-        top = devices.minOf { it.center.y - it.radiusY } - .5f,
-        right = devices.maxOf { it.center.x + it.radiusX } + .5f,
-        bottom = devices.maxOf { it.center.y + it.radiusY } + .5f,
+        left = minOf(
+            devices.minOfOrNull { it.center.x - it.radiusX }?.toFloat() ?: Float.POSITIVE_INFINITY,
+            belts.minOfOrNull { it.x }?.toFloat() ?: Float.POSITIVE_INFINITY,
+        ) - .5f,
+        top = minOf(
+            devices.minOfOrNull { it.center.y - it.radiusY }?.toFloat() ?: Float.POSITIVE_INFINITY,
+            belts.minOfOrNull { it.y }?.toFloat() ?: Float.POSITIVE_INFINITY,
+        ) - .5f,
+        right = maxOf(
+            devices.maxOfOrNull { it.center.x + it.radiusX }?.toFloat() ?: Float.NEGATIVE_INFINITY,
+            belts.maxOfOrNull { it.x }?.toFloat() ?: Float.NEGATIVE_INFINITY,
+        ) + .5f,
+        bottom = maxOf(
+            devices.maxOfOrNull { it.center.y + it.radiusY }?.toFloat() ?: Float.NEGATIVE_INFINITY,
+            belts.maxOfOrNull { it.y }?.toFloat() ?: Float.NEGATIVE_INFINITY,
+        ) + .5f,
     )
 }
 
@@ -283,15 +353,15 @@ private fun previewShift(start: Float, end: Float, center: Float, span: Float): 
 private fun BeltEditorState.startSocket(point: Offset): BeltSocket? {
     val cell = point.beltCell()
     val device = deviceAt(cell)
-    if (device != null) return device.nearestOutput(cell)
-    return sockets.values.firstOrNull { (it.output || it.flexible) && it.outside == cell }
+    if (device != null) return device.nearestSocket(cell)
+    return sockets.values.firstOrNull { it.outside == cell }
 }
 
 private fun BeltEditorState.exitDevice(source: BeltSocket, start: Offset, point: Offset): Boolean {
     val device = deviceAt(source.cell) ?: return false
     val cell = point.beltCell()
     if (device.contains(cell)) return false
-    val outlet = if (start.beltCell() == source.outside) source else device.nearestOutput(cell) ?: return false
+    val outlet = if (start.beltCell() == source.outside) source else device.nearestSocket(cell) ?: return false
     startWire(outlet)
     return true
 }
@@ -324,13 +394,18 @@ private fun BeltEditorState.beginDrag(
         if (mouse) return BeltDrag.Pan
         if (stroke != null) return if (cursor == start.beltCell()) BeltDrag.Wire else BeltDrag.Pan
         if (source != null) return BeltDrag.LeavingDevice
-        return if (branchFrom(start.beltCell(), point.beltCell())) BeltDrag.Wire else BeltDrag.Pan
+        return if (startWireAt(start.beltCell())) BeltDrag.Wire else BeltDrag.Pan
     }
-    if (!mouse && !held) return BeltDrag.Pan
-    if (mouse && !right && beginMoveAt(start)) {
+    if (!right && beginMoveAt(start, usePivot = !mouse)) {
         return if (previewCenter != null) BeltDrag.Device else BeltDrag.Ignore
     }
-    if (!selecting) return if (right) BeltDrag.Ignore else BeltDrag.Pan
+    if (!selecting) {
+        if (right) return BeltDrag.Ignore
+        if (!immediateMarquee) return BeltDrag.Pan
+        toggleMarquee()
+    }
+    if (!mouse && !held) return BeltDrag.Pan
+    if (!mouse && !immediateMarquee) return BeltDrag.Ignore
     if (right) reverse = !reverse
     val anchor = if (mouse) start else point
     marquee = anchor.beltCell().point to point.beltCell().point
@@ -348,8 +423,7 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
     val middle = initial.buttons.isTertiaryPressed
     val start = editor.camera.grid(centered(down.position), unit)
     val source = if (!mouse && editor.wiring && editor.stroke == null) editor.startSocket(start) else null
-    val mayHold = !right && !middle && !editor.wiring && editor.previewCenter == null &&
-        (editor.selecting || editor.deviceAt(start.beltCell()) != null || editor.paths.any { it.distanceTo(start) <= .35f })
+    val mayHold = !right && !middle && !editor.wiring && editor.previewCenter == null
     val previousReverse = editor.reverse
     var drag = BeltDrag.Pending
     var anchor = BeltCell(0, 0)
@@ -373,10 +447,12 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                 }
                 editor.pressing = null
                 held = true
-                if ((mouse || !editor.selecting) && editor.beginMoveAt(at)) {
+                if ((mouse || !editor.selecting) && editor.beginMoveAt(at, usePivot = !mouse)) {
                     val center = editor.previewCenter
                     drag = if (center == null) BeltDrag.Ignore else BeltDrag.Device
                     if (center != null && !mouse) anchor = start.beltCell() - center
+                } else if (!mouse && editor.selecting && !editor.immediateMarquee) {
+                    drag = BeltDrag.Ignore
                 }
                 continue
             }

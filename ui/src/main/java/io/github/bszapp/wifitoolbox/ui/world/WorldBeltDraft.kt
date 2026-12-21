@@ -4,14 +4,17 @@ import android.os.Parcelable
 import androidx.compose.ui.geometry.Offset
 import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import io.github.bszapp.wifitoolbox.contract.world.WorldConfiguration
-import io.github.bszapp.wifitoolbox.contract.world.WorldEdit
+import io.github.bszapp.wifitoolbox.contract.world.WorldBeltType
+import io.github.bszapp.wifitoolbox.contract.world.WorldBeltEdge
+import io.github.bszapp.wifitoolbox.contract.world.WorldCell
+import io.github.bszapp.wifitoolbox.contract.world.WorldBeltFlow
 import io.github.bszapp.wifitoolbox.contract.world.WorldPort
 import io.github.bszapp.wifitoolbox.contract.world.WorldPortSide
-import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
 import io.github.bszapp.wifitoolbox.contract.world.leftPortCount
-import io.github.bszapp.wifitoolbox.contract.world.modules.SplitterModule
-import io.github.bszapp.wifitoolbox.contract.world.modules.androidNetwork.AndroidNetworkKind
-import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceKind
+import io.github.bszapp.wifitoolbox.contract.world.modules.isLogisticsJunction
+import io.github.bszapp.wifitoolbox.contract.world.modules.FilterModule
+import io.github.bszapp.wifitoolbox.contract.world.modules.OneWayValveModule
+import io.github.bszapp.wifitoolbox.contract.world.modules.physicalPortMultiplier
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import io.github.bszapp.wifitoolbox.contract.world.rightPortCount
 import kotlinx.parcelize.Parcelize
@@ -37,7 +40,15 @@ internal data class BeltCell(val x: Int, val y: Int) : Parcelable {
         3 -> BeltCell(y, -x)
         else -> this
     }
+
+    fun edgeTo(other: BeltCell): WorldBeltEdge? =
+        WorldBeltEdge.fromDelta(other.x - x, other.y - y)
+
+    fun moved(edge: WorldBeltEdge) = BeltCell(x + edge.dx, y + edge.dy)
 }
+
+internal fun BeltCell.worldCell() = WorldCell(x, y)
+internal fun WorldCell.beltCell() = BeltCell(x, y)
 
 internal fun Offset.beltCell() = BeltCell(x.roundToInt(), y.roundToInt())
 
@@ -58,20 +69,25 @@ internal data class BeltDevice(
     val center: BeltCell,
     val turns: Int = 0,
     val configuration: WorldConfiguration? = kind?.let { worldModuleContract(it).defaultConfiguration },
+    val name: String = kind?.label ?: "协议核心",
 ) : Parcelable {
     val isCore get() = kind == null
-    val splitter get() = kind == SplitterModule.kind
-    val label get() = kind?.label ?: "协议核心"
-    private val inputs get() = kind?.leftPortCount() ?: 14
-    private val outputs get() = kind?.rightPortCount() ?: 6
+    val junction get() = kind?.let { worldModuleContract(it).isLogisticsJunction() } == true
+    private val compact get() = kind?.let(::worldModuleContract).let {
+        it == FilterModule || it == OneWayValveModule
+    }
+    val label get() = name
+    private val multiplier get() = kind?.let(::worldModuleContract)?.physicalPortMultiplier() ?: 1
+    private val inputs get() = (kind?.leftPortCount() ?: 14) * multiplier
+    private val outputs get() = (kind?.rightPortCount() ?: 6) * multiplier
     val halfWidth get() = when {
         isCore -> 4
-        splitter -> 0
+        junction || compact -> 0
         else -> max(1, max(inputs, outputs) / 2)
     }
     val halfHeight get() = when {
         isCore -> 4
-        splitter -> 0
+        junction || compact -> 0
         else -> 1
     }
     val radiusX get() = if (turns % 2 == 0) halfWidth else halfHeight
@@ -84,12 +100,17 @@ internal data class BeltDevice(
         abs(center.x - other.center.x) <= radiusX + other.radiusX &&
         abs(center.y - other.center.y) <= radiusY + other.radiusY
 
-    fun nearestOutput(cell: BeltCell) = sockets().filter { it.output || it.flexible }
-        .minByOrNull { it.outside.distance(cell) }
+    fun nearestSocket(cell: BeltCell) = sockets().minByOrNull { it.outside.distance(cell) }
 
     fun sockets(): List<BeltSocket> = buildList {
+        val socketTurns = if (junction) 0 else turns
         fun socket(side: WorldPortSide, index: Int, local: BeltCell, normal: BeltCell) {
-            add(BeltSocket(WorldPort(id, side, index), center + local.rotated(turns), normal.rotated(turns), splitter))
+            add(BeltSocket(
+                WorldPort(id, side, index),
+                center + local.rotated(socketTurns),
+                normal.rotated(socketTurns),
+                junction,
+            ))
         }
         if (isCore) {
             for (side in 0..1) {
@@ -101,12 +122,16 @@ internal data class BeltDevice(
                     socket(WorldPortSide.LEFT, side * 7 + column, BeltCell(column - 3, sign * 4), BeltCell(0, sign))
                 }
             }
-        } else if (splitter) {
+        } else if (junction) {
             val origin = BeltCell(0, 0)
             socket(WorldPortSide.LEFT, 0, origin, BeltCell(-1, 0))
             socket(WorldPortSide.LEFT, 1, origin, BeltCell(0, -1))
             socket(WorldPortSide.RIGHT, 0, origin, BeltCell(1, 0))
             socket(WorldPortSide.RIGHT, 1, origin, BeltCell(0, 1))
+        } else if (compact) {
+            val origin = BeltCell(0, 0)
+            socket(WorldPortSide.LEFT, 0, origin, BeltCell(0, -1))
+            socket(WorldPortSide.RIGHT, 0, origin, BeltCell(0, 1))
         } else {
             fun column(index: Int, count: Int) = if (count == 1) 0 else -halfWidth + index * 2 * halfWidth / (count - 1)
             repeat(inputs) { index -> socket(WorldPortSide.LEFT, index, BeltCell(column(index, inputs), -1), BeltCell(0, -1)) }
@@ -115,16 +140,34 @@ internal data class BeltDevice(
     }
 }
 
-/** 草稿保存局部端口身份和用户画出的拐点。移动设备时重新接合两端。 */
+internal sealed interface BeltTerminal : Parcelable {
+    @Parcelize
+    data class Port(val port: WorldPort) : BeltTerminal
+
+    @Parcelize
+    data class Belt(val cell: BeltCell) : BeltTerminal
+
+    @Parcelize
+    data class Free(val cell: BeltCell) : BeltTerminal
+}
+
+internal val BeltTerminal.portOrNull get() = (this as? BeltTerminal.Port)?.port
+
 @Parcelize
 internal data class BeltStroke(
-    val start: WorldPort,
+    val start: BeltTerminal,
     val corners: List<BeltCell> = emptyList(),
-    val end: WorldPort? = null,
-    val verticalFirst: Boolean = false,
+    val end: BeltTerminal? = null,
+    val verticalFirst: Boolean = true,
 ) : Parcelable {
-    fun extend(cell: BeltCell, first: BeltSocket, freehand: Boolean): BeltStroke {
-        val tail = corners.lastOrNull() ?: first.outside
+    private fun terminalCell(value: BeltTerminal, sockets: Map<WorldPort, BeltSocket>, outside: Boolean): BeltCell = when (value) {
+        is BeltTerminal.Port -> sockets.getValue(value.port).let { if (outside) it.outside else it.cell }
+        is BeltTerminal.Belt -> value.cell
+        is BeltTerminal.Free -> value.cell
+    }
+
+    fun extend(cell: BeltCell, first: BeltTerminal, sockets: Map<WorldPort, BeltSocket>, freehand: Boolean): BeltStroke {
+        val tail = corners.lastOrNull() ?: terminalCell(first, sockets, true)
         if (cell == tail) return copy(end = null)
         val points = corners.toMutableList()
         if (freehand) {
@@ -133,7 +176,7 @@ internal data class BeltStroke(
             while (at != cell) {
                 val alongY = at.x == cell.x || vertical && at.y != cell.y
                 at += if (alongY) BeltCell(0, cell.y.compareTo(at.y)) else BeltCell(cell.x.compareTo(at.x), 0)
-                val previous = points.getOrNull(points.lastIndex - 1) ?: first.outside
+            val previous = points.getOrNull(points.lastIndex - 1) ?: terminalCell(first, sockets, true)
                 if (at == previous && points.isNotEmpty()) points.removeAt(points.lastIndex) else points.add(at)
             }
         } else {
@@ -144,24 +187,19 @@ internal data class BeltStroke(
     }
 
     fun path(sockets: Map<WorldPort, BeltSocket>, cursor: BeltCell? = null): List<BeltCell> {
-        val first = sockets.getValue(start)
-        val destination = end?.let(sockets::getValue)
-        if (corners.isEmpty() && destination?.cell == first.outside && destination.outside == first.cell) {
-            return listOf(first.cell, destination.cell)
-        }
+        val firstOutside = terminalCell(start, sockets, true)
+        val destinationOutside = end?.let { terminalCell(it, sockets, true) }
         return buildList {
-            add(first.cell)
-            add(first.outside)
+            add(firstOutside)
             for (point in corners) {
                 bendTo(last(), point, verticalFirst)
                 appendCorner(point)
             }
-            val target = destination?.outside ?: cursor
+            val target = destinationOutside ?: cursor
             if (target != null) {
                 bendTo(last(), target, verticalFirst)
                 appendCorner(target)
             }
-            if (destination != null) appendCorner(destination.cell)
         }
     }
 }
@@ -199,120 +237,63 @@ internal fun List<BeltCell>.intersects(device: BeltDevice): Boolean = (1..lastIn
 @Parcelize
 internal data class BeltDraft(
     val devices: List<BeltDevice> = listOf(BeltDevice(0L, null, BeltCell(0, 0))),
-    val belts: List<BeltStroke> = emptyList(),
-    // 未分配的出口没有键，空字符串代表系统WiFi管理。
+    val belts: Map<BeltCell, WorldBeltType> = emptyMap(),
+    val beltFlows: Map<BeltCell, List<WorldBeltFlow>> = emptyMap(),
     val sources: Map<Int, String> = emptyMap(),
-    val nextId: Long = 1L,
 ) : Parcelable {
-    fun withDevice(device: BeltDevice): BeltDraft {
-        if (device.id == nextId) return copy(devices = devices + device, nextId = nextId + 1)
-        return copy(devices = devices.map { if (it.id == device.id) device else it })
+    fun beltComponent(seed: BeltCell): Set<BeltCell> {
+        if (seed !in belts) return emptySet()
+        val result = linkedSetOf<BeltCell>()
+        val pending = ArrayDeque<BeltCell>().apply { add(seed) }
+        val steps = listOf(BeltCell(0, -1), BeltCell(1, 0), BeltCell(0, 1), BeltCell(-1, 0))
+        result.add(seed)
+        while (pending.isNotEmpty()) {
+            val cell = pending.removeFirst()
+            val type = belts.getValue(cell)
+            for (step in steps) {
+                val next = cell + step
+                val nextType = belts[next] ?: continue
+                if (type.connects(step.x, step.y) && nextType.connects(-step.x, -step.y) && result.add(next)) {
+                    pending.addLast(next)
+                }
+            }
+        }
+        return result
     }
 
-    fun remove(ids: Set<Long>, indices: Set<Int>) = copy(
+    fun withDevice(device: BeltDevice): BeltDraft {
+        return if (devices.none { it.id == device.id }) copy(devices = devices + device)
+        else copy(devices = devices.map { if (it.id == device.id) device else it })
+    }
+
+    fun remove(ids: Set<Long>, cells: Set<BeltCell>) = copy(
         devices = devices.filterNot { it.id in ids },
-        belts = belts.filterIndexed { index, belt ->
-            index !in indices && belt.start.moduleId !in ids && belt.end?.moduleId !in ids
-        },
+        belts = belts - cells,
+        beltFlows = beltFlows - cells,
     )
 
-    // 主带中间格变为分汇流器。返回临时草稿和支路的可用端口，确认前不修改原带。
-    fun branch(cell: BeltCell, toward: BeltCell, paths: List<List<BeltCell>>): Pair<BeltDraft, BeltSocket>? {
+    fun branch(cell: BeltCell): BeltTerminal.Belt? {
         if (devices.any { it.contains(cell) }) return null
-        val index = paths.indexOfFirst { it.distanceTo(cell.point) == 0f }
-        if (index < 0) return null
-        val path = paths[index]
-        val segment = (1..path.lastIndex).first { i ->
-            val a = path[i - 1]
-            val b = path[i]
-            cell.x in min(a.x, b.x)..max(a.x, b.x) && cell.y in min(a.y, b.y)..max(a.y, b.y)
-        }
-        val before = path.take(segment)
-        val after = path.drop(if (path[segment] == cell) segment + 1 else segment)
-        if (before.isEmpty() || after.isEmpty()) return null
-        val splitter = BeltDevice(nextId, SplitterModule.kind, cell)
-        val sockets = splitter.sockets()
-        fun socket(target: BeltCell) = sockets.first { it.outward == cell.toward(target) }
-        val inPort = socket(before.last())
-        val outPort = socket(after.first())
-        val branchPort = sockets.filter { it != inPort && it != outPort }.minByOrNull {
-            (it.outside.point - toward.point).getDistanceSquared()
-        } ?: return null
-        val line = belts[index]
-        val left = line.copy(end = inPort.port, corners = before.drop(1))
-        val right = line.copy(start = outPort.port, corners = after.dropLast(1))
-        val lines = belts.toMutableList()
-        lines[index] = left
-        lines.add(right)
-        return withDevice(splitter).copy(belts = lines) to branchPort
+        if (cell !in belts) return null
+        return BeltTerminal.Belt(cell)
     }
 
-    fun connectionError(stroke: BeltStroke, sockets: Map<WorldPort, BeltSocket>): String? {
-        val first = sockets.getValue(stroke.start)
-        val last = stroke.end?.let(sockets::getValue) ?: return "请选择另一端的端口"
-        if (first.port == last.port) return "请选择另一个端口"
-        if (!first.flexible && !last.flexible && first.output == last.output) return "请连接入口与出口"
-        if (belts.any { (it.start == first.port && it.end == last.port) || (it.start == last.port && it.end == first.port) }) {
-            return "这两个端口已连接"
-        }
-        val path = stroke.path(sockets)
-        if (devices.any { it.id != first.port.moduleId && it.id != last.port.moduleId && path.intersects(it) }) {
+    fun connectionError(
+        stroke: BeltStroke,
+        sockets: Map<WorldPort, BeltSocket>,
+        cursor: BeltCell? = null,
+    ): String? {
+        val first = stroke.start.portOrNull?.let(sockets::getValue)
+        val lastTerminal = stroke.end
+        val last = lastTerminal?.portOrNull?.let(sockets::getValue)
+        if (lastTerminal != null && stroke.start == lastTerminal) return "请选择另一个端点"
+        val path = stroke.path(sockets, cursor)
+        if (devices.any {
+                !it.junction && it.id != first?.port?.moduleId && it.id != last?.port?.moduleId && path.intersects(it)
+            }) {
             return "传送带与设备重叠"
         }
         return null
     }
-
-    /** 仅提交设备和无向端点。协议核心的入口及传送带中间格只存在于画布。 */
-    fun insert(world: WorldSnapshot): WorldEdit.Insert {
-        val modules = mutableListOf<WorldEdit.AddModule>()
-        val indices = mutableMapOf<Long, Long>()
-        val sourceIndices = mutableMapOf<String, Long>()
-        val core = devices.single { it.isCore }
-        val originX = (world.modules.maxOfOrNull { it.x } ?: -240) + 240
-        val minX = devices.minOf { it.center.x } - if (sources.isEmpty()) 0 else 5
-        val minY = devices.minOf { it.center.y }
-        fun add(
-            kind: ModuleKind,
-            cell: BeltCell,
-            name: String = kind.label,
-            configuration: WorldConfiguration? = null,
-        ): Long {
-            val x = originX + (cell.x - minX) * 52
-            var y = (cell.y - minY) * 52
-            val height = 96 + max(kind.leftPortCount(), kind.rightPortCount()) * 34
-            for (existing in modules.sortedBy { it.y }) {
-                if (abs(existing.x - x) >= 216) continue
-                val bottom = existing.y + 96 + max(existing.kind.leftPortCount(), existing.kind.rightPortCount()) * 34
-                if (y < bottom && y + height > existing.y) y = bottom
-            }
-            modules.add(WorldEdit.AddModule(kind, x, y, name, configuration))
-            return modules.lastIndex.toLong()
-        }
-        for ((index, source) in sources.toSortedMap()) {
-            sourceIndices.getOrPut(source) {
-                val cell = BeltCell(core.center.x - 5, core.center.y + index * 3)
-                if (source.isEmpty()) add(AndroidNetworkKind, cell)
-                else {
-                    require(source in world.interfaces) { "网卡${source}已离线，请重新选择出口" }
-                    add(NetworkInterfaceKind, cell, source)
-                }
-            }
-        }
-        for (device in devices.sortedBy { it.center.y }) {
-            val kind = device.kind ?: continue
-            indices[device.id] = add(kind, device.center, configuration = device.configuration)
-        }
-        fun convert(port: WorldPort): WorldPort {
-            if (port.moduleId != core.id) return port.copy(moduleId = indices.getValue(port.moduleId))
-            val source = requireNotNull(sources[port.index]) { "请先配置协议核心出口${port.index + 1}" }
-            return WorldPort(sourceIndices.getValue(source), WorldPortSide.RIGHT, 0)
-        }
-        val connections = belts.mapNotNull { belt ->
-            val ports = listOf(belt.start, checkNotNull(belt.end))
-            if (ports.any { it.moduleId == core.id && it.side == WorldPortSide.LEFT }) null
-            else ports.map(::convert)
-        }.distinctBy { it.toSet() }
-        require(modules.isNotEmpty()) { "请先建造设备或配置协议核心出口" }
-        return WorldEdit.Insert(modules, connections)
-    }
 }
+

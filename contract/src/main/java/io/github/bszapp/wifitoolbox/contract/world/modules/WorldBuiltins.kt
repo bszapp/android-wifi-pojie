@@ -11,12 +11,27 @@ sealed class BuiltinContract(id: String, label: String) : WorldModuleContract {
     final override val actions = emptySet<WorldAction>()
 }
 
-object SplitterModule : BuiltinContract("splitter", "分汇流器") {
-    override val ports = listOf(
-        WorldModulePort("a", LINE, LEFT), WorldModulePort("b", LINE, LEFT),
-        WorldModulePort("c", LINE, RIGHT), WorldModulePort("d", LINE, RIGHT),
-    )
+private val junctionPorts = listOf(
+    WorldModulePort("west", LINE, LEFT), WorldModulePort("north", LINE, LEFT),
+    WorldModulePort("east", LINE, RIGHT), WorldModulePort("south", LINE, RIGHT),
+)
+
+object JunctionModule : BuiltinContract("junction", "分汇流器") {
+    override val ports = junctionPorts
 }
+
+object LogisticsBridgeModule : BuiltinContract("logisticsBridge", "物流桥") {
+    override val ports = junctionPorts
+}
+
+fun worldInternalPortGroups(contract: WorldModuleContract): List<List<String>> = when (contract) {
+    JunctionModule -> listOf(junctionPorts.map(WorldModulePort::id))
+    LogisticsBridgeModule -> listOf(listOf("west", "east"), listOf("north", "south"))
+    else -> emptyList()
+}
+
+fun WorldModuleContract.isLogisticsJunction(): Boolean =
+    this == JunctionModule || this == LogisticsBridgeModule
 
 object FilterModule : BuiltinContract("filter", "过滤器") {
     override val ports = listOf(WorldModulePort("a", LINE, LEFT), WorldModulePort("b", LINE, RIGHT))

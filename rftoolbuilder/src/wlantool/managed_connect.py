@@ -129,6 +129,8 @@ STATUS_NAMES = {1: 'Unspecified rejection', 13: 'Unsupported authentication algo
 def ensure_running():
     if stop_requested.is_set():
         raise InterruptedError('Stop requested')
+    if overall_deadline is not None and time.monotonic() >= overall_deadline:
+        raise TimeoutError('Operation reached timeoutMillis deadline')
 
 
 def stage(value, message):
@@ -1015,6 +1017,8 @@ class Companion:
             self.cached_target = None
         self.cached_nl = None
         self.cached_association_started = False
+        print('[WPS] companion created interface=%s target=%s completeProtocol=%s excluded=%s' % (
+            interface, bssid or '<automatic>', complete_protocol, len(self.exclude_macs)), flush=True)
 
         self.tempdir = tempfile.mkdtemp()
         with tempfile.NamedTemporaryFile(mode='w', suffix='.conf', delete=False) as temp:
@@ -1260,6 +1264,9 @@ class Companion:
             elif 'Network Key' in line and 'hexdump' in line:
                 self.connection_status.status = 'GOT_PSK'
                 self.connection_status.wpa_psk = bytes.fromhex(get_hex(line)).decode('utf-8', errors='replace')
+                print('[WPS] network configuration received ssid=%r bssid=%s key=%r completeProtocol=%s' % (
+                    self.connection_status.essid, self.connection_status.bssid,
+                    self.connection_status.wpa_psk, self.complete_protocol), flush=True)
         elif ': State: ' in line:
             if '-> SCANNING' in line:
                 self.connection_status.status = 'scanning'
@@ -1410,6 +1417,9 @@ class Companion:
 
     def __single_connection_attempt(self, bssid=None, pin=None, pbc_mode=False, verbose=None):
         self.connection_status.clear()
+        attempt_started = time.monotonic()
+        print('[WPS] attempt begin mode=%s target=%s completeProtocol=%s' % (
+            'pbc' if pbc_mode else 'pin', bssid or '<automatic>', self.complete_protocol), flush=True)
 
         if pbc_mode:
             # Consume each reply before WPS_PBC so a stale blacklist reply
@@ -1432,6 +1442,8 @@ class Companion:
             cmd = f'WPS_REG {bssid} {pin}'
 
         r = self.sendAndReceive(cmd)
+        print('[WPS] start command response command=%s response=%r elapsedMs=%d' % (
+            cmd.split()[0], r.strip(), int((time.monotonic() - attempt_started) * 1000)), flush=True)
         if 'OK' not in r:
             self.connection_status.status = 'WPS_FAIL'
             self.connection_status.fail('SUPPPLICANT_REJECT', r.strip())
@@ -1450,14 +1462,19 @@ class Companion:
                 break
             status = self.connection_status.status
             if status == 'WSC_NACK':
+                print('[WPS] terminal status WSC_NACK', flush=True)
                 break
             elif status == 'GOT_PSK' and not self.complete_protocol:
+                print('[WPS] configuration received; incomplete protocol mode requests immediate stop', flush=True)
                 break
             elif status == 'WPS_SUCCESS':
+                print('[WPS] terminal status WPS_SUCCESS', flush=True)
                 break
             elif status == 'WPS_FAIL':
+                print('[WPS] terminal status WPS_FAIL', flush=True)
                 break
             elif status == 'EXCLUDED_AP':
+                print('[WPS] terminal status EXCLUDED_AP', flush=True)
                 break
 
         if self.connection_status.status == 'WSC_NACK':
@@ -1467,7 +1484,11 @@ class Companion:
         if self.connection_status.status == 'EXCLUDED_AP':
             # Do not let an excluded AP reach WSC_Done. Confirm cancellation,
             # then discard the entire process and its buffered handshake output.
-            self.sendAndReceive('WPS_CANCEL')
+            cancel_started = time.monotonic()
+            print('[WPS] sending WPS_CANCEL reason=excluded-ap', flush=True)
+            cancel_reply = self.sendAndReceive('WPS_CANCEL')
+            print('[WPS] WPS_CANCEL response=%r elapsedMs=%d' % (
+                cancel_reply.strip(), int((time.monotonic() - cancel_started) * 1000)), flush=True)
             return RESTART_AFTER_EXCLUDED_AP
 
         self.__cache_selected_target()
@@ -1479,7 +1500,15 @@ class Companion:
             # The process can be cleaned up immediately after this method
             # returns, so do not merely queue WPS_CANCEL. Waiting for its reply
             # guarantees wpa_supplicant handled the incomplete termination.
-            self.sendAndReceive('WPS_CANCEL')
+            cancel_started = time.monotonic()
+            reason = 'configuration-received-incomplete-mode' if self.connection_status.wpa_psk else 'attempt-ended-before-protocol-completion'
+            print('[WPS] sending WPS_CANCEL reason=%s status=%s' % (
+                reason, self.connection_status.status), flush=True)
+            cancel_reply = self.sendAndReceive('WPS_CANCEL')
+            print('[WPS] WPS_CANCEL response=%r elapsedMs=%d' % (
+                cancel_reply.strip(), int((time.monotonic() - cancel_started) * 1000)), flush=True)
+        else:
+            print('[WPS] protocol completed; WPS_CANCEL is not required', flush=True)
 
         if self.connection_status.wpa_psk:
             final_bssid = bssid
@@ -1491,7 +1520,14 @@ class Companion:
             self.__credentialPrint(display_pin, self.connection_status.wpa_psk, self.connection_status.essid)
             if self.save_result:
                 self.__saveResult(final_bssid, self.connection_status.essid, display_pin, self.connection_status.wpa_psk)
-            return not self.complete_protocol or self.connection_status.protocol_completed
+            result = not self.complete_protocol or self.connection_status.protocol_completed
+            print('[WPS] attempt result success=%s gotConfiguration=true protocolCompleted=%s elapsedMs=%d' % (
+                result, self.connection_status.protocol_completed,
+                int((time.monotonic() - attempt_started) * 1000)), flush=True)
+            return result
+        print('[WPS] attempt result success=false gotConfiguration=false protocolCompleted=%s status=%s elapsedMs=%d' % (
+            self.connection_status.protocol_completed, self.connection_status.status,
+            int((time.monotonic() - attempt_started) * 1000)), flush=True)
         return False
 
     def __print_with_indicators(self, level, msg):
@@ -1501,6 +1537,9 @@ class Companion:
         if self.cleaned:
             return
         self.cleaned = True
+        cleanup_started = time.monotonic()
+        print('[WPS] cleanup begin interface=%s status=%s' % (
+            self.interface, self.connection_status.status), flush=True)
         if hasattr(self, 'retsock'):
             self.retsock.close()
         try:
@@ -1524,6 +1563,8 @@ class Companion:
                 os.remove(path)
         if hasattr(self, 'tempdir'):
             shutil.rmtree(self.tempdir, ignore_errors=True)
+        print('[WPS] cleanup end elapsedMs=%d' % (
+            int((time.monotonic() - cleanup_started) * 1000)), flush=True)
 
     def __del__(self):
         try:
@@ -1611,6 +1652,8 @@ def _read_fifo_commands(command_pipe, requests, session_state):
                             session_state['cancelled'].add(request_id)
                     if companion is not None:
                         try:
+                            print('[WPS] external cancel received requestId=%s; sending WPS_CANCEL without waiting' % request_id,
+                                  flush=True)
                             companion.sendOnly('WPS_CANCEL')
                         except BaseException:
                             pass
@@ -1638,6 +1681,7 @@ def _read_fifo_commands(command_pipe, requests, session_state):
 def _run_wps_request(request, interface, event_writer, session_state):
     global overall_deadline
     request_id = request['requestId']
+    request_started = time.monotonic()
     emit_lock = threading.RLock()
     original_stdout, original_stderr = sys.stdout, sys.stderr
 
@@ -1729,6 +1773,10 @@ def _run_wps_request(request, interface, event_writer, session_state):
         if timeout_millis is not None and timeout_millis < 0:
             raise ValueError('timeoutMillis must be zero or greater')
         overall_deadline = time.monotonic() + timeout_millis / 1000 if timeout_millis else None
+        print('[WPS] request begin requestId=%s mode=%s interface=%s target=%s pin=%r localMac=%s completeProtocol=%s timeoutMillis=%s excluded=%s' % (
+            request_id, mode, interface, bssid or '<automatic>', pin,
+            local_mac or '<device>', request.get('completeProtocol', True), timeout_millis,
+            excluded), flush=True)
         original_flags = flags(interface)
         original_mac = read_mac(request_nl)
         actual_mac = original_mac
@@ -1760,6 +1808,8 @@ def _run_wps_request(request, interface, event_writer, session_state):
     except InterruptedError as error:
         message = str(error)
         cancelled = True
+        print('[WPS] request cancelled requestId=%s elapsedMs=%d reason=%s' % (
+            request_id, int((time.monotonic() - request_started) * 1000), message), flush=True)
     except BaseException as error:
         message = str(error)
         timed_out = isinstance(error, TimeoutError)
@@ -1778,6 +1828,7 @@ def _run_wps_request(request, interface, event_writer, session_state):
                 print('[-] WPS request cleanup failed: %r' % error, flush=True)
         if restore_mac and original_mac is not None:
             try:
+                print('[WPS] restoring local MAC to %s' % original_mac.hex(':'), flush=True)
                 flags(interface, flags(interface) & ~1)
                 set_mac(interface, original_mac)
                 if read_mac(request_nl) != original_mac:
@@ -1787,12 +1838,18 @@ def _run_wps_request(request, interface, event_writer, session_state):
                 print('[-] Restore local MAC failed: %r' % error, flush=True)
         if original_flags is not None:
             try:
+                print('[WPS] restoring interface flags value=%s' % original_flags, flush=True)
                 flags(interface, original_flags)
             except BaseException as error:
                 cleanup_completed = False
                 print('[-] Restore interface flags failed: %r' % error, flush=True)
         if request_nl is not None:
             request_nl.close()
+        print('[WPS] request end requestId=%s success=%s gotConfiguration=%s protocolCompleted=%s cancelled=%s timedOut=%s cleanupCompleted=%s elapsedMs=%d message=%r network=%r' % (
+            request_id, bool(success), network is not None,
+            bool(state.protocol_completed) if state is not None else False,
+            cancelled, timed_out, cleanup_completed,
+            int((time.monotonic() - request_started) * 1000), message, network), flush=True)
         sys.stdout.finish(); sys.stderr.finish()
         sys.stdout, sys.stderr = original_stdout, original_stderr
     return dict(success=bool(success), network=network, message=message, cleanupCompleted=cleanup_completed,

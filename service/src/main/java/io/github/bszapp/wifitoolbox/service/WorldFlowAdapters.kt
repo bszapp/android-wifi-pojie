@@ -43,6 +43,7 @@ internal val WorldFlow.protocolType: FlowType
 /** 此端只持有本输入源的定位操作。每次协议调用都重新取得当前供给。 */
 internal class FlowChannel(
     val changes: SharedFlow<Unit>,
+    val name: () -> String,
     val read: () -> WorldFlow,
     val receive: (WorldFlow) -> Unit,
 )
@@ -83,7 +84,7 @@ internal class WorldFlowAdapters(private val backends: WorldFlowBackends) : Auto
     }
 
     fun managed(channel: FlowChannel): ManagedFlow = object : ManagedFlow {
-        override val upstreamName get() = FlowType.MANAGED.label
+        override val upstreamName get() = channel.name()
         override val state = PullState(channel.changes) {
             backends.current(channel.read() as ManagedFlow)
         }
@@ -158,6 +159,11 @@ internal class WorldFlowBackends : AutoCloseable {
 
     fun managed(endpoint: Long, backend: ManagedFlowBackend): ManagedFlow = BackendManagedFlow(endpoint, backend)
     fun monitor(endpoint: Long, backend: MonitorFlowBackend): MonitorFlow = BackendMonitorFlow(endpoint, backend)
+
+    fun refresh(provider: ManagedFlow) {
+        require(provider is BackendManagedFlow) { "MANAGED流不属于当前后端适配器" }
+        provider.refresh()
+    }
 
     fun current(provider: ManagedFlow): ManagedState {
         if (provider is BackendManagedFlow) provider.refresh()

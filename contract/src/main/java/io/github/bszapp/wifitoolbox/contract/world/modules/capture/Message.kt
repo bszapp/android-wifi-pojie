@@ -16,6 +16,27 @@ class CaptureReadSavedNetworks : Parcelable
 data class CaptureReadChanges(val session: Long, val revision: Long) : Parcelable
 
 @Parcelize
+data class CaptureReadAccessPoints(val session: Long, val after: String? = null) : Parcelable
+
+@Parcelize
+data class CaptureReadDevices(
+    val session: Long,
+    val bssid: String,
+    val after: String? = null,
+) : Parcelable
+
+@Parcelize
+data class CaptureReadHandshakes(
+    val session: Long,
+    val bssid: String,
+    val mac: String,
+    val after: String? = null,
+) : Parcelable
+
+@Parcelize
+data class CaptureReadDisconnections(val session: Long, val after: String? = null) : Parcelable
+
+@Parcelize
 data class CaptureReadRecords(
     val session: Long,
     val ranges: LongArray,
@@ -54,15 +75,6 @@ data class CaptureExportRecord(
     val disconnection: String,
     val subtypes: List<String>,
 ) : Parcelable
-
-@Parcelize
-class CaptureReadTasks : Parcelable
-
-@Parcelize
-data class CaptureReadTask(val taskId: Long) : Parcelable
-
-@Parcelize
-data class CaptureStopTask(val taskId: Long) : Parcelable
 
 @Parcelize
 data class CaptureLong(val value: Long) : Parcelable

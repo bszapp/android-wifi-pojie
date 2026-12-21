@@ -37,6 +37,26 @@ data class MonitorAccessPoint(
     val devices: List<MonitorDevice>,
 ) : Parcelable
 
+@Parcelize
+data class MonitorAccessPointSummary(
+    val bssid: String,
+    val ssid: String?,
+    val ssidVisibility: MonitorSsidVisibility = MonitorSsidVisibility.UNKNOWN,
+    val securityProtocols: List<MonitorSecurityProtocol> = emptyList(),
+    val signal: MonitorSignalStatistics? = null,
+    val deviceCount: Int = 0,
+    val handshakeDeviceCount: Int = 0,
+) : Parcelable {
+    fun asAccessPoint(): MonitorAccessPoint = MonitorAccessPoint(
+        bssid = bssid,
+        ssid = ssid,
+        ssidVisibility = ssidVisibility,
+        securityProtocols = securityProtocols,
+        signal = signal,
+        devices = emptyList(),
+    )
+}
+
 enum class MonitorSecurityProtocol { WPA, WPA2 }
 
 enum class MonitorSsidVisibility { UNKNOWN, VISIBLE, HIDDEN }
@@ -54,6 +74,47 @@ data class MonitorDevice(
     val communicationCount: Long = 0L,
     val communicationRevision: Long = 0L,
     val parsedCommunicationCount: Long = 0L,
+    val handshakeCount: Int = handshakes.size,
+    val successfulHandshakeCount: Int = handshakes.count {
+        it.status == MonitorHandshakeStatus.SUCCESS &&
+            it.captureQuality == MonitorHandshakeCaptureQuality.COMPLETE
+    },
+) : Parcelable
+
+@Parcelize
+data class MonitorAccessPointPage(
+    val sessionGeneration: Long,
+    val revision: Long,
+    val reset: Boolean,
+    val nextAfter: String?,
+    val values: List<MonitorAccessPointSummary>,
+) : Parcelable
+
+@Parcelize
+data class MonitorDevicePage(
+    val sessionGeneration: Long,
+    val revision: Long,
+    val reset: Boolean,
+    val nextAfter: String?,
+    val values: List<MonitorDevice>,
+) : Parcelable
+
+@Parcelize
+data class MonitorHandshakePage(
+    val sessionGeneration: Long,
+    val revision: Long,
+    val reset: Boolean,
+    val nextAfter: String?,
+    val values: List<MonitorHandshakeRecord>,
+) : Parcelable
+
+@Parcelize
+data class MonitorDisconnectionPage(
+    val sessionGeneration: Long,
+    val revision: Long,
+    val reset: Boolean,
+    val nextAfter: String?,
+    val values: List<MonitorDisconnectionRecord>,
 ) : Parcelable
 
 @Parcelize

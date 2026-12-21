@@ -1551,10 +1551,7 @@ private fun SavedInfoRow(label: String, value: String) {
 
 // ── 工具函数 ──────────────────────────────────────────────────────────────────
 
-private fun successfulHandshakeCount(device: MonitorDevice): Int = device.handshakes.count { record ->
-    record.status == MonitorHandshakeStatus.SUCCESS &&
-        record.captureQuality == MonitorHandshakeCaptureQuality.COMPLETE
-}
+private fun successfulHandshakeCount(device: MonitorDevice): Int = device.successfulHandshakeCount
 
 private fun successfulHandshakeDeviceCount(accessPoint: MonitorAccessPoint?): Int =
     accessPoint?.devices

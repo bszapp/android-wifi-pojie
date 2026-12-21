@@ -30,6 +30,7 @@ import io.github.bszapp.wifitoolbox.ui.model.DefaultViewModel
 import io.github.bszapp.wifitoolbox.ui.screen.settings.InstallContainerConfirmationDialog
 import io.github.bszapp.wifitoolbox.ui.screen.settings.ResetContainerConfirmationDialog
 import io.github.bszapp.wifitoolbox.ui.screen.settings.UninstallContainerConfirmationDialog
+import io.github.bszapp.wifitoolbox.ui.screen.settings.TerminalMcpSheet
 import io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator
 import io.github.bszapp.wifitoolbox.ui.navigation.Route
 import io.github.bszapp.wifitoolbox.ui.theme.LocalEnableBlur
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Terminal
 import io.github.bszapp.wifitoolbox.ui.component.SectionTitle
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
@@ -58,10 +60,12 @@ fun SettingsScreen(
     bottomInnerPadding: Dp = 0.dp,
 ) {
     val containerState by viewModel.containerState.collectAsStateWithLifecycle()
+    val terminalMcpStatus by viewModel.terminals.mcpStatus.collectAsStateWithLifecycle()
     var showInstallConfirmation by rememberSaveable { mutableStateOf(false) }
     var showUpdateConfirmation by rememberSaveable { mutableStateOf(false) }
     var showResetConfirmation by rememberSaveable { mutableStateOf(false) }
     var showUninstallConfirmation by rememberSaveable { mutableStateOf(false) }
+    var showTerminalMcp by rememberSaveable { mutableStateOf(false) }
     val navigator = LocalNavigator.current
     val scrollBehavior = MiuixScrollBehavior()
     val backdrop = rememberBlurBackdrop(LocalEnableBlur.current)
@@ -99,6 +103,12 @@ fun SettingsScreen(
             showUninstallConfirmation = false
             viewModel.uninstallContainer()
         },
+    )
+    TerminalMcpSheet(
+        show = showTerminalMcp,
+        status = terminalMcpStatus,
+        onConfigure = viewModel.terminals::configureMcp,
+        onDismiss = { showTerminalMcp = false },
     )
 
     Scaffold(
@@ -215,6 +225,34 @@ fun SettingsScreen(
                         }
                     }
                 }
+                    }
+                }
+
+                item {
+                    SectionTitle(text = "服务功能")
+                    Card(
+                        modifier = Modifier
+                            .padding(horizontal = 12.dp)
+                            .fillMaxWidth(),
+                    ) {
+                        ArrowPreference(
+                            title = "终端MCP服务",
+                            summary = when {
+                                terminalMcpStatus == null -> "服务未连接"
+                                terminalMcpStatus?.running == true -> "正在监听${terminalMcpStatus?.port}端口"
+                                else -> "已经关闭"
+                            },
+                            startAction = {
+                                Icon(
+                                    Icons.Rounded.Terminal,
+                                    modifier = Modifier.padding(end = 6.dp),
+                                    contentDescription = "终端MCP服务",
+                                    tint = colorScheme.onBackground,
+                                )
+                            },
+                            holdDownState = showTerminalMcp,
+                            onClick = { showTerminalMcp = true },
+                        )
                     }
                 }
 

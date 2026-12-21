@@ -44,6 +44,7 @@ internal interface WorldModuleHost {
     fun taskLogs(): ModuleTaskLogs
     fun report(operation: String, error: Throwable)
     fun dispatch(work: () -> Unit)
+    fun notifyChanged()
     fun discoverHardware()
     fun record(task: Long, line: String)
 }

@@ -8,6 +8,8 @@ import io.github.bszapp.wifitoolbox.contract.terminal.TerminalLogBatch
 import io.github.bszapp.wifitoolbox.contract.terminal.TerminalLogState
 import io.github.bszapp.wifitoolbox.contract.terminal.TerminalLogTransport
 import io.github.bszapp.wifitoolbox.contract.terminal.TerminalManagerState
+import io.github.bszapp.wifitoolbox.contract.terminal.TerminalMcpConfiguration
+import io.github.bszapp.wifitoolbox.contract.terminal.TerminalMcpStatus
 import io.github.bszapp.wifitoolbox.service.IMainService
 import io.github.bszapp.wifitoolbox.service.ITerminalManagerCallback
 import kotlinx.coroutines.CoroutineScope
@@ -39,6 +41,8 @@ class TerminalController(
     override val state: StateFlow<TerminalManagerState> = _state.asStateFlow()
     private val appTerminalManager = AppTerminalManager(context, scope, reportError)
     override val appState: StateFlow<TerminalManagerState> = appTerminalManager.state
+    private val _mcpStatus = MutableStateFlow<TerminalMcpStatus?>(null)
+    override val mcpStatus: StateFlow<TerminalMcpStatus?> = _mcpStatus.asStateFlow()
     private var activeBinding: Binding? = null
 
     fun connect(service: IMainService) {
@@ -82,6 +86,12 @@ class TerminalController(
                 }
                 binding.signal.trySend(Unit)
             }
+
+            override fun onTerminalMcpStatusChanged(status: TerminalMcpStatus) {
+                synchronized(connectionLock) {
+                    if (activeBinding === binding) _mcpStatus.value = status
+                }
+            }
         }
         binding = Binding(service, callback)
 
@@ -90,6 +100,7 @@ class TerminalController(
         }
         release(previous)
         _state.value = TerminalManagerState()
+        _mcpStatus.value = null
 
         binding.job = scope.launch(Dispatchers.IO) {
             try {
@@ -126,6 +137,7 @@ class TerminalController(
         }
         release(previous)
         _state.value = TerminalManagerState()
+        _mcpStatus.value = null
     }
 
     override fun createServiceTerminal() {
@@ -211,6 +223,33 @@ class TerminalController(
 
     override fun closeAppTerminal(terminalId: Long) {
         appTerminalManager.stopTerminal(terminalId)
+    }
+
+    override fun configureMcp(configuration: TerminalMcpConfiguration) {
+        val binding = synchronized(connectionLock) { activeBinding }
+        if (binding == null) {
+            reportError(
+                "App.TerminalController",
+                "配置终端MCP服务",
+                IllegalStateException("service未连接"),
+                null,
+            )
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            if (!isCurrent(binding) || !binding.service.asBinder().isBinderAlive) return@launch
+            runCatching { binding.service.configureTerminalMcp(configuration) }
+                .onSuccess { status ->
+                    synchronized(connectionLock) {
+                        if (activeBinding === binding) _mcpStatus.value = status
+                    }
+                }
+                .onFailure { error ->
+                    if (isCurrent(binding)) {
+                        reportError("App.TerminalController", "配置终端MCP服务", error, null)
+                    }
+                }
+        }
     }
 
     fun close() {

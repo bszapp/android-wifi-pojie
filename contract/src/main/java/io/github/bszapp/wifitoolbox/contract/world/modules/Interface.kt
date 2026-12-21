@@ -46,6 +46,18 @@ val WorldModuleContract.leftPorts: List<WorldModulePort>
 val WorldModuleContract.rightPorts: List<WorldModulePort>
     get() = ports.filter { it.side == WorldPortSide.RIGHT }
 
+/** 普通网络设备的一个逻辑端口在地图上展开为三个等价物理端口。 */
+const val NETWORK_DEVICE_PORT_MULTIPLIER = 3
+
+fun WorldModuleContract.physicalPortMultiplier(): Int =
+    if (this is BuiltinContract) 1 else NETWORK_DEVICE_PORT_MULTIPLIER
+
+fun WorldModuleContract.physicalPortIndex(logicalIndex: Int, copy: Int = 0): Int =
+    logicalIndex * physicalPortMultiplier() + copy
+
+fun WorldModuleContract.physicalPortIndices(logicalIndex: Int): IntRange =
+    physicalPortIndex(logicalIndex)..physicalPortIndex(logicalIndex, physicalPortMultiplier() - 1)
+
 val worldModuleContracts: List<WorldModuleContract> = listOf(
     AndroidNetworkModule,
     NetworkInterfaceModule,
@@ -54,7 +66,8 @@ val worldModuleContracts: List<WorldModuleContract> = listOf(
     ConnectionModule,
     SecurityAuditModule,
     CaptureModule,
-    SplitterModule,
+    JunctionModule,
+    LogisticsBridgeModule,
     FilterModule,
     OneWayValveModule,
     ControlValveModule,

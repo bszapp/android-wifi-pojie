@@ -32,15 +32,24 @@ internal object WirelessInterfaceNetlink {
     )
 
     fun worldInterfaces(): Map<String, RadioInterface> =
-        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().mapNotNull { device ->
-            val link = File("/sys/class/net/${device.name}/phy80211")
-            val radio = runCatching { readRadio(device.index) }.getOrNull()
-            if (radio != null) return@mapNotNull device.name to radio
-            if (!link.exists()) return@mapNotNull null
+        systemInterfaceNames().mapNotNull { name ->
+            val directory = File("/sys/class/net/$name")
+            val link = File(directory, "phy80211")
+            val wireless = File(directory, "wireless")
+            val index = NetworkInterface.getByName(name)?.index?.takeIf { it > 0 }
+                ?: runCatching { File(directory, "ifindex").readText().trim().toInt() }.getOrNull()
+            val radio = index?.let { runCatching { readRadio(it) }.getOrNull() }
+            if (radio != null) return@mapNotNull name to radio
+            if (!link.exists() && !wireless.exists() && !name.startsWith("wlan")) return@mapNotNull null
             val phy = runCatching { link.canonicalFile.name }.getOrNull()?.takeUnless { it == link.name }
             // 保留实际观察到的接口。无法读取模式时，依赖该模式的配方不会匹配。
-            device.name to RadioInterface(phy, 0, directAccess = false)
+            name to RadioInterface(phy, 0, directAccess = false)
         }.toMap()
+
+    private fun systemInterfaceNames(): List<String> = buildSet {
+        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().forEach { add(it.name) }
+        File("/sys/class/net").listFiles().orEmpty().forEach { add(it.name) }
+    }.sorted()
 
     private fun readInterfaceType(index: Int): Int = readRadio(index).mode
 

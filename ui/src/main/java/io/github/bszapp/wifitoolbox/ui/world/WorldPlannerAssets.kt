@@ -40,9 +40,9 @@ private val deviceSprites = listOf(
 
 internal fun plannerSprite(kind: ModuleKind?): String = when (kind) {
     null -> "item_port_sp_hub_1"
-    SplitterModule.kind -> "item_log_splitter"
-    FilterModule.kind -> "item_port_grinder_1"
-    OneWayValveModule.kind -> "item_port_shaper_1"
+    JunctionModule.kind -> "item_log_splitter"
+    LogisticsBridgeModule.kind -> "item_log_connector"
+    FilterModule.kind, OneWayValveModule.kind -> "item_log_admission"
     ControlValveModule.kind -> "item_port_cmpt_mc_1"
     LogicGeneratorModule.kind -> "item_port_magic_spawner_1"
     LogicCalculatorModule.kind -> "item_port_magic_balancer_1"
@@ -70,6 +70,7 @@ private val iconPaths = mapOf(
     "copy" to "M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2Z M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2",
     "grid-2x2" to "M12 3v18m-9-9h18 M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2Z",
     "settings" to "M9.671 4.136a2.34 2.34 0 0 1 4.659 0a2.34 2.34 0 0 0 3.319 1.915a2.34 2.34 0 0 1 2.33 4.033a2.34 2.34 0 0 0 0 3.831a2.34 2.34 0 0 1-2.33 4.033a2.34 2.34 0 0 0-3.319 1.915a2.34 2.34 0 0 1-4.659 0a2.34 2.34 0 0 0-3.32-1.915a2.34 2.34 0 0 1-2.33-4.033a2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915 M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0",
+    "external-link" to "M15 3h6v6 M10 14L21 3 M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
     "maximize" to "M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3",
     "minimize" to "M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3m8 0v-3a2 2 0 0 1 2-2h3",
     "panel-left-open" to "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2Z M9 3v18m5-12l3 3l-3 3",

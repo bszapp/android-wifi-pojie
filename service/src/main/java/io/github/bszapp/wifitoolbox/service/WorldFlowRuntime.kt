@@ -37,6 +37,7 @@ internal interface WorldModuleFlows {
     fun scanFlow(portId: String, inputSourceId: String): ScanFlow
     fun publish(portId: String, type: FlowType, name: String): WorldPublishedFlow
     fun managedBackend(endpoint: Long, backend: ManagedFlowBackend): ManagedFlow
+    fun refreshManagedState(flow: ManagedFlow)
     fun monitorBackend(endpoint: Long, backend: MonitorFlowBackend): MonitorFlow
 }
 
@@ -52,7 +53,11 @@ internal class WorldFlowRuntime(
     }
 
     private data class Key(val flow: Long, val demand: String)
-    private data class Observation(val type: FlowType, val contributors: Set<Long>)
+    private data class Observation(
+        val type: FlowType,
+        val contributors: Set<Long>,
+        val name: String,
+    )
     private sealed interface Supply {
         class Direct(val value: WorldFlow, val notifications: Job?) : Supply
         class Proxy(val upstream: Key) : Supply
@@ -103,7 +108,11 @@ internal class WorldFlowRuntime(
     private val propagation = mutableMapOf<WorldPort, Map<Long, Observation>>()
     private val valves = mutableMapOf<Long, Valve>()
 
-    private inner class Publication(val port: WorldPort, override val type: FlowType) : WorldPublishedFlow {
+    private inner class Publication(
+        val port: WorldPort,
+        override val type: FlowType,
+        val name: String,
+    ) : WorldPublishedFlow {
         val id = nextFlow++
         val supplies = mutableMapOf<String, Supply>()
         private val summary = MutableStateFlow<Set<String>>(emptySet())
@@ -166,8 +175,13 @@ internal class WorldFlowRuntime(
         }
     }
 
-    private fun publish(port: WorldPort, type: FlowType, contributors: Set<Long>): Publication {
-        val publication = Publication(port, type)
+    private fun publish(
+        port: WorldPort,
+        type: FlowType,
+        contributors: Set<Long>,
+        name: String,
+    ): Publication {
+        val publication = Publication(port, type, name)
         flows[publication.id] = publication
         references.getOrPut(port) { mutableMapOf() }[publication.id] = contributors
         return publication
@@ -188,14 +202,18 @@ internal class WorldFlowRuntime(
         override fun publish(portId: String, type: FlowType, name: String) = synchronized(lock) {
             check(modules[module] === this) { "模块已移除" }
             require(portId in outputs) { "输出口不存在" }
-            publish(ports.getValue(portId), type, setOf(module))
+            publish(ports.getValue(portId), type, setOf(module), name)
         }
 
         private fun channel(portId: String, sourceId: String): FlowChannel {
             fun locate(): Map.Entry<Key, Binding> = inputs[ports[portId]]?.bindings?.entries
                 ?.firstOrNull { it.value.source.id == sourceId } ?: throw LocationFailure()
             val changes = synchronized(lock) { locate().value.changes }
-            return FlowChannel(changes, read = {
+            return FlowChannel(changes, name = {
+                synchronized(lock) {
+                    flows[locate().key.flow]?.name ?: throw LocationFailure()
+                }
+            }, read = {
                 synchronized(lock) { upstream(locate().key) }
             }, receive = { provider ->
                 synchronized(lock) {
@@ -216,6 +234,7 @@ internal class WorldFlowRuntime(
         override fun scanFlow(portId: String, inputSourceId: String) =
             adapters.scan(channel(portId, inputSourceId))
         override fun managedBackend(endpoint: Long, backend: ManagedFlowBackend) = backends.managed(endpoint, backend)
+        override fun refreshManagedState(flow: ManagedFlow) = backends.refresh(flow)
         override fun monitorBackend(endpoint: Long, backend: MonitorFlowBackend) = backends.monitor(endpoint, backend)
     }
 
@@ -283,15 +302,20 @@ internal class WorldFlowRuntime(
         for (neighbor in router.topology.potential(port)) {
             for ((id, contributors) in references[neighbor].orEmpty()) {
                 val merged = result[id]?.contributors.orEmpty() + contributors
-                result[id] = Observation(flows.getValue(id).type, merged)
+                val flow = flows.getValue(id)
+                result[id] = Observation(flow.type, merged, flow.name)
             }
         }
         return result
     }
 
-    fun connectionTypes(): Map<String, Set<FlowType>> = synchronized(lock) {
-        router.topology.connections.associate { pipe ->
-            pipe.id to observe(pipe.ports.first()).values.mapTo(mutableSetOf()) { it.type }
+    fun connectionFlows(): Map<WorldCell, List<WorldBeltFlow>> = synchronized(lock) {
+        router.topology.belts.values.associate { belt ->
+            val visible = linkedMapOf<Long, Observation>()
+            router.topology.beltPotential(belt.cell).forEach { port -> visible.putAll(observe(port)) }
+            belt.cell to visible.entries.sortedBy { it.key }.map { (id, observation) ->
+                WorldBeltFlow(id, observation.type, observation.name)
+            }
         }
     }
 
@@ -321,7 +345,9 @@ internal class WorldFlowRuntime(
             }
             for ((original, observation) in eligible) {
                 val contributors = observation.contributors + output.moduleId
-                val copy = copies.getOrPut(original) { CopyFlow(publish(output, observation.type, contributors)) }
+                val copy = copies.getOrPut(original) {
+                    CopyFlow(publish(output, observation.type, contributors, observation.name))
+                }
                 references.getValue(output)[copy.publication.id] = contributors
                 updateSupplies(copy)
             }

@@ -2,7 +2,10 @@ package io.github.bszapp.wifitoolbox.service
 
 import android.os.ParcelFileDescriptor
 import android.os.Parcelable
+import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.world.*
+import io.github.bszapp.wifitoolbox.contract.world.modules.outputPorts
+import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import io.github.bszapp.wifitoolbox.service.world.modules.ControlValve
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldModuleHost
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModule
@@ -18,6 +21,8 @@ internal class WorldRuntime(
     private val terminals: TerminalManager,
     private val reportError: (String, Throwable) -> Unit,
     private val taskLogCollector: WorldActivityLog,
+    private val onWorldChanged: () -> Unit,
+    private val onWorldModuleChanged: (Long, Long) -> Unit,
 ) {
     private val lock = Any()
     private val commands = Executors.newSingleThreadScheduledExecutor()
@@ -26,6 +31,7 @@ internal class WorldRuntime(
     private var closing = false
     private var containerAvailable: Boolean? = null
     private var interfaces = emptyList<String>()
+    private var connectionFlows = emptyMap<WorldCell, List<WorldBeltFlow>>()
     private val router = WorldRouter()
     private val moduleFactories = worldServiceModuleFactories.associateBy { it.contract.kind }
     private val modules = linkedMapOf<Long, ModuleHost>()
@@ -39,7 +45,8 @@ internal class WorldRuntime(
         @Volatile override var configuration = item.configuration
             private set
         private val worker = Executors.newSingleThreadExecutor()
-        override val flows = flowRuntime.attach(item, topology, ::changed)
+        private var dataRevision = 0L
+        override val flows = flowRuntime.attach(item, topology, ::inputChanged)
         lateinit var service: WorldServiceModule
             private set
 
@@ -57,10 +64,15 @@ internal class WorldRuntime(
 
         fun configure(value: WorldConfiguration) {
             configuration = value
-            changed()
+            inputChanged()
         }
 
-        private fun changed() = dispatch {}
+        private fun inputChanged() = dispatch {}
+
+        override fun notifyChanged() {
+            val revision = synchronized(lock) { ++dataRevision }
+            onWorldModuleChanged(moduleId, revision)
+        }
 
         override fun dispatch(work: () -> Unit) {
             synchronized(lock) {
@@ -69,6 +81,8 @@ internal class WorldRuntime(
                     try {
                         work()
                         service.refresh()
+                        notifyChanged()
+                        onWorldChanged()
                     } catch (error: Exception) {
                         report("模块运行", error)
                     }
@@ -125,7 +139,18 @@ internal class WorldRuntime(
             started = true
             modules.values.forEach { it.start() }
             commands.scheduleWithFixedDelay({
-                runCatching { flowRuntime.tick() }.onFailure { reportError("世界输入更新", it) }
+                runCatching {
+                    flowRuntime.tick()
+                    val updated = flowRuntime.connectionFlows()
+                    val changed = synchronized(lock) {
+                        if (updated == connectionFlows) false
+                        else {
+                            connectionFlows = updated
+                            true
+                        }
+                    }
+                    if (changed) onWorldChanged()
+                }.onFailure { reportError("世界输入更新", it) }
             }, 0, 250, TimeUnit.MILLISECONDS)
             hardwarePoll.scheduleWithFixedDelay(::readInterfaces, 0, 3, TimeUnit.SECONDS)
         }
@@ -133,7 +158,13 @@ internal class WorldRuntime(
 
     private fun readInterfaces() {
         val observed = runCatching { WirelessInterfaceNetlink.worldInterfaces().keys.sorted() }.getOrNull() ?: return
-        synchronized(lock) { interfaces = observed }
+        val changed = synchronized(lock) {
+            if (interfaces == observed) false else {
+                interfaces = observed
+                true
+            }
+        }
+        if (changed) onWorldChanged()
     }
 
     fun snapshot(): WorldSnapshot {
@@ -142,15 +173,29 @@ internal class WorldRuntime(
             host.moduleId to runCatching { host.service.routingState() }.getOrNull()
         }
         return synchronized(lock) {
-            router.snapshot(interfaces, flowRuntime.connectionTypes()) { item ->
+            router.snapshot(interfaces, flowRuntime.connectionFlows()) { item ->
                 val view = displays[item.id]
-                if (view == null) item else item.copy(status = view.status, recipe = view.recipe, error = view.error)
+                if (view == null) item else {
+                    val contract = worldModuleContract(item.kind)
+                    val status = when {
+                        view.status == ModuleStatus.ERROR || view.error != null -> ModuleStatus.ERROR
+                        view.recipe == null -> ModuleStatus.IDLE
+                        contract.outputPorts.isNotEmpty() && !router.topology.hasConnectedOutput(item.id) ->
+                            ModuleStatus.BLOCKED
+                        else -> ModuleStatus.WORKING
+                    }
+                    item.copy(status = status, recipe = view.recipe, error = view.error)
+                }
             }
         }
     }
 
-    fun edit(edit: WorldEdit) = enqueue {
-        val next = router.prepare(edit)
+    fun patch(patch: WorldPatch): WorldPatchResult {
+        Log.i("WorldRuntime", "世界补丁进入队列")
+        return enqueue {
+        Log.i("WorldRuntime", "世界补丁开始执行")
+        val prepared = router.prepare(patch)
+        val next = prepared.topology
         val added = mutableListOf<ModuleHost>()
         try {
             for ((id, item) in next.modules) {
@@ -170,10 +215,18 @@ internal class WorldRuntime(
                 modules[host.moduleId] = host
                 if (started) host.start()
             }
-            if (edit is WorldEdit.Configure) {
-                flowRuntime.configure(edit.moduleId)
-                modules.getValue(edit.moduleId).configure(edit.configuration)
+            for (change in patch.configureModules) {
+                flowRuntime.configure(change.moduleId)
+                modules.getValue(change.moduleId).configure(change.configuration)
             }
+        }
+        val result = WorldPatchResult(
+            prepared.addedModuleIds,
+            snapshot(),
+        )
+        onWorldChanged()
+        Log.i("WorldRuntime", "世界补丁执行完成 修订=${result.snapshot.revision}")
+        result
         }
     }
 
@@ -194,17 +247,17 @@ internal class WorldRuntime(
         }
     }
 
-    private fun enqueue(work: () -> Unit) {
+    private fun <T> enqueue(work: () -> T): T {
         val pending = synchronized(lock) {
             check(!closing) { "世界已关闭" }
-            commands.submit { work() }
+            commands.submit(java.util.concurrent.Callable { work() })
         }
-        await(pending)
+        return await(pending)
     }
 
-    private fun await(pending: Future<*>) {
+    private fun <T> await(pending: Future<T>): T {
         try {
-            pending.get()
+            return pending.get()
         } catch (error: ExecutionException) {
             throw error.cause ?: error
         }

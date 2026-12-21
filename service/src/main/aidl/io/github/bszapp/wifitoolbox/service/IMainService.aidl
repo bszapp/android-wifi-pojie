@@ -15,6 +15,8 @@ import io.github.bszapp.wifitoolbox.service.ITaskLogCallback;
 import io.github.bszapp.wifitoolbox.service.IContainerSystemCallback;
 import io.github.bszapp.wifitoolbox.service.IHashcatCallback;
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatLaunch;
+import io.github.bszapp.wifitoolbox.contract.terminal.TerminalMcpConfiguration;
+import io.github.bszapp.wifitoolbox.contract.terminal.TerminalMcpStatus;
 
 interface IMainService {
     void initializeStartupInfo(in StartupInfo startupInfo);
@@ -50,6 +52,8 @@ interface IMainService {
     oneway void stopTerminal(long terminalId);
     void registerTerminalManagerCallback(ITerminalManagerCallback cb);
     void unregisterTerminalManagerCallback(ITerminalManagerCallback cb);
+    TerminalMcpStatus getTerminalMcpStatus();
+    TerminalMcpStatus configureTerminalMcp(in TerminalMcpConfiguration configuration);
 
     long[] getTaskLogRange();
     ParcelFileDescriptor getTaskLogs(long fromIdInclusive, long toIdInclusive);
@@ -83,7 +87,7 @@ interface IMainService {
     void startCameraPreview(String sessionId, in Surface preview, in Surface analysis, ICameraPreviewCallback callback);
     void stopCameraPreview(String sessionId);
     @nullable ParcelFileDescriptor getWorldSnapshot(long revision);
-    void editWorld(in ParcelFileDescriptor edit);
+    ParcelFileDescriptor patchWorld(in ParcelFileDescriptor patch);
     void worldAction(long module, int action, String argument, String value);
     ParcelFileDescriptor transactWorldModule(long module,
         in ParcelFileDescriptor request, in @nullable ParcelFileDescriptor attachment);

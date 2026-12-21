@@ -1,74 +1,106 @@
 package io.github.bszapp.wifitoolbox.service
 
-import io.github.bszapp.wifitoolbox.contract.world.FlowType
-import io.github.bszapp.wifitoolbox.contract.world.WorldConnection
-import io.github.bszapp.wifitoolbox.contract.world.WorldEdit
-import io.github.bszapp.wifitoolbox.contract.world.WorldModule
-import io.github.bszapp.wifitoolbox.contract.world.WorldPort
-import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
+import io.github.bszapp.wifitoolbox.contract.world.*
+import io.github.bszapp.wifitoolbox.contract.world.modules.isLogisticsJunction
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
-import java.util.UUID
+import java.util.ArrayDeque
 
 /** 由世界在同一临界区内准备编辑、创建模块并提交整个物理图。 */
 internal class WorldRouter {
+    data class PreparedPatch(
+        val topology: WorldTopology,
+        val addedModuleIds: List<Long>,
+    )
+
     private var nextModuleId = 1L
     var topology = WorldTopology()
         private set
-    private var published = WorldSnapshot(0L, emptyList(), emptyList())
+    private var published = WorldSnapshot(
+        0L, emptyList(), emptyList(), emptyList(), emptyList(), WorldCorePlacement(0, 0, 0),
+    )
 
-    fun prepare(edit: WorldEdit): WorldTopology {
+    fun prepare(patch: WorldPatch): PreparedPatch {
         val modules = topology.modules.toMutableMap()
-        val pipes = topology.connections.toMutableList()
-        var paused = topology.paused
+        val belts = topology.belts.toMutableMap()
+        val coreSources = topology.coreSources.toMutableMap()
+        val addedModuleIds = patch.addModules.map { nextModuleId++ }
 
-        fun add(node: WorldEdit.AddModule): Long {
-            val default = worldModuleContract(node.kind).defaultConfiguration
+        fun add(id: Long, node: WorldModuleAddition) {
+            val contract = worldModuleContract(node.kind)
+            val default = contract.defaultConfiguration
             val configuration = node.configuration ?: default
             require(configuration?.javaClass == default?.javaClass) { "模块配置类型不符" }
-            val id = nextModuleId++
-            modules[id] = WorldModule(id, node.kind, node.name, node.x, node.y, configuration)
-            return id
+            modules[id] = WorldModule(
+                id, node.kind, node.name, node.x, node.y,
+                if (contract.isLogisticsJunction()) 0 else node.turns and 3,
+                configuration, node.coreOwned,
+            )
         }
 
-        fun connect(ports: List<WorldPort>) {
-            pipes.add(WorldConnection(UUID.randomUUID().toString(), ports, emptyList()))
+        fun module(reference: WorldModuleReference): Long = when (reference) {
+            is WorldModuleReference.Existing -> reference.moduleId.also {
+                require(it in modules) { "模块已移除" }
+            }
+            is WorldModuleReference.Added -> addedModuleIds.getOrNull(reference.index)
+                ?: throw IllegalArgumentException("新增模块下标无效")
         }
 
-        when (edit) {
-            is WorldEdit.AddModule -> add(edit)
-            is WorldEdit.Insert -> {
-                val ids = edit.modules.map(::add)
-                for (pipe in edit.connections) {
-                    connect(pipe.map { port ->
-                        require(port.moduleId in 0L until ids.size.toLong()) { "导入端点的模块下标无效" }
-                        port.copy(moduleId = ids[port.moduleId.toInt()])
-                    })
-                }
-            }
-            is WorldEdit.RemoveModule -> {
-                requireNotNull(modules.remove(edit.moduleId)) { "模块已移除" }
-                val iterator = pipes.listIterator()
-                while (iterator.hasNext()) {
-                    val pipe = iterator.next()
-                    val remaining = pipe.ports.filterNot { it.moduleId == edit.moduleId }
-                    if (remaining.size < 2) iterator.remove()
-                    else if (remaining.size < pipe.ports.size) iterator.set(pipe.copy(ports = remaining))
-                }
-            }
-            is WorldEdit.MoveModule -> {
-                val module = requireNotNull(modules[edit.moduleId]) { "模块已移除" }
-                modules[module.id] = module.copy(x = edit.x, y = edit.y)
-            }
-            is WorldEdit.Configure -> {
-                val module = requireNotNull(modules[edit.moduleId]) { "模块已移除" }
-                require(edit.configuration.javaClass == module.configuration?.javaClass) { "模块配置类型不符" }
-                modules[module.id] = module.copy(configuration = edit.configuration)
-            }
-            is WorldEdit.Connect -> connect(edit.ports.toList())
-            is WorldEdit.Disconnect -> require(pipes.removeAll { it.id == edit.connectionId }) { "管线已移除" }
-            is WorldEdit.SetPaused -> paused = edit.paused
+        for (id in patch.removeModules) {
+            requireNotNull(modules.remove(id)) { "模块已移除" }
+            coreSources.entries.removeAll { it.value == id }
         }
-        return WorldTopology(modules, pipes, paused)
+        for (cell in patch.removeBelts) {
+            requireNotNull(belts.remove(cell)) { "传送带坐标不存在" }
+        }
+        for (seed in patch.removeBeltComponents) {
+            require(seed in belts) { "传送带坐标不存在" }
+            val pending = ArrayDeque<WorldCell>().apply { add(seed) }
+            belts.remove(seed)
+            while (pending.isNotEmpty()) {
+                val current = pending.removeFirst()
+                val originalType = topology.belts[current]?.type ?: continue
+                for (neighbor in current.neighbors()) {
+                    val neighborBelt = belts[neighbor] ?: continue
+                    val dx = neighbor.x - current.x
+                    val dy = neighbor.y - current.y
+                    if (originalType.connects(dx, dy) && neighborBelt.type.connects(-dx, -dy)) {
+                        belts.remove(neighbor)
+                        pending.addLast(neighbor)
+                    }
+                }
+            }
+        }
+
+        patch.addModules.forEachIndexed { index, node -> add(addedModuleIds[index], node) }
+        patch.addBelts.forEach { belt -> belts[belt.cell] = belt }
+
+        for (move in patch.moveModules) {
+            val item = requireNotNull(modules[move.moduleId]) { "模块已移除" }
+            val turns = if (worldModuleContract(item.kind).isLogisticsJunction()) 0 else move.turns and 3
+            modules[item.id] = item.copy(x = move.x, y = move.y, turns = turns)
+        }
+        for (change in patch.configureModules) {
+            val item = requireNotNull(modules[change.moduleId]) { "模块已移除" }
+            require(change.configuration.javaClass == item.configuration?.javaClass) { "模块配置类型不符" }
+            modules[item.id] = item.copy(configuration = change.configuration)
+        }
+        for (change in patch.coreSources) {
+            require(change.slot in 0..5) { "协议核心出口不存在" }
+            val source = change.module
+            if (source == null) coreSources.remove(change.slot)
+            else coreSources[change.slot] = module(source)
+        }
+
+        val corePlacement = patch.corePlacement?.let { it.copy(turns = it.turns and 3) }
+            ?: topology.corePlacement
+        val candidate = WorldTopology(
+            modules = modules,
+            belts = belts,
+            coreSources = coreSources,
+            corePlacement = corePlacement,
+            paused = patch.paused ?: topology.paused,
+        )
+        return PreparedPatch(candidate, addedModuleIds)
     }
 
     fun commit(next: WorldTopology) {
@@ -77,19 +109,25 @@ internal class WorldRouter {
 
     fun snapshot(
         interfaces: List<String>,
-        types: Map<String, Set<FlowType>>,
+        flows: Map<WorldCell, List<WorldBeltFlow>>,
         display: (WorldModule) -> WorldModule = { it },
     ): WorldSnapshot {
         val current = WorldSnapshot(
             revision = published.revision,
             modules = topology.modules.values.map(display),
-            connections = topology.connections.map { pipe ->
-                pipe.copy(types = types[pipe.id].orEmpty().sorted())
-            },
+            belts = topology.belts.values.toList(),
+            beltFlows = topology.belts.keys.map { cell -> WorldBeltFlows(cell, flows[cell].orEmpty()) },
+            physicalConnections = topology.physicalConnections.values.toList(),
+            corePlacement = topology.corePlacement,
+            coreSources = topology.coreSources.entries.sortedBy { it.key }.map { WorldCoreSource(it.key, it.value) },
             interfaces = interfaces.toList(),
             paused = topology.paused,
         )
         if (current != published) published = current.copy(revision = published.revision + 1)
         return published
     }
+
+    private fun WorldCell.neighbors() = listOf(
+        WorldCell(x, y - 1), WorldCell(x + 1, y), WorldCell(x, y + 1), WorldCell(x - 1, y),
+    )
 }

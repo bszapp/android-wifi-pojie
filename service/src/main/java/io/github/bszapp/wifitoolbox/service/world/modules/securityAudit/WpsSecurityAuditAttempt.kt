@@ -28,6 +28,8 @@ internal class WpsSecurityAuditAttempt(
 ) : PskSecurityAuditQueueEntry {
     @Volatile private var config = initialConfig
     @Volatile private var stopped = false
+    private val operationLock = Any()
+    private var cancelCurrentOperation: (() -> Unit)? = null
     private val entry = Entry(target, initialConfig)
     private val solver = WpsPixieSolver(terminals)
     val record: AuditRecord.Wps get() = entry.record
@@ -40,16 +42,28 @@ internal class WpsSecurityAuditAttempt(
         set(value) { entry.readyAt = value }
 
     fun configure(value: WpsSecurityAuditConfig) { config = value }
-    fun requestStop() { stopped = true }
+    fun requestStop() {
+        val cancel = synchronized(operationLock) {
+            stopped = true
+            cancelCurrentOperation
+        }
+        cancel?.invoke()
+    }
     fun ensureRunning() { if (stopped) throw InterruptedException("PIN记录已收到停止请求") }
     fun finishStopped() { stopEntry(entry, context) }
 
     fun runAttempt(input: ManagedAuditInput, managed: ManagedAuditController, child: TaskContext) {
         val attempts = entry.record.attempts
-        val session = PinSession(input, managed, child) { progress ->
-            entry.record = entry.record.copy(handshakeProgress = progress, updatedAt = System.currentTimeMillis())
-            publish(child)
-        }
+        val session = PinSession(
+            input = input,
+            managed = managed,
+            context = child,
+            onOperation = ::setCurrentOperation,
+            onProgress = { progress ->
+                entry.record = entry.record.copy(handshakeProgress = progress, updatedAt = System.currentTimeMillis())
+                publish(child)
+            },
+        )
         try {
             attempt(entry, child, session)
         } catch (_: NetworkStoppedException) {
@@ -75,9 +89,18 @@ internal class WpsSecurityAuditAttempt(
     }
 
     private class PinSession(val input: ManagedAuditInput, val managed: ManagedAuditController,
-        val context: TaskContext, val onProgress: (WpsHandshakeProgress) -> Unit) {
+        val context: TaskContext, val onOperation: ((() -> Unit)?) -> Unit,
+        val onProgress: (WpsHandshakeProgress) -> Unit) {
         fun run(request: JSONObject, timeoutMillis: Long) =
-            managed.runPin(input.id, request, timeoutMillis, context, onProgress)
+            managed.runPin(input.id, request, timeoutMillis, context, onOperation, onProgress)
+    }
+
+    private fun setCurrentOperation(cancel: (() -> Unit)?) {
+        val cancelImmediately = synchronized(operationLock) {
+            cancelCurrentOperation = cancel
+            stopped && cancel != null
+        }
+        if (cancelImmediately) cancel?.invoke()
     }
 
     private fun attempt(entry: Entry, context: TaskContext, session: PinSession) {
@@ -125,6 +148,7 @@ internal class WpsSecurityAuditAttempt(
         } catch (stop: InterruptedException) {
             throw stop
         } catch (error: Exception) {
+            if (stopped) throw InterruptedException("PIN记录已收到停止请求")
             entry.record = entry.record.copy(state = PskSecurityAuditNetworkState.ERROR, nextAttemptAt = null, handshakeProgress = null, attemptPin = null,
                 updatedAt = System.currentTimeMillis(), message = "WPS 会话异常：${error.message ?: error.javaClass.name}")
             publish(context)

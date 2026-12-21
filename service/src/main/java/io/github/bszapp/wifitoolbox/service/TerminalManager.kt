@@ -289,11 +289,19 @@ internal class TerminalManager(
     }
 
     fun writeInput(terminalId: Long, text: String) {
+        writeInput(terminalId, text, appendNewLine = true)
+    }
+
+    fun writeRawInput(terminalId: Long, text: String) {
+        writeInput(terminalId, text, appendNewLine = false)
+    }
+
+    private fun writeInput(terminalId: Long, text: String, appendNewLine: Boolean) {
         val terminal = requireTerminal(terminalId)
         synchronized(terminal.inputLock) {
             synchronized(terminal.lock) { check(!terminal.stopping) { "终端 $terminalId 正在停止" } }
             terminal.input.write(text)
-            terminal.input.newLine()
+            if (appendNewLine) terminal.input.newLine()
             terminal.input.flush()
         }
     }

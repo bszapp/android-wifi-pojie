@@ -28,6 +28,8 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
     private var updates: Job? = null
     private val capture = MutableStateFlow<io.github.bszapp.wifitoolbox.contract.world.modules.capture.WorldCaptureState?>(null)
     val worldCapture = capture.asStateFlow()
+    private val pointSummaries = MutableStateFlow<List<MonitorAccessPointSummary>>(emptyList())
+    val accessPoints = pointSummaries.asStateFlow()
     private val mutableFilters = MutableStateFlow(Filters(saved["ap"] ?: "", saved["device"] ?: "",
         saved["keyword"] ?: "", saved.get<ArrayList<String>>("protocols")?.toSet() ?: saved.get<String>("type")?.let(::setOf).orEmpty(),
         saved.get<ArrayList<String>>("contents")?.toSet().orEmpty(), saved.get<ArrayList<Int>>("statuses")?.toSet().orEmpty()))
@@ -41,15 +43,18 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
 
     private fun startUpdates() {
         updates = viewModelScope.launch {
-            combine(filters, window) { filter, visible -> filter to visible }.collectLatest { (filter, visible) ->
-                while (isActive) {
-                    try {
-                        refreshWindow(filter, visible)
-                        capture.value = requireNotNull(worldClient).state()
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "读取失败") } }
-                    delay(750)
-                }
+            merge(
+                worldController.moduleChanges.filter { it.moduleId == module }.map { Unit },
+                filters.map { Unit },
+                window.map { Unit },
+            ).onStart { emit(Unit) }.conflate().collect {
+                try {
+                    refreshWindow(filters.value, window.value)
+                    val state = requireNotNull(worldClient).state()
+                    capture.value = state
+                    pointSummaries.value = requireNotNull(worldClient).accessPoints(state.communicationSession)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "读取失败") } }
             }
         }
     }
@@ -233,16 +238,20 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
         if (target == value) return
         worker?.cancel(); target = value
         worker = viewModelScope.launch {
-            val updates = flow {
-                var revision = 0L
-                emit(revision)
-                while (currentCoroutineContext().isActive) {
-                    delay(1000)
-                    try { if (worldClient().refreshDetail(value)) emit(++revision) }
-                    catch (error: CancellationException) { throw error }
-                    catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "读取更新失败") } }
+            val updates = world.moduleChanges
+                .filter { it.moduleId == moduleId }
+                .map { Unit }
+                .onStart { emit(Unit) }
+                .conflate()
+                .transform {
+                    try {
+                        if (worldClient().refreshDetail(value)) emit(Unit)
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        mutable.update { it.copy(error = error.message ?: "读取更新失败") }
+                    }
                 }
-            }
             combine(channel, window, updates) { selected, visible, _ -> selected to visible }
                 .collectLatest { (currentChannel, visible) ->
                 try {

@@ -1,6 +1,8 @@
 package io.github.bszapp.wifitoolbox.ui.world
 
+import android.view.KeyEvent
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,12 +15,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -48,6 +54,22 @@ internal enum class PlannerPanel(val label: String, val icon: String) {
     Base("基地", "building-2"), Settings("设置", "settings"),
 }
 
+private enum class PlacementGroup { Logistics, Logic, Network }
+
+private fun placementGroups(): Map<PlacementGroup, Pair<String, List<io.github.bszapp.wifitoolbox.contract.world.ModuleKind>>> {
+    val logistics = listOf(
+        JunctionModule.kind, LogisticsBridgeModule.kind,
+        FilterModule.kind, OneWayValveModule.kind, ControlValveModule.kind,
+    )
+    val logic = listOf(LogicGeneratorModule.kind, LogicCalculatorModule.kind)
+    val others = worldModuleKinds.filterNot { it.external || it in logistics || it in logic }
+    return linkedMapOf(
+        PlacementGroup.Logistics to ("传送带物流" to logistics),
+        PlacementGroup.Logic to ("逻辑设备" to logic),
+        PlacementGroup.Network to ("网络设备" to others),
+    )
+}
+
 @Composable
 private fun Caption(
     text: String, modifier: Modifier = Modifier, size: Int = 14, color: Color = ink, bold: Boolean = false,
@@ -62,10 +84,16 @@ private fun Caption(
 
 @Composable
 internal fun WorldPlannerWorkbench(
-    editor: BeltEditorState, world: WorldSnapshot, busy: Boolean, onBack: () -> Unit, onPause: () -> Unit,
-    generate: () -> Unit,
+    editor: BeltEditorState, world: WorldSnapshot, busy: Boolean, onPause: () -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xfff5f7fa))) {
+        val shortcutStore = rememberPlannerShortcutStore()
+        var placementGroup by rememberSaveable { mutableStateOf(PlacementGroup.Logistics) }
+        var showShortcutSettings by rememberSaveable { mutableStateOf(false) }
+        val groups = remember { placementGroups() }
+        val numericKinds = groups.getValue(placementGroup).second
+        val workbenchWidth = maxWidth
+        val workbenchHeight = maxHeight
         val compact = maxWidth < 820.dp
         val title = if (maxWidth < 410.dp) "终末地" else "终末地编辑器"
         val panel = editor.panel
@@ -76,15 +104,8 @@ internal fun WorldPlannerWorkbench(
             Row(Modifier.fillMaxWidth().height(48.dp).background(Color.White).padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Caption(title, Modifier.weight(1f), 16, bold = true)
-                Caption("方块拓扑", Modifier.clickable(enabled = !busy, onClick = onBack).padding(6.dp), 13, muted)
                 ToolIcon(if (world.paused) "play-arrow-rounded" else "pause-rounded",
                     if (world.paused) "恢复Tick" else "暂停Tick", enabled = !busy, onClick = onPause)
-                val canGenerate = !busy && !editor.generated && editor.previewCenter == null && editor.stroke == null &&
-                    (editor.draft.devices.size > 1 || editor.draft.sources.isNotEmpty())
-                Caption(if (world.modules.isEmpty()) "生成拓扑" else "追加拓扑",
-                    Modifier.clip(buttonShape).background(if (canGenerate) primary else active)
-                        .clickable(enabled = canGenerate, onClick = generate).padding(horizontal = 12.dp, vertical = 7.dp),
-                    14, if (canGenerate) Color.White else muted)
             }
             Rule()
             Row(Modifier.weight(1f).fillMaxWidth()) {
@@ -96,11 +117,21 @@ internal fun WorldPlannerWorkbench(
                     RailItem(PlannerPanel.Settings, open && panel == PlannerPanel.Settings) { editor.openPanel(PlannerPanel.Settings) }
                 }
                 Spacer(Modifier.fillMaxHeight().width(1.dp).background(line))
-                if (!compact && open) LeftDock(editor, panel, panelWidth) {}
+                if (!compact && open) LeftDock(
+                    editor, panel, panelWidth, placementGroup, { placementGroup = it },
+                    { showShortcutSettings = true }, {},
+                )
                 Box(Modifier.weight(1f).fillMaxHeight()) {
-                    WorldBeltCanvas(editor, !busy && !editor.configuring && editor.candidates.isEmpty() && !(compact && open))
+                    WorldBeltCanvas(
+                        editor, world, !busy && !editor.configuring && editor.candidates.isEmpty() &&
+                            !(compact && open) && !showShortcutSettings,
+                        shortcutStore.bindings, numericKinds,
+                    )
                     CanvasTools(editor, !open)
-                    if (compact && open) LeftDock(editor, panel, panelWidth) { editor.palette = false }
+                    if (compact && open) LeftDock(
+                        editor, panel, panelWidth, placementGroup, { placementGroup = it },
+                        { showShortcutSettings = true }, { editor.palette = false },
+                    )
                 }
             }
             Rule()
@@ -110,31 +141,42 @@ internal fun WorldPlannerWorkbench(
                 Caption("缩放：${(editor.camera.zoom * 100).roundToInt()}%", Modifier.clickable {
                     editor.camera = editor.camera.copy(zoom = 1f)
                 }, 12, muted)
-                Caption("设备：${editor.draft.devices.size}", size = 12, color = muted)
-                Caption("传送带：${editor.draft.belts.size}", size = 12, color = muted)
+                Caption("设备：${world.modules.size}", size = 12, color = muted)
+                Caption("传送带：${editor.draft.belts.size}节", size = 12, color = muted)
                 val error = when {
-                    editor.placementBlocked -> "设备位置重叠"
-                    editor.stroke?.end != null -> editor.wireError
+                    editor.placementInvalid -> "设备或线路位置冲突"
+                    editor.stroke != null -> editor.wireError
                     else -> null
                 }
                 if (error != null) Caption(error, size = 12, color = cancelColor)
-                if (editor.generated) Caption("已生成拓扑", size = 12, color = confirmColor)
             }
         }
         if (editor.candidates.isNotEmpty()) {
-            Box(Modifier.matchParentSize().pointerInput(editor) { detectTapGestures { editor.candidates = emptyList() } },
-                contentAlignment = Alignment.Center) {
-                Column(Modifier.width(196.dp).heightIn(max = 260.dp).shadow(10.dp, buttonShape).background(Color.White)
+            Box(Modifier.matchParentSize().pointerInput(editor) { detectTapGestures { editor.dismissCandidates() } }) {
+                val anchor = editor.candidateAnchor ?: editor.camera.center.beltCell()
+                val relative = (anchor.point - editor.camera.center).turn(editor.camera.turns)
+                val cell = 16.dp * editor.camera.zoom
+                val canvasLeft = 69.dp + if (!compact && open) panelWidth else 0.dp
+                val canvasTop = 49.dp
+                val canvasWidth = workbenchWidth - canvasLeft
+                val canvasHeight = workbenchHeight - 78.dp
+                val left = (canvasLeft + canvasWidth / 2 + cell * relative.x)
+                    .coerceIn(4.dp, (workbenchWidth - 200.dp).coerceAtLeast(4.dp))
+                val top = (canvasTop + canvasHeight / 2 + cell * relative.y)
+                    .coerceIn(4.dp, (workbenchHeight - 264.dp).coerceAtLeast(4.dp))
+                Column(Modifier.offset(left, top).width(196.dp).heightIn(max = 260.dp)
+                    .shadow(10.dp, buttonShape).background(Color.White)
                     .border(1.dp, line, buttonShape).padding(4.dp).verticalScroll(rememberScrollState())) {
                     for (hit in editor.candidates) {
-                        val name = hit.device?.label ?: "传送带${checkNotNull(hit.pathIndex) + 1}"
+                        val name = hit.device?.label ?: hit.cell?.let { "传送带${it.x},${it.y}" }.orEmpty()
                         val image = hit.device?.let { plannerSprite(it.kind) } ?: beltIcon
-                        PaletteButton(Modifier.fillMaxWidth(), name, image = image) { editor.select(hit) }
+                        PaletteButton(Modifier.fillMaxWidth(), name, image = image) { editor.chooseCandidate(hit) }
                     }
                 }
             }
         }
-        WorldPlannerInspector(editor, world.interfaces)
+        WorldPlannerInspector(editor, world, busy)
+        if (showShortcutSettings) ShortcutSettings(shortcutStore) { showShortcutSettings = false }
     }
 }
 
@@ -154,7 +196,15 @@ private fun RailItem(item: PlannerPanel, selected: Boolean, click: () -> Unit) {
 private fun Rule() = Spacer(Modifier.fillMaxWidth().height(1.dp).background(line))
 
 @Composable
-private fun LeftDock(editor: BeltEditorState, panel: PlannerPanel, width: Dp, finish: () -> Unit) {
+private fun LeftDock(
+    editor: BeltEditorState,
+    panel: PlannerPanel,
+    width: Dp,
+    placementGroup: PlacementGroup,
+    selectPlacementGroup: (PlacementGroup) -> Unit,
+    openShortcuts: () -> Unit,
+    finish: () -> Unit,
+) {
     Column(Modifier.width(width).fillMaxHeight().background(Color.White).pointerInput(Unit) { detectTapGestures {} }
         .padding(horizontal = 10.dp)) {
         Row(Modifier.height(44.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -166,13 +216,13 @@ private fun LeftDock(editor: BeltEditorState, panel: PlannerPanel, width: Dp, fi
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 10.dp, end = 16.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 when (panel) {
-                    PlannerPanel.Placement -> PlacementPanel(editor, finish)
+                    PlannerPanel.Placement -> PlacementPanel(editor, placementGroup, selectPlacementGroup, finish)
                     PlannerPanel.Blueprint -> {
                         PaletteButton(Modifier.fillMaxWidth(), "批量选择", "selection", selected = editor.selecting) {
                             editor.toggleMarquee()
                             finish()
                         }
-                        PaletteButton(Modifier.fillMaxWidth(), "复制蓝图", "copy", enabled = editor.selection.any { it != 0L }) {
+                        PaletteButton(Modifier.fillMaxWidth(), "复制蓝图", "copy", enabled = editor.hasSelection && editor.selection.none { it == 0L }) {
                             editor.copySelection()
                         }
                         PaletteButton(Modifier.fillMaxWidth(), "放置蓝图", "package-2", enabled = editor.clipboard != null) {
@@ -198,12 +248,28 @@ private fun LeftDock(editor: BeltEditorState, panel: PlannerPanel, width: Dp, fi
                         }
                     }
                     PlannerPanel.Settings -> {
-                        PaletteButton(Modifier.fillMaxWidth(), "连续放置", "repeat-2", selected = editor.continuous) {
+                        PaletteButton(Modifier.fillMaxWidth(), "单设备连续放置", "repeat-2", selected = editor.continuous) {
                             editor.continuous = !editor.continuous
                         }
                         PaletteButton(Modifier.fillMaxWidth(), "移动时按Ctrl复制", "copy", selected = editor.copyWhileMoving) {
                             editor.copyWhileMoving = !editor.copyWhileMoving
                         }
+                        PaletteButton(Modifier.fillMaxWidth(), "长按空白处框选", "selection", selected = editor.immediateMarquee) {
+                            editor.immediateMarquee = !editor.immediateMarquee
+                        }
+                        PaletteButton(Modifier.fillMaxWidth(), "允许空白传送带起点", image = beltIcon,
+                            selected = editor.allowEmptyEndpoints) {
+                            editor.allowEmptyEndpoints = !editor.allowEmptyEndpoints
+                        }
+                        PaletteButton(Modifier.fillMaxWidth(), "自动创建分汇流器", "grid-2x2",
+                            selected = editor.autoJunctions) {
+                            editor.autoJunctions = !editor.autoJunctions
+                        }
+                        PaletteButton(Modifier.fillMaxWidth(), "再次点击打开属性", "settings",
+                            selected = editor.openInspectorOnSecondClick) {
+                            editor.openInspectorOnSecondClick = !editor.openInspectorOnSecondClick
+                        }
+                        PaletteButton(Modifier.fillMaxWidth(), "快捷键", "settings") { openShortcuts() }
                     }
                 }
             }
@@ -212,7 +278,12 @@ private fun LeftDock(editor: BeltEditorState, panel: PlannerPanel, width: Dp, fi
 }
 
 @Composable
-private fun PlacementPanel(editor: BeltEditorState, finish: () -> Unit) {
+private fun PlacementPanel(
+    editor: BeltEditorState,
+    selectedGroup: PlacementGroup,
+    selectGroup: (PlacementGroup) -> Unit,
+    finish: () -> Unit,
+) {
     Caption("操作")
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -233,18 +304,25 @@ private fun PlacementPanel(editor: BeltEditorState, finish: () -> Unit) {
             Spacer(Modifier.weight(1f))
         }
     }
-    val logistics = listOf(SplitterModule.kind, FilterModule.kind, OneWayValveModule.kind, ControlValveModule.kind)
-    val logic = listOf(LogicGeneratorModule.kind, LogicCalculatorModule.kind)
-    val others = worldModuleKinds.filterNot { it.external || it in logistics || it in logic }
-    for ((label, kinds) in listOf("传送带物流" to logistics, "逻辑设备" to logic, "网络设备" to others)) {
+    for ((group, description) in placementGroups()) {
+        val (label, kinds) = description
         if (kinds.isEmpty()) continue
         Rule()
-        Caption(label)
+        Caption(
+            label,
+            Modifier.fillMaxWidth().clip(buttonShape).background(if (group == selectedGroup) active else Color.Transparent)
+                .clickable { selectGroup(group) }.padding(6.dp),
+            bold = group == selectedGroup,
+        )
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             for (pair in kinds.chunked(2)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     for (kind in pair) {
-                        PaletteButton(Modifier.weight(1f), kind.label, image = plannerSprite(kind), selected = editor.preview?.kind == kind) {
+                        val index = kinds.indexOf(kind)
+                        val slot = if (index == 9) 0 else index + 1
+                        val title = if (group == selectedGroup && index < 10) "$slot${kind.label}" else kind.label
+                        PaletteButton(Modifier.weight(1f), title, image = plannerSprite(kind), selected = editor.preview?.kind == kind) {
+                            selectGroup(group)
                             editor.build(kind)
                             finish()
                         }
@@ -292,13 +370,13 @@ private fun CanvasTools(editor: BeltEditorState, collapsed: Boolean) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val device = editor.selected?.device
         val moving = editor.previewCenter
+        val rotatable = moving != null && (editor.previewGroup.isNotEmpty() || editor.preview?.junction != true)
         val stroke = editor.stroke
-        val path = editor.selected?.pathIndex?.let { editor.paths[it] }
-        val target = moving ?: editor.cursor ?: device?.center ?: path?.getOrNull(path.size / 2)
+        val target = moving ?: editor.cursor ?: device?.center ?: editor.selected?.cell
         val camera = editor.camera
         val cell = 16.dp * camera.zoom
         val scroll = rememberScrollState()
-        if (editor.preview?.id == editor.draft.nextId && !editor.mouse) {
+        if (editor.preview?.id?.let { it < 0 } == true && !editor.mouse) {
             Row(Modifier.padding(12.dp).shadow(6.dp, CircleShape).background(if (editor.continuous) active else Color.White)
                 .border(1.dp, if (editor.continuous) primary else line, CircleShape).clickable { editor.continuous = !editor.continuous }
                 .width(104.dp).height(29.dp).padding(horizontal = 9.dp), horizontalArrangement = Arrangement.SpaceBetween,
@@ -315,10 +393,12 @@ private fun CanvasTools(editor: BeltEditorState, collapsed: Boolean) {
                 if (editor.wiring) {
                     Caption(if (stroke == null) "左键确认起点" else "左键确认终点", size = 13)
                     Caption("R切换折向", size = 13)
-                } else {
+                } else if (rotatable) {
                     Caption("R旋转", size = 13)
                     Caption("左键确认放置", size = 13)
-                    if (editor.preview?.id == editor.draft.nextId) Caption("Shift连续放置", size = 13)
+                    if (editor.preview?.id?.let { it < 0 } == true) Caption("Shift连续放置", size = 13)
+                } else {
+                    Caption("左键确认放置", size = 13)
                 }
             }
         }
@@ -333,11 +413,16 @@ private fun CanvasTools(editor: BeltEditorState, collapsed: Boolean) {
                 }
             }
             if (editor.wiring && stroke == null) ToolIcon("x", "结束铺设", cancelColor) { editor.cancel() }
-            if (editor.selecting) {
+            if (editor.selecting || editor.hasSelection) {
                 ToolIcon("x", "取消选择", cancelColor) { editor.resetTools() }
-                ToolIcon("selection", "反向框选", selected = editor.reverse) { editor.reverse = !editor.reverse }
-                ToolIcon("move", "移动", enabled = editor.selection.isNotEmpty()) { editor.moveSelection() }
-                ToolIcon("copy", "复制蓝图", enabled = editor.selection.any { it != 0L }) { editor.copySelection() }
+                if (editor.selecting) ToolIcon("selection", "反向框选", selected = editor.reverse) {
+                    editor.reverse = !editor.reverse
+                }
+                ToolIcon("move", "移动", enabled = editor.hasSelection) { editor.moveSelection() }
+                ToolIcon("copy", "复制蓝图", enabled = editor.hasSelection && editor.selection.none { it == 0L }) { editor.copySelection() }
+                ToolIcon("trash-2", "整段收纳", cancelColor, enabled = editor.selectedBelts.isNotEmpty()) {
+                    editor.removeSelectedBeltComponents()
+                }
                 ToolIcon("trash-2", "删除", cancelColor, enabled = editor.hasSelection) { editor.removeSelection() }
             } else if (editor.clipboard != null && !editor.toolActive) {
                 ToolIcon("package-2", "放置蓝图") { editor.paste() }
@@ -358,10 +443,10 @@ private fun CanvasTools(editor: BeltEditorState, collapsed: Boolean) {
             ToolIcon("x", "取消", cancelColor, floating = true) { editor.cancel() }
             when {
                 moving != null || stroke != null -> {
-                    if (moving != null && editor.copyWhileMoving && editor.preview?.isCore == false && editor.preview?.id != editor.draft.nextId) {
+                    if (moving != null && editor.copyWhileMoving && editor.canCopyMoving) {
                         ToolIcon("copy", "复制", floating = true) { editor.confirm(copyMoving = true) }
                     }
-                    if (moving != null) ToolIcon("rotate-ccw", "旋转", floating = true) { editor.rotate() }
+                    if (rotatable) ToolIcon("rotate-ccw", "旋转", floating = true) { editor.rotate() }
                     ToolIcon("check", "确认", confirmColor, enabled = !editor.placementBlocked && editor.wireError == null,
                         floating = true) { editor.confirm() }
                 }
@@ -369,8 +454,55 @@ private fun CanvasTools(editor: BeltEditorState, collapsed: Boolean) {
                     if (device != null) {
                         ToolIcon("settings", "设备属性", floating = true) { editor.configuring = true }
                         ToolIcon("move", "移动", floating = true) { editor.move(device) }
+                    } else if (editor.selected?.cell != null) {
+                        ToolIcon("settings", "传送带属性", floating = true) { editor.configuring = true }
+                        ToolIcon("move", "移动", floating = true) { editor.moveSelection() }
                     }
                     if (device?.isCore != true) ToolIcon("trash-2", "删除", cancelColor, floating = true) { editor.removeSelection() }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShortcutSettings(store: PlannerShortcutStore, close: () -> Unit) {
+    var waiting by remember { mutableStateOf<PlannerShortcut?>(null) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    Box(
+        Modifier.fillMaxSize().background(Color.Black.copy(alpha = .38f)).focusRequester(focus)
+            .onPreviewKeyEvent { event ->
+                val action = waiting
+                if (action != null && event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
+                    store.set(action, shortcutToken(event.nativeKeyEvent))
+                    waiting = null
+                    true
+                } else false
+            }.focusable(),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.matchParentSize().clickable(onClick = close))
+        Column(
+            Modifier.padding(12.dp).widthIn(max = 420.dp).fillMaxWidth().heightIn(max = 620.dp)
+                .shadow(18.dp, buttonShape).background(Color.White).border(1.dp, line, buttonShape)
+                .padding(12.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Caption("快捷键设置", Modifier.weight(1f), 17, bold = true)
+                ToolIcon("x", "关闭", onClick = close)
+            }
+            PlannerShortcut.entries.forEach { action ->
+                val selected = waiting == action
+                Row(
+                    Modifier.fillMaxWidth().clip(buttonShape).background(if (selected) active else Color.White)
+                        .border(1.dp, if (selected) primary else line, buttonShape)
+                        .clickable { waiting = action }.padding(horizontal = 10.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Caption(action.label, Modifier.weight(1f), bold = selected)
+                    Caption(if (selected) "请按下新快捷键" else shortcutLabel(store.bindings.getValue(action)), color = muted)
                 }
             }
         }

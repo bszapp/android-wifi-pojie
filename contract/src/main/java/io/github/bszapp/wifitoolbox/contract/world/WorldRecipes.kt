@@ -5,7 +5,7 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import kotlinx.parcelize.Parcelize
 
 enum class ModuleStatus(val label: String) {
-    IDLE("空闲"), WORKING("工作中"), BLOCKED("堵塞"), ERROR("异常")
+    IDLE("休息"), WORKING("工作中"), BLOCKED("堵塞"), ERROR("异常")
 }
 
 @Parcelize

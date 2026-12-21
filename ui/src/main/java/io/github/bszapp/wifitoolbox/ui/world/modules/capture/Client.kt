@@ -5,11 +5,8 @@ import android.net.Uri
 import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.world.IWorldController
 import io.github.bszapp.wifitoolbox.contract.world.WorldTransport
-import io.github.bszapp.wifitoolbox.contract.world.WorldTaskList
-import io.github.bszapp.wifitoolbox.contract.world.WorldTaskState
 import io.github.bszapp.wifitoolbox.contract.wifilist.*
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.*
-import io.github.bszapp.wifitoolbox.ui.world.ModuleTaskSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -17,50 +14,96 @@ internal class CaptureClient(
     private val controller: IWorldController,
     private val module: Long,
     private val context: Context,
-) : ModuleTaskSource {
-    private val mirror = CaptureMirror()
+) {
     private val repository = CaptureRepositories.get(context, controller)
 
-    override suspend fun tasks(): WorldTaskList = PagedDataTransport.decode(
-        controller.transact(module, CaptureReadTasks()),
-        WorldTaskList::class.java,
+    suspend fun state(): WorldCaptureState = PagedDataTransport.decode(
+        controller.transact(module, CaptureReadState()),
+        WorldCaptureState::class.java,
     )
 
-    override suspend fun task(taskId: Long): WorldTaskState = PagedDataTransport.decode(
-        controller.transact(module, CaptureReadTask(taskId)),
-        WorldTaskState::class.java,
-    )
-
-    override suspend fun stop(taskId: Long) {
-        controller.transact(module, CaptureStopTask(taskId)).close()
+    suspend fun accessPoints(session: Long): List<MonitorAccessPointSummary> {
+        if (session == 0L) return emptyList()
+        var expected = session
+        var after: String? = null
+        val values = mutableListOf<MonitorAccessPointSummary>()
+        while (true) {
+            val page = PagedDataTransport.decode(
+                controller.transact(module, CaptureReadAccessPoints(expected, after)),
+                MonitorAccessPointPage::class.java,
+            )
+            if (page.reset) {
+                values.clear()
+                expected = page.sessionGeneration
+                after = null
+                continue
+            }
+            values += page.values
+            after = page.nextAfter ?: return values
+        }
     }
 
-    suspend fun state(): WorldCaptureState {
-        val state = PagedDataTransport.decode(
-            controller.transact(module, CaptureReadState()),
-            WorldCaptureState::class.java,
-        )
-        if (state.communicationSession == 0L) return state
-        var page: MonitorChangesPage
-        var target = -1L
-        do {
-            page = PagedDataTransport.decode(
-                controller.transact(
-                    module,
-                    CaptureReadChanges(mirror.session, mirror.revision),
-                ),
-                MonitorChangesPage::class.java,
+    suspend fun devices(session: Long, bssid: String): List<MonitorDevice> {
+        if (session == 0L) return emptyList()
+        var expected = session
+        var after: String? = null
+        val values = mutableListOf<MonitorDevice>()
+        while (true) {
+            val page = PagedDataTransport.decode(
+                controller.transact(module, CaptureReadDevices(expected, bssid, after)),
+                MonitorDevicePage::class.java,
             )
-            if (target < 0L || page.header.sessionGeneration != mirror.session) {
-                target = page.header.revision
+            if (page.reset) {
+                values.clear()
+                expected = page.sessionGeneration
+                after = null
+                continue
             }
-            mirror.apply(page)
-        } while (mirror.revision < target)
-        val statistics = mirror.snapshot(page.header)
-        return state.copy(
-            accessPoints = statistics.accessPoints,
-            disconnections = statistics.disconnections,
-        )
+            values += page.values
+            after = page.nextAfter ?: return values
+        }
+    }
+
+    suspend fun handshakes(session: Long, bssid: String, mac: String): List<MonitorHandshakeRecord> {
+        if (session == 0L) return emptyList()
+        var expected = session
+        var after: String? = null
+        val values = mutableListOf<MonitorHandshakeRecord>()
+        while (true) {
+            val page = PagedDataTransport.decode(
+                controller.transact(module, CaptureReadHandshakes(expected, bssid, mac, after)),
+                MonitorHandshakePage::class.java,
+            )
+            if (page.reset) {
+                values.clear()
+                expected = page.sessionGeneration
+                after = null
+                continue
+            }
+            values += page.values
+            after = page.nextAfter ?: return values
+        }
+    }
+
+    suspend fun disconnections(session: Long): List<MonitorDisconnectionRecord> {
+        if (session == 0L) return emptyList()
+        var expected = session
+        var after: String? = null
+        val values = mutableListOf<MonitorDisconnectionRecord>()
+        while (true) {
+            val page = PagedDataTransport.decode(
+                controller.transact(module, CaptureReadDisconnections(expected, after)),
+                MonitorDisconnectionPage::class.java,
+            )
+            if (page.reset) {
+                values.clear()
+                expected = page.sessionGeneration
+                after = null
+                continue
+            }
+            values += page.values
+            after = page.nextAfter ?: return values
+        }
     }
 
     suspend fun nonHandshakeBytes(): Long = PagedDataTransport.decode(
@@ -146,12 +189,7 @@ internal class CaptureClient(
         record: MonitorHandshakeRecord,
         password: String,
     ): MonitorHandshakeTestOutcome {
-        val stored = state().accessPoints.asSequence()
-            .flatMap { point -> point.devices.asSequence() }
-            .flatMap { device -> device.handshakes.asSequence() }
-            .firstOrNull { it.id == record.id }
-            ?: error("找不到指定的握手记录")
-        val hc22000 = stored.hc22000?.takeIf(String::isNotBlank)
+        val hc22000 = record.hc22000?.takeIf(String::isNotBlank)
             ?: error("该握手记录缺少可校验的HC22000数据")
         return withContext(Dispatchers.Default) {
             if (Hc22000Validator.validate(hc22000, password)) {
@@ -160,62 +198,5 @@ internal class CaptureClient(
                 MonitorHandshakeTestOutcome.NOT_MATCHED
             }
         }
-    }
-}
-
-private class CaptureMirror {
-    var session = -1L
-        private set
-    var revision = 0L
-        private set
-    private val points = linkedMapOf<String, MonitorAccessPoint>()
-    private val devices = linkedMapOf<String, LinkedHashMap<String, MonitorDevice>>()
-    private val handshakes = mutableMapOf<Pair<String, String>, LinkedHashMap<String, MonitorHandshakeRecord>>()
-    private val disconnected = linkedMapOf<String, MonitorDisconnectionRecord>()
-    private val dirtyPoints = linkedSetOf<String>()
-
-    fun apply(page: MonitorChangesPage) {
-        if (session != page.header.sessionGeneration) {
-            points.clear()
-            devices.clear()
-            handshakes.clear()
-            disconnected.clear()
-            dirtyPoints.clear()
-            session = page.header.sessionGeneration
-            revision = 0L
-        }
-        for (change in page.changes) when (change) {
-            is MonitorChange.AccessPoint -> {
-                points[change.value.bssid] = change.value
-                dirtyPoints += change.value.bssid
-            }
-            is MonitorChange.Device -> {
-                devices.getOrPut(change.bssid) { linkedMapOf() }[change.value.mac] = change.value
-                dirtyPoints += change.bssid
-            }
-            is MonitorChange.Handshake -> {
-                handshakes.getOrPut(change.bssid to change.deviceMac) { linkedMapOf() }[change.value.id] = change.value
-                dirtyPoints += change.bssid
-            }
-            is MonitorChange.Disconnection -> {
-                val value = change.value
-                disconnected["${value.bssid}:${value.deviceMac}:${value.id}"] = value
-            }
-        }
-        revision = page.nextRevision
-    }
-
-    fun snapshot(header: MonitorModeStatistics): MonitorModeStatistics {
-        dirtyPoints.forEach { bssid ->
-            val point = points[bssid] ?: return@forEach
-            points[bssid] = point.copy(devices = devices[bssid]?.values.orEmpty().map { device ->
-                device.copy(handshakes = handshakes[bssid to device.mac]?.values.orEmpty().toList())
-            })
-        }
-        dirtyPoints.clear()
-        return header.copy(
-            accessPoints = points.values.toList(),
-            disconnections = disconnected.values.toList(),
-        )
     }
 }

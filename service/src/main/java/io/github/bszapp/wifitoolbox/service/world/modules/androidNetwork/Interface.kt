@@ -93,7 +93,10 @@ private class AndroidNetworkRuntime(
 
     private fun requireScanner(): AndroidWifiScanner = scanner ?: AndroidWifiScanner(
         androidApi = host::androidService,
-        onState = state::set,
+        onState = {
+            state.set(it)
+            host.flows.refreshManagedState(managedFlow)
+        },
         onSavedNetworksChanged = {},
         onError = host::report,
     ).also {

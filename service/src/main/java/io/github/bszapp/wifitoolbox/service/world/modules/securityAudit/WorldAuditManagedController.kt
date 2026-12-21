@@ -44,6 +44,7 @@ internal interface ManagedAuditController : AutoCloseable {
     fun runPsk(inputId: String, ssid: String, password: String, mac: String?, config: PskSecurityAuditConfig,
         sink: ManagedConnectionSink): ManagedPskAttemptResult
     fun runPin(inputId: String, request: JSONObject, timeoutMillis: Long, sink: ManagedConnectionSink,
+        onOperation: ((() -> Unit)?) -> Unit,
         onProgress: (WpsHandshakeProgress) -> Unit): ManagedPinAttemptResult
     fun closeUnused(keepInputIds: Set<String>, sink: ManagedConnectionSink)
     fun restoreOrForget(inputId: String, ssid: String, password: String?, sink: ManagedConnectionSink)
@@ -227,6 +228,7 @@ internal class WorldAuditManagedController(
         request: JSONObject,
         timeoutMillis: Long,
         sink: ManagedConnectionSink,
+        onOperation: ((() -> Unit)?) -> Unit,
         onProgress: (WpsHandshakeProgress) -> Unit,
     ): ManagedPinAttemptResult {
         val (flow, session) = resolve(inputId)
@@ -246,8 +248,16 @@ internal class WorldAuditManagedController(
                 }.orEmpty(),
                 timeoutMillis = timeoutMillis,
             )))
-            val result = runBlocking { operation.awaitEvents { eventSink(sink, it, onProgress) } }
-            return ManagedPinAttemptResult(result, android.os.SystemClock.elapsedRealtime() - started)
+            var completed = false
+            onOperation(operation::cancel)
+            try {
+                val result = runBlocking { operation.awaitEvents { eventSink(sink, it, onProgress) } }
+                completed = true
+                return ManagedPinAttemptResult(result, android.os.SystemClock.elapsedRealtime() - started)
+            } finally {
+                onOperation(null)
+                if (!completed) operation.cancel()
+            }
         } finally {
             session.lock.unlock()
         }

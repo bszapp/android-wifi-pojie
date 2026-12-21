@@ -4,6 +4,7 @@ import io.github.bszapp.wifitoolbox.service.TerminalManager
 
 import android.net.wifi.WifiConfiguration
 import android.os.SystemClock
+import android.os.Parcelable
 import android.system.Os
 import android.system.OsConstants
 import android.system.ErrnoException
@@ -1303,6 +1304,125 @@ internal class MonitorModeController(
     fun worldAccessPoints(): List<MonitorAccessPoint> = synchronized(lock) {
         activeMirror.accessPoints.values.map { it.toMetadata().copy(devices = it.devices.values.toList()) }
     }
+
+    fun worldEntityCounts(): Triple<Int, Int, Long> = synchronized(lock) {
+        Triple(activeMirror.accessPoints.size, activeMirror.disconnectionArtifacts.values.count { it.completed }, changes.revision)
+    }
+
+    fun accessPointPage(sessionGeneration: Long, after: String?): MonitorAccessPointPage = synchronized(lock) {
+        val reset = sessionGeneration != 0L && sessionGeneration != mirrorGeneration
+        val rows = activeMirror.accessPoints.values.map { point ->
+            val matching = activeMirror.handshakeArtifacts.values.filter {
+                it.key.bssid.equals(point.bssid, true) && it.toRecord().canValidate
+            }
+            point.bssid.lowercase() to MonitorAccessPointSummary(
+                bssid = point.bssid,
+                ssid = point.ssid,
+                ssidVisibility = point.ssidVisibility,
+                securityProtocols = point.securityProtocols,
+                signal = point.signal,
+                deviceCount = point.devices.size,
+                handshakeDeviceCount = matching.asSequence()
+                    .filter { it.toRecord().isSuccessfulHandshake() }
+                    .map { it.key.deviceMac.lowercase() }
+                    .distinct()
+                    .count(),
+            )
+        }.sortedBy { it.first }.after(if (reset) null else after)
+        val page = boundedPage(rows) { next, values ->
+            MonitorAccessPointPage(mirrorGeneration, changes.revision, reset, next, values)
+        }
+        MonitorAccessPointPage(mirrorGeneration, changes.revision, reset, page.nextAfter, page.values)
+    }
+
+    fun devicePage(sessionGeneration: Long, bssid: String, after: String?): MonitorDevicePage = synchronized(lock) {
+        val reset = sessionGeneration != 0L && sessionGeneration != mirrorGeneration
+        val point = activeMirror.accessPoints.values.firstOrNull { it.bssid.equals(bssid, true) }
+        val rows = point?.devices?.values.orEmpty().map { device ->
+            val handshakes = activeMirror.handshakeArtifacts.values.asSequence()
+                .filter { it.key.bssid.equals(bssid, true) && it.key.deviceMac.equals(device.mac, true) }
+                .map { it.toRecord() }
+                .filter { it.canValidate }
+                .toList()
+            device.mac.lowercase() to device.copy(
+                handshakes = emptyList(),
+                handshakeCount = handshakes.size,
+                successfulHandshakeCount = handshakes.count { it.isSuccessfulHandshake() },
+            )
+        }.sortedBy { it.first }.after(if (reset) null else after)
+        val page = boundedPage(rows) { next, values ->
+            MonitorDevicePage(mirrorGeneration, changes.revision, reset, next, values)
+        }
+        MonitorDevicePage(mirrorGeneration, changes.revision, reset, page.nextAfter, page.values)
+    }
+
+    fun handshakePage(
+        sessionGeneration: Long,
+        bssid: String,
+        mac: String,
+        after: String?,
+    ): MonitorHandshakePage = synchronized(lock) {
+        val reset = sessionGeneration != 0L && sessionGeneration != mirrorGeneration
+        val rows = activeMirror.handshakeArtifacts.values.asSequence()
+            .filter { it.key.bssid.equals(bssid, true) && it.key.deviceMac.equals(mac, true) }
+            .map { it.toRecord() }
+            .filter { it.canValidate }
+            .map { it.id to it }
+            .sortedBy { it.first }
+            .toList()
+            .after(if (reset) null else after)
+        val page = boundedPage(rows) { next, values ->
+            MonitorHandshakePage(mirrorGeneration, changes.revision, reset, next, values)
+        }
+        MonitorHandshakePage(mirrorGeneration, changes.revision, reset, page.nextAfter, page.values)
+    }
+
+    fun disconnectionPage(sessionGeneration: Long, after: String?): MonitorDisconnectionPage = synchronized(lock) {
+        val reset = sessionGeneration != 0L && sessionGeneration != mirrorGeneration
+        val rows = activeMirror.disconnectionArtifacts.values.asSequence()
+            .filter { it.completed }
+            .map { stored ->
+                val value = stored.toRecord()
+                "%020d:%s:%s:%s".format(value.timestampUnixMillis, value.bssid, value.deviceMac, value.id) to value
+            }
+            .sortedBy { it.first }
+            .toList()
+            .after(if (reset) null else after)
+        val page = boundedPage(rows) { next, values ->
+            MonitorDisconnectionPage(mirrorGeneration, changes.revision, reset, next, values)
+        }
+        MonitorDisconnectionPage(mirrorGeneration, changes.revision, reset, page.nextAfter, page.values)
+    }
+
+    private data class EntityPage<T>(val nextAfter: String?, val values: List<T>)
+
+    private fun <T> List<Pair<String, T>>.after(cursor: String?): List<Pair<String, T>> =
+        if (cursor == null) this else dropWhile { it.first <= cursor }
+
+    private fun <T> boundedPage(
+        rows: List<Pair<String, T>>,
+        build: (String?, List<T>) -> Parcelable,
+    ): EntityPage<T> {
+        val selected = ArrayList<T>(minOf(rows.size, 100))
+        var consumed = 0
+        for ((index, row) in rows.withIndex()) {
+            val candidate = selected + row.second
+            val next = if (index < rows.lastIndex) row.first else null
+            val size = PagedDataTransport.bytes(build(next, candidate)).size
+            require(size <= PagedDataTransport.MAX_PAGE_BYTES || selected.isNotEmpty()) {
+                "单个监听实体超出分页预算"
+            }
+            if (size > PagedDataTransport.MAX_PAGE_BYTES || selected.size >= 100) break
+            selected += row.second
+            consumed++
+        }
+        val next = if (consumed < rows.size && consumed > 0) rows[consumed - 1].first else null
+        return EntityPage(next, selected)
+    }
+
+    private fun MonitorHandshakeRecord.isSuccessfulHandshake(): Boolean =
+        status == MonitorHandshakeStatus.SUCCESS &&
+            captureQuality == MonitorHandshakeCaptureQuality.COMPLETE
 
     fun changesPage(sessionGeneration: Long, afterRevision: Long): MonitorChangesPage = synchronized(lock) {
         require(afterRevision >= 0L) { "监听同步版本不能为负数" }
