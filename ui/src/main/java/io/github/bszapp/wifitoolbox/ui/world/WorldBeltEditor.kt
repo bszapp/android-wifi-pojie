@@ -4,14 +4,12 @@ import android.os.Parcelable
 import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -20,9 +18,8 @@ import io.github.bszapp.wifitoolbox.contract.world.*
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection.LINE
 import io.github.bszapp.wifitoolbox.contract.world.modules.*
 import io.github.bszapp.wifitoolbox.contract.world.modules.androidNetwork.AndroidNetworkKind
-import io.github.bszapp.wifitoolbox.contract.world.modules.leftPorts
 import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceKind
-import io.github.bszapp.wifitoolbox.contract.world.modules.rightPorts
+import io.github.bszapp.wifitoolbox.contract.world.modules.physicalPortIndex
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import java.util.ArrayDeque
 import kotlinx.parcelize.Parcelize
@@ -173,8 +170,7 @@ private fun BeltDevice.lineSockets(): List<BeltSocket> {
     val contract = worldModuleContract(kind)
     val sockets = sockets()
     return contract.ports.filter { it.direction == LINE }.mapNotNull { definition ->
-        val peers = if (definition.side == WorldPortSide.LEFT) contract.leftPorts else contract.rightPorts
-        val index = peers.indexOfFirst { it.id == definition.id }
+        val index = contract.physicalPortIndex(definition.id)
         sockets.find { it.port.side == definition.side && it.port.index == index }
     }
 }
@@ -286,7 +282,7 @@ private fun WorldSnapshot.toBeltDraft(): BeltDraft {
                 id = module.id,
                 kind = module.kind,
                 center = BeltCell(module.x, module.y),
-                turns = if (worldModuleContract(module.kind).isLogisticsJunction()) 0 else module.turns,
+                turns = if (worldModuleContract(module.kind).map.fixedRotation) 0 else module.turns,
                 configuration = module.configuration,
                 name = module.name,
             ))
@@ -318,7 +314,6 @@ internal sealed interface BeltIntent {
     data class ChooseSource(val index: Int, val value: String?) : BeltIntent
     data object Undo : BeltIntent
     data object Redo : BeltIntent
-    data class OpenModule(val moduleId: Long) : BeltIntent
 }
 
 internal class BeltEditorState(session: BeltSession) {
@@ -603,10 +598,6 @@ internal class BeltEditorState(session: BeltSession) {
 
     fun configure(device: BeltDevice, configuration: WorldConfiguration) {
         submit(BeltIntent.Configure(device.id, configuration))
-    }
-
-    fun openModule(device: BeltDevice) {
-        if (!device.isCore) submit(BeltIntent.OpenModule(device.id))
     }
 
     fun build(kind: ModuleKind) {
@@ -1243,8 +1234,6 @@ internal fun WorldBeltEditor(
     world: WorldSnapshot,
     commands: WorldCommands,
     applyPatch: suspend (WorldPatch) -> WorldPatchResult,
-    openModule: (Long) -> Unit,
-    bindPatch: (((WorldPatch) -> Unit)?) -> Unit,
 ) {
     val editor = rememberSaveable(saver = Saver<BeltEditorState, BeltSession>(
         save = { it.saved() }, restore = { BeltEditorState(it) },
@@ -1303,16 +1292,8 @@ internal fun WorldBeltEditor(
         }
     }
 
-    val currentSubmit = rememberUpdatedState<(WorldPatch) -> Unit> { execute(it) }
-    DisposableEffect(bindPatch) {
-        val bridge: (WorldPatch) -> Unit = { currentSubmit.value(it) }
-        bindPatch(bridge)
-        onDispose { bindPatch(null) }
-    }
-
     editor.submit = submit@{ intent ->
         when (intent) {
-            is BeltIntent.OpenModule -> openModule(intent.moduleId)
             BeltIntent.Undo -> applyHistory(past, future)
             BeltIntent.Redo -> applyHistory(future, past)
             is BeltIntent.Configure -> execute(

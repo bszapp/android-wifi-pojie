@@ -21,7 +21,7 @@ class PskSecurityAuditSettings : SettingGroup("pskSecurityAudit") {
 
 fun ISettingsManager.securityAuditSettings(): PskSecurityAuditSettings =
     settings.setting("pskSecurityAudit") as? PskSecurityAuditSettings
-        ?: error("漏洞检测设置未注册")
+        ?: error("安全测试设置未注册")
 
 class PskSecurityAuditConfigSetting : ValueSetting<PskSecurityAuditConfig>("password", PskSecurityAuditConfig()) {
     override fun toJsonValue(): JSONObject = current.let { config ->
@@ -39,7 +39,6 @@ class PskSecurityAuditConfigSetting : ValueSetting<PskSecurityAuditConfig>("pass
                     } ?: JSONObject.NULL)
                 })
             })
-            put("retryCount", config.retryCount)
             put("cooldownBaseMillis", config.cooldownBaseMillis)
             put("handshakeTimeoutMillis", config.handshakeTimeoutMillis)
             put("maxHandshakeAttempts", config.maxHandshakeAttempts)
@@ -75,7 +74,6 @@ class PskSecurityAuditConfigSetting : ValueSetting<PskSecurityAuditConfig>("pass
                         else defaults.connection.failureFlags.handshakeTimeout,
                 ),
             ),
-            retryCount = json.optInt("retryCount", defaults.retryCount),
             cooldownBaseMillis = json.optLong("cooldownBaseMillis", defaults.cooldownBaseMillis),
             handshakeTimeoutMillis = json.optLong("handshakeTimeoutMillis", defaults.handshakeTimeoutMillis),
             maxHandshakeAttempts = json.optInt("maxHandshakeAttempts", defaults.maxHandshakeAttempts),
@@ -99,7 +97,6 @@ class WpsAuditConfigSetting : ValueSetting<WpsSecurityAuditConfig>("wps", WpsSec
         JSONObject().apply {
             put("macMode", config.macMode.name)
             put("macChangeThreshold", config.macChangeThreshold)
-            put("retryCount", config.retryCount)
             put("cooldownBaseMillis", config.cooldownBaseMillis)
             put("attemptTimeoutMillis", config.attemptTimeoutMillis)
             put("detailedLogging", config.detailedLogging)
@@ -113,7 +110,6 @@ class WpsAuditConfigSetting : ValueSetting<WpsSecurityAuditConfig>("wps", WpsSec
         setLoadedValue(defaults.copy(
             macMode = PskSecurityAuditMacMode.entries.firstOrNull { it.name == json.optString("macMode") } ?: defaults.macMode,
             macChangeThreshold = json.optInt("macChangeThreshold", defaults.macChangeThreshold),
-            retryCount = json.optInt("retryCount", defaults.retryCount),
             cooldownBaseMillis = json.optLong("cooldownBaseMillis", defaults.cooldownBaseMillis),
             attemptTimeoutMillis = json.optLong("attemptTimeoutMillis", defaults.attemptTimeoutMillis),
             detailedLogging = json.optBoolean("detailedLogging", defaults.detailedLogging),

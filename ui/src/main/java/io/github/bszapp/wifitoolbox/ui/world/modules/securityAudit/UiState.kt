@@ -395,7 +395,7 @@ class PskSecurityAuditUiState(
         page = PskSecurityAuditSheetPage.DETAIL, recordId = recordId,
         ssid = history.value.filterIsInstance<AuditHistoryRecord.Dictionary>().firstOrNull { it.id == recordId }?.ssid.orEmpty()) }
 
-    // ── PIN漏洞检测 ────────────────────────────────────────────────────────
+    // ── PIN安全测试 ────────────────────────────────────────────────────────
     fun configureWps() = configure()
     fun changeWpsConfig(config: WpsSecurityAuditConfig) {
         val normalized = config.withSharedAuditBehavior(currentConfig())

@@ -46,7 +46,7 @@ private class Instance(private val host: WorldModuleHost) : WorldServiceModule {
     override fun routingState() = WorldModuleRoutingState(
         available = true,
         outputName = host.moduleName,
-        status = ModuleStatus.WORKING,
+        status = if (publication.demands.value.isEmpty()) ModuleStatus.BLOCKED else ModuleStatus.WORKING,
         recipe = NetworkInterfaceRadioRecipe,
     )
 

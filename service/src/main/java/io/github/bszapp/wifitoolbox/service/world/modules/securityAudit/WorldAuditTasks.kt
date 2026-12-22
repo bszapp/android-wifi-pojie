@@ -18,6 +18,7 @@ internal class WorldAuditTasks(
     private val logs: ModuleTaskLogs,
     private val reportError: (String, Throwable) -> Unit,
     private val module: Long,
+    private val onChanged: () -> Unit,
 ) : AutoCloseable {
     private val lock = Any()
     private var currentHolder: Holder? = null
@@ -34,6 +35,7 @@ internal class WorldAuditTasks(
             managedAuditController = managed,
             executionAvailable = { true },
             logs = logs,
+            onChanged = onChanged,
         )
 
         fun close() {
@@ -62,7 +64,7 @@ internal class WorldAuditTasks(
             payload.input.copy(config = normalize(payload.input.config))))
         is WpsSecurityAuditRequest -> request.copy(payload = WpsSecurityAuditRequest(
             payload.input.copy(schedulerConfig = normalize(payload.input.schedulerConfig))))
-        else -> error("漏洞检测模块只接受弱密码或PIN检测任务")
+        else -> error("安全测试模块只接受弱密码或PIN检测任务")
     }
 
     private fun normalize(update: TaskUpdateRequest): TaskUpdateRequest = when (val payload = update.payload) {
@@ -96,7 +98,7 @@ internal class WorldAuditTasks(
 
     private fun existingManager(): TaskManager = requireNotNull(synchronized(lock) {
         currentHolder?.manager
-    }) { "漏洞检测任务运行时尚未建立" }
+    }) { "安全测试任务运行时尚未建立" }
 
     fun snapshot(task: Long): TaskSnapshot = existingManager().snapshot(task)
     fun records(task: Long, from: Int): AuditRecordPage = existingManager().auditNetworkPage(task, from)
@@ -152,7 +154,7 @@ internal class WorldAuditTasks(
 
     fun activitySummary(): String? = synchronized(lock) {
         currentHolder?.takeIf { it.manager.currentTaskId() != TaskManager.NO_TASK_ID }
-            ?.let { "漏洞检测（$module）执行中" }
+            ?.let { "安全测试（$module）执行中" }
     }
 
     override fun close() {

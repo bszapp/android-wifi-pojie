@@ -22,6 +22,8 @@ import io.github.bszapp.wifitoolbox.service.world.modules.connection.ConnectionS
 import io.github.bszapp.wifitoolbox.service.world.modules.networkInterface.NetworkInterfaceServiceModule
 import io.github.bszapp.wifitoolbox.service.world.modules.scanner.ScannerServiceModule
 import io.github.bszapp.wifitoolbox.service.world.modules.securityAudit.SecurityAuditServiceModule
+import io.github.bszapp.wifitoolbox.service.world.modules.logicGenerator.LogicGeneratorServiceModule
+import io.github.bszapp.wifitoolbox.service.world.modules.logicCalculator.LogicCalculatorServiceModule
 
 internal data class WorldModuleRoutingState(
     val available: Boolean = true,
@@ -89,7 +91,7 @@ internal val worldServiceModuleFactories: List<WorldServiceModuleFactory> = list
     SecurityAuditServiceModule,
     CaptureServiceModule,
     *lineModuleFactories.toTypedArray(),
-    LogicGeneratorFactory,
-    LogicCalculatorFactory,
+    LogicGeneratorServiceModule,
+    LogicCalculatorServiceModule,
 )
 

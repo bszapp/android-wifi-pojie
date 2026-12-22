@@ -43,10 +43,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.github.bszapp.wifitoolbox.contract.world.ModuleStatus
 import io.github.bszapp.wifitoolbox.contract.world.WorldBeltType
 import io.github.bszapp.wifitoolbox.contract.world.WorldBeltEdge
 import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
+import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
+import io.github.bszapp.wifitoolbox.ui.world.modules.WorldModuleEditorPresentation
+import io.github.bszapp.wifitoolbox.ui.world.modules.worldModuleUis
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -78,6 +80,8 @@ internal fun WorldBeltCanvas(
     enabled: Boolean,
     shortcuts: Map<PlannerShortcut, String>,
     numericKinds: List<io.github.bszapp.wifitoolbox.contract.world.ModuleKind>,
+    showDeviceNames: Boolean,
+    showDeviceIcons: Boolean,
 ) {
     val spriteNames by remember(editor) {
         derivedStateOf {
@@ -91,7 +95,11 @@ internal fun WorldBeltCanvas(
         key(sprite) {
             DeviceImages(
                 rememberPlannerImage("blueprint-view/sprites/$sprite.webp"),
-                if (sprite.startsWith("item_log_")) null else rememberPlannerImage("3d-top-view/avatar/$sprite.webp"),
+                if (showDeviceIcons && !sprite.startsWith("item_log_")) {
+                    rememberPlannerImage("3d-top-view/avatar/$sprite.webp")
+                } else {
+                    null
+                },
             )
         }
     }
@@ -109,7 +117,11 @@ internal fun WorldBeltCanvas(
     val scanBrush = remember(scanline) { ShaderBrush(ImageShader(scanline, TileMode.Repeated, TileMode.Repeated)) }
     val overlayBrush = remember(overlay) { ShaderBrush(ImageShader(overlay, TileMode.Repeated, TileMode.Repeated)) }
     val measurer = rememberTextMeasurer()
-    val moduleStatuses = remember(world) { world.modules.associate { it.id to it.status } }
+    val modulePresentations = remember(world) {
+        world.modules.associate { module ->
+            module.id to worldModuleUis[module.kind]?.EditorPresentation(module)
+        }
+    }
     val hoverStart by remember(editor) {
         derivedStateOf {
             if (editor.mouse && editor.wiring && editor.stroke == null) {
@@ -181,8 +193,8 @@ internal fun WorldBeltCanvas(
             val bounds = view.bounds(device)
             if (!bounds.overlaps(view.viewport)) continue
             val image = devices[plannerSprite(device.kind)] ?: continue
-            drawSprite(image.body, bounds, (if (device.junction) 0 else device.turns) + view.camera.turns)
-            image.avatar?.let { drawSprite(it, square(bounds.center, view.cell * 14f / 16f)) }
+            val fixedRotation = device.kind?.let { worldModuleContract(it).map.fixedRotation } == true
+            drawSprite(image.body, bounds, (if (fixedRotation) 0 else device.turns) + view.camera.turns)
             val preview = editor.preview?.id == device.id
             val groupPreview = device.id in previewIds
             val endpoint = hoverStart?.port?.moduleId == device.id || editor.stroke?.start?.portOrNull?.moduleId == device.id ||
@@ -193,9 +205,16 @@ internal fun WorldBeltCanvas(
                 group = groupPreview || device.id in editor.selection,
                 invalid = (preview || groupPreview) && editor.placementInvalid,
             )
-            drawDeviceLabels(bounds, view.cell, device.name, moduleStatuses[device.id], measurer)
+            val presentation = when {
+                device.isCore -> WorldModuleEditorPresentation(device.name, null)
+                device.id < 0 -> device.kind?.let { worldModuleUis[it]?.EditorPreviewPresentation(device.name) }
+                else -> modulePresentations[device.id]
+            }
+            presentation?.let {
+                drawDeviceLabels(bounds, view.cell, it, image.avatar, showDeviceNames, measurer)
+            }
         }
-        drawPorts(view, ports, editor, hoverStart)
+        drawPorts(view, ports, editor, hoverStart, measurer)
         if (editor.mouse && editor.stroke == null && !editor.previewActive && editor.selected == null && !editor.hasSelection) {
             editor.hoverCell?.let { drawHover(view, editor, it) }
         }
@@ -207,41 +226,60 @@ internal fun WorldBeltCanvas(
 private fun DrawScope.drawDeviceLabels(
     bounds: Rect,
     cell: Float,
-    name: String,
-    status: ModuleStatus?,
+    presentation: WorldModuleEditorPresentation,
+    avatar: ImageBitmap?,
+    showName: Boolean,
     measurer: TextMeasurer,
 ) {
-    val nameLayout = measurer.measure(
-        text = name,
-        style = TextStyle(
-            color = Color(0xff111111),
-            fontSize = (cell / 2f).toSp(),
-            lineHeight = (cell * .58f).toSp(),
-            fontWeight = FontWeight.SemiBold,
-            textAlign = TextAlign.Center,
-        ),
-        softWrap = true,
-        maxLines = 3,
-        constraints = Constraints(maxWidth = max(cell * 1.5f, bounds.width * .88f).roundToInt()),
-    )
-    drawText(
-        nameLayout,
-        topLeft = Offset(
-            bounds.center.x - nameLayout.size.width / 2f,
-            bounds.center.y - nameLayout.size.height / 2f,
-        ),
-    )
-    if (status == null) return
-    val statusColor = when (status) {
-        ModuleStatus.IDLE -> Color(0xff64748b)
-        ModuleStatus.WORKING -> Color(0xff16815d)
-        ModuleStatus.BLOCKED -> Color(0xffb55d00)
-        ModuleStatus.ERROR -> Color(0xffc23a3a)
+    val nameLayout = presentation.name?.takeIf { showName }?.let { name ->
+        measurer.measure(
+            text = name,
+            style = TextStyle(
+                color = Color(0xff111111),
+                fontSize = (cell / 2f).toSp(),
+                lineHeight = (cell * .58f).toSp(),
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+            ),
+            softWrap = true,
+            constraints = Constraints(maxWidth = max(cell * 1.5f, bounds.width * .88f).roundToInt()),
+        )
     }
+    val iconSize = if (avatar == null) 0f else cell * 14f / 16f
+    val gap = if (avatar != null && nameLayout != null) cell * 2f / 16f else 0f
+    val inline = avatar != null && nameLayout != null &&
+        iconSize + gap + nameLayout.size.width <= bounds.width
+    if (inline) {
+        val width = iconSize + gap + nameLayout.size.width
+        val left = bounds.center.x - width / 2f
+        drawSprite(avatar, square(Offset(left + iconSize / 2f, bounds.center.y), iconSize))
+        drawText(
+            nameLayout,
+            topLeft = Offset(
+                left + iconSize + gap,
+                bounds.center.y - nameLayout.size.height / 2f,
+            ),
+        )
+    } else {
+        val nameHeight = nameLayout?.size?.height?.toFloat() ?: 0f
+        val height = iconSize + gap + nameHeight
+        val top = bounds.center.y - height / 2f
+        avatar?.let { drawSprite(it, square(Offset(bounds.center.x, top + iconSize / 2f), iconSize)) }
+        nameLayout?.let {
+            drawText(
+                it,
+                topLeft = Offset(
+                    bounds.center.x - it.size.width / 2f,
+                    top + iconSize + gap,
+                ),
+            )
+        }
+    }
+    val caption = presentation.caption ?: return
     val statusLayout = measurer.measure(
-        text = status.label,
+        text = caption,
         style = TextStyle(
-            color = statusColor,
+            color = presentation.captionColor,
             fontSize = (cell * 7f / 16f).toSp(),
             fontWeight = FontWeight.SemiBold,
             textAlign = TextAlign.Center,
@@ -406,7 +444,7 @@ private fun DrawScope.drawFocus(bounds: Rect, focus: BlueprintFocus, single: Boo
     }
 }
 
-private fun DrawScope.drawPorts(view: BlueprintView, images: PortImages, editor: BeltEditorState, hoverStart: BeltSocket?) {
+private fun DrawScope.drawPorts(view: BlueprintView, images: PortImages, editor: BeltEditorState, hoverStart: BeltSocket?, measurer: TextMeasurer) {
     val targetId = editor.preview?.id ?: editor.selected?.device?.id
     if (targetId == null && !editor.wiring) return
     val first = hoverStart ?: editor.stroke?.start?.portOrNull?.let { editor.sockets.getValue(it) }
@@ -426,6 +464,14 @@ private fun DrawScope.drawPorts(view: BlueprintView, images: PortImages, editor:
             image, square(view.position(tile), view.cell),
             socket.outward.heading() + 1 + view.camera.turns, portTint,
         )
+        socket.label?.let { label ->
+            val layout = measurer.measure(label, TextStyle(
+                color = Color(0xff111111), fontSize = (view.cell * .55f).toSp(),
+                fontWeight = FontWeight.Bold,
+            ))
+            val at = view.position(socket.cell)
+            drawText(layout, topLeft = at - Offset(layout.size.width / 2f, layout.size.height / 2f))
+        }
     }
 }
 

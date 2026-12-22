@@ -687,10 +687,18 @@ def supplicant_processes():
             continue
         try:
             with open("/proc/%s/cmdline" % name, "rb") as source:
-                command = source.read().replace(b"\0", b" ").decode("utf-8", errors="replace").strip()
+                arguments = [value for value in source.read().split(b"\0") if value]
         except OSError:
             continue
-        if command and "wpa_supplicant" in command:
+        if not arguments:
+            continue
+        command = b" ".join(arguments).decode("utf-8", errors="replace")
+        executable_names = {os.path.basename(os.fsdecode(arguments[0]))}
+        try:
+            executable_names.add(os.path.basename(os.readlink("/proc/%s/exe" % name)))
+        except OSError:
+            pass
+        if "wpa_supplicant" in executable_names:
             result.append((pid, command, process_state(pid)))
     return result
 
@@ -807,7 +815,10 @@ def select_pbc_target(interface):
     scanner = scan.Nl80211Scanner(interface)
     try:
         log("SCAN", "active scan begin", interface=interface)
-        entries = scanner.scan(on_started=lambda: log("SCAN", "kernel accepted scan request"))
+        entries = scanner.scan(
+            on_started=lambda: log("SCAN", "kernel accepted scan request"),
+            on_update=lambda current: log("SCAN", "intermediate scan update", entries=len(current)),
+        )
     finally:
         scanner.close()
     targets = []

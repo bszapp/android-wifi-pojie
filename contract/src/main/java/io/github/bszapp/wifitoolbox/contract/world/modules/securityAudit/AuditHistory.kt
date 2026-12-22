@@ -29,7 +29,8 @@ sealed class AuditRecord : Parcelable {
     abstract val lastAttemptIndex: Int
 
     val active: Boolean
-        get() = state == PskSecurityAuditNetworkState.QUEUED ||
+        get() = state == PskSecurityAuditNetworkState.UNSCHEDULED ||
+            state == PskSecurityAuditNetworkState.QUEUED ||
             state == PskSecurityAuditNetworkState.CONNECTING ||
             state == PskSecurityAuditNetworkState.COOLDOWN
 

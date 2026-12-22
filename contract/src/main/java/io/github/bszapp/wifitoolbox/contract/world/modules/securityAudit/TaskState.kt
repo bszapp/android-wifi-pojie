@@ -3,7 +3,7 @@ package io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit
 import io.github.bszapp.wifitoolbox.contract.task.TaskLogState
 import io.github.bszapp.wifitoolbox.contract.task.TaskSnapshot
 
-/** App/UI侧对单个漏洞检测任务的只读镜像。 */
+/** App/UI侧对单个安全测试任务的只读镜像。 */
 data class SecurityAuditTrackedTask(
     val snapshot: TaskSnapshot,
     val logs: TaskLogState,
@@ -12,7 +12,7 @@ data class SecurityAuditTrackedTask(
     val logPanelMinIndex: Long = 0L,
 )
 
-/** 漏洞检测模块自己的任务列表状态。 */
+/** 安全测试模块自己的任务列表状态。 */
 data class SecurityAuditTaskControllerState(
     val currentTaskId: Long? = null,
     val tasks: Map<Long, SecurityAuditTrackedTask> = emptyMap(),

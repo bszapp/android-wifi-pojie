@@ -10,13 +10,8 @@ import io.github.bszapp.wifitoolbox.contract.world.WorldCell
 import io.github.bszapp.wifitoolbox.contract.world.WorldBeltFlow
 import io.github.bszapp.wifitoolbox.contract.world.WorldPort
 import io.github.bszapp.wifitoolbox.contract.world.WorldPortSide
-import io.github.bszapp.wifitoolbox.contract.world.leftPortCount
-import io.github.bszapp.wifitoolbox.contract.world.modules.isLogisticsJunction
-import io.github.bszapp.wifitoolbox.contract.world.modules.FilterModule
-import io.github.bszapp.wifitoolbox.contract.world.modules.OneWayValveModule
-import io.github.bszapp.wifitoolbox.contract.world.modules.physicalPortMultiplier
+import io.github.bszapp.wifitoolbox.contract.world.modules.mappedSockets
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
-import io.github.bszapp.wifitoolbox.contract.world.rightPortCount
 import kotlinx.parcelize.Parcelize
 import kotlin.math.abs
 import kotlin.math.max
@@ -57,6 +52,7 @@ internal data class BeltSocket(
     val cell: BeltCell,
     val outward: BeltCell,
     val flexible: Boolean,
+    val label: String? = null,
 ) {
     val outside get() = cell + outward
     val output get() = port.side == WorldPortSide.RIGHT
@@ -72,26 +68,20 @@ internal data class BeltDevice(
     val name: String = kind?.label ?: "协议核心",
 ) : Parcelable {
     val isCore get() = kind == null
-    val junction get() = kind?.let { worldModuleContract(it).isLogisticsJunction() } == true
-    private val compact get() = kind?.let(::worldModuleContract).let {
-        it == FilterModule || it == OneWayValveModule
-    }
+    private val map get() = kind?.let(::worldModuleContract)?.map
+    val junction get() = map?.directSocketConnection == true
     val label get() = name
-    private val multiplier get() = kind?.let(::worldModuleContract)?.physicalPortMultiplier() ?: 1
-    private val inputs get() = (kind?.leftPortCount() ?: 14) * multiplier
-    private val outputs get() = (kind?.rightPortCount() ?: 6) * multiplier
     val halfWidth get() = when {
         isCore -> 4
-        junction || compact -> 0
-        else -> max(1, max(inputs, outputs) / 2)
+        else -> map?.ports?.values?.flatten()?.maxOfOrNull { abs(it.x) } ?: 0
     }
     val halfHeight get() = when {
         isCore -> 4
-        junction || compact -> 0
-        else -> 1
+        else -> map?.ports?.values?.flatten()?.maxOfOrNull { abs(it.y) } ?: 0
     }
-    val radiusX get() = if (turns % 2 == 0) halfWidth else halfHeight
-    val radiusY get() = if (turns % 2 == 0) halfHeight else halfWidth
+    private val effectiveTurns get() = if (map?.fixedRotation == true) 0 else turns
+    val radiusX get() = if (effectiveTurns % 2 == 0) halfWidth else halfHeight
+    val radiusY get() = if (effectiveTurns % 2 == 0) halfHeight else halfWidth
 
     fun contains(cell: BeltCell): Boolean = abs(center.x - cell.x) <= radiusX &&
         abs(center.y - cell.y) <= radiusY
@@ -103,13 +93,14 @@ internal data class BeltDevice(
     fun nearestSocket(cell: BeltCell) = sockets().minByOrNull { it.outside.distance(cell) }
 
     fun sockets(): List<BeltSocket> = buildList {
-        val socketTurns = if (junction) 0 else turns
-        fun socket(side: WorldPortSide, index: Int, local: BeltCell, normal: BeltCell) {
+        val socketTurns = effectiveTurns
+        fun socket(side: WorldPortSide, index: Int, local: BeltCell, normal: BeltCell, flexible: Boolean = false, label: String? = null) {
             add(BeltSocket(
                 WorldPort(id, side, index),
                 center + local.rotated(socketTurns),
                 normal.rotated(socketTurns),
-                junction,
+                flexible,
+                label,
             ))
         }
         if (isCore) {
@@ -122,20 +113,19 @@ internal data class BeltDevice(
                     socket(WorldPortSide.LEFT, side * 7 + column, BeltCell(column - 3, sign * 4), BeltCell(0, sign))
                 }
             }
-        } else if (junction) {
-            val origin = BeltCell(0, 0)
-            socket(WorldPortSide.LEFT, 0, origin, BeltCell(-1, 0))
-            socket(WorldPortSide.LEFT, 1, origin, BeltCell(0, -1))
-            socket(WorldPortSide.RIGHT, 0, origin, BeltCell(1, 0))
-            socket(WorldPortSide.RIGHT, 1, origin, BeltCell(0, 1))
-        } else if (compact) {
-            val origin = BeltCell(0, 0)
-            socket(WorldPortSide.LEFT, 0, origin, BeltCell(0, -1))
-            socket(WorldPortSide.RIGHT, 0, origin, BeltCell(0, 1))
         } else {
-            fun column(index: Int, count: Int) = if (count == 1) 0 else -halfWidth + index * 2 * halfWidth / (count - 1)
-            repeat(inputs) { index -> socket(WorldPortSide.LEFT, index, BeltCell(column(index, inputs), -1), BeltCell(0, -1)) }
-            repeat(outputs) { index -> socket(WorldPortSide.RIGHT, index, BeltCell(column(index, outputs), 1), BeltCell(0, 1)) }
+            val contract = worldModuleContract(checkNotNull(kind))
+            contract.mappedSockets().forEach { mapped ->
+                val value = mapped.socket
+                socket(
+                    mapped.port.side,
+                    mapped.index,
+                    BeltCell(value.x, value.y),
+                    BeltCell(value.outward.dx, value.outward.dy),
+                    value.flexible,
+                    value.label,
+                )
+            }
         }
     }
 }

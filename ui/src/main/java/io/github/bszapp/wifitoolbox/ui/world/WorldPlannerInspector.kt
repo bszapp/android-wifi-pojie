@@ -24,13 +24,9 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -60,20 +56,18 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.github.bszapp.wifitoolbox.contract.world.FlowType
-import io.github.bszapp.wifitoolbox.contract.world.LogicMatch
-import io.github.bszapp.wifitoolbox.contract.world.WorldConfiguration
+import io.github.bszapp.wifitoolbox.contract.world.WorldModule
 import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
 import io.github.bszapp.wifitoolbox.contract.world.WorldBeltFlow
-import io.github.bszapp.wifitoolbox.contract.world.modules.BuiltinContract
-import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
+import io.github.bszapp.wifitoolbox.contract.world.recipes
+import io.github.bszapp.wifitoolbox.ui.world.modules.ModuleEditorSummary
+import io.github.bszapp.wifitoolbox.ui.world.modules.worldModuleUis
 import kotlin.math.roundToInt
 
 private val Ink = Color(0xff334155)
@@ -97,6 +91,7 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
         return
     }
     val device = hit.device ?: return
+    val module = world.modules.singleOrNull { it.id == device.id }
     fun close() {
         editor.sourceIndex = null
         editor.configuring = false
@@ -126,7 +121,7 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
                     if (maxWidth >= 640.dp) {
                         Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             DeviceBlueprint(device, Modifier.weight(5f).fillMaxHeight()) { editor.sourceIndex = it }
-                            DeviceProperties(editor, device, Modifier.weight(4f).fillMaxHeight(), ::close)
+                            DeviceProperties(editor, device, module, Modifier.weight(4f).fillMaxHeight(), ::close)
                         }
                     } else {
                         val previewHeight = minOf(maxWidth, 320.dp)
@@ -137,7 +132,7 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
                             DeviceBlueprint(device, Modifier.fillMaxWidth().height(previewHeight)) {
                                 editor.sourceIndex = it
                             }
-                            DeviceProperties(editor, device, Modifier.fillMaxWidth(), ::close)
+                            DeviceProperties(editor, device, module, Modifier.fillMaxWidth(), ::close)
                         }
                     }
                 }
@@ -277,7 +272,13 @@ private fun DeviceBlueprint(device: BeltDevice, modifier: Modifier, onPort: (Int
 }
 
 @Composable
-private fun DeviceProperties(editor: BeltEditorState, device: BeltDevice, modifier: Modifier, close: () -> Unit) {
+private fun DeviceProperties(
+    editor: BeltEditorState,
+    device: BeltDevice,
+    module: WorldModule?,
+    modifier: Modifier,
+    close: () -> Unit,
+) {
     BoxWithConstraints(modifier.border(1.dp, Outline).background(Color(0xfffafafa)).padding(10.dp)) {
         val compact = maxWidth < 340.dp
         val scroll = if (constraints.hasBoundedHeight) Modifier.verticalScroll(rememberScrollState()) else Modifier
@@ -298,12 +299,6 @@ private fun DeviceProperties(editor: BeltEditorState, device: BeltDevice, modifi
                 InspectorAction("移动", "move", compact = compact) {
                     close()
                     editor.move(device)
-                }
-                if (!device.isCore && device.kind?.let { worldModuleContract(it) !is BuiltinContract } == true) {
-                    InspectorAction("打开模块", "external-link", compact = compact) {
-                    close()
-                    editor.openModule(device)
-                }
                 }
                 InspectorAction("删除", "trash-2", compact = compact, enabled = !device.isCore) {
                     close()
@@ -344,8 +339,17 @@ private fun DeviceProperties(editor: BeltEditorState, device: BeltDevice, modifi
                         }
                     }
                 }
-            } else device.configuration?.let { configuration ->
-                DeviceConfiguration(configuration) { editor.configure(device, it) }
+            } else if (module != null && !module.kind.external) {
+                val ui = worldModuleUis[module.kind]
+                ui?.EditorPresentation(module)?.let { ModuleEditorSummary(it) }
+                val recipes = module.kind.recipes
+                if (recipes.isNotEmpty()) {
+                    InspectorText("配方", size = 14, bold = true)
+                    recipes.forEach { recipe ->
+                        WorldRecipeRow(recipe, active = module.recipe == recipe)
+                    }
+                }
+                ui?.EditorProperties(module) { editor.configure(device, it) }
             }
         }
     }
@@ -441,109 +445,3 @@ private fun SourceChooser(editor: BeltEditorState, index: Int, interfaces: List<
     }
 }
 
-@Composable
-private fun DeviceConfiguration(value: WorldConfiguration, update: (WorldConfiguration) -> Unit) {
-    when (value) {
-        is WorldConfiguration.Filter -> InspectorSection("允许通过的类型") {
-            TypeSelection(value.types) { update(value.copy(types = it)) }
-        }
-        is WorldConfiguration.Valve -> InspectorSection("单向阀需求限额") {
-            var input by remember { mutableStateOf(value.limit?.toString().orEmpty()) }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                InspectorText("每个输入数据流的需求限额", Modifier.weight(1f))
-                BasicTextField(
-                    value = input,
-                    onValueChange = { text ->
-                        val limit = text.toIntOrNull()
-                        if (text.isEmpty() || (limit != null && limit >= 0)) {
-                            input = text
-                            update(value.copy(limit = limit))
-                        }
-                    },
-                    modifier = Modifier.width(92.dp).border(1.dp, Outline, FieldShape).padding(8.dp)
-                        .semantics { contentDescription = "需求限额" },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    textStyle = TextStyle(color = Ink, fontSize = 13.sp, textAlign = TextAlign.End),
-                )
-            }
-            InspectorText("留空表示不限额，填0表示不申请供给", size = 12, color = Muted)
-        }
-        is WorldConfiguration.Generator -> InspectorSection("逻辑发生器") {
-            Row(Modifier.fillMaxWidth().background(Surface, FieldShape).border(1.dp, Line, FieldShape).padding(3.dp)) {
-                LogicMatch.entries.forEach { mode ->
-                    val selected = mode == value.match
-                    val label = when (mode) {
-                        LogicMatch.ANY -> "任意"
-                        LogicMatch.ALL -> "全部"
-                        LogicMatch.EXACT -> "严格"
-                    }
-                    Box(
-                        Modifier.weight(1f).height(30.dp).clip(FieldShape)
-                            .background(if (selected) Color.White else Color.Transparent)
-                            .selectable(selected, role = Role.Tab) { update(value.copy(match = mode)) },
-                        contentAlignment = Alignment.Center,
-                    ) { InspectorText(label, color = if (selected) Ink else Muted, bold = selected) }
-                }
-            }
-            val description = when (value.match) {
-                LogicMatch.ANY -> "输入含任意一种选中类型时输出逻辑流"
-                LogicMatch.ALL -> "输入含全部选中类型时输出逻辑流"
-                LogicMatch.EXACT -> "输入类型与选中类型完全相同时输出逻辑流"
-            }
-            BasicText(description, style = TextStyle(color = Muted, fontSize = 12.sp))
-            TypeSelection(value.types) { update(value.copy(types = it)) }
-        }
-        is WorldConfiguration.Calculator -> InspectorSection("逻辑计算器真值表") {
-            Row(Modifier.fillMaxWidth()) {
-                listOf("输入A", "输入B", "输出C", "输出D").forEach {
-                    InspectorText(it, Modifier.weight(1f), centered = true)
-                }
-            }
-            value.rows.forEachIndexed { index, row ->
-                val a = index / 2
-                val b = index % 2
-                Row(Modifier.fillMaxWidth().background(Surface, FieldShape), verticalAlignment = Alignment.CenterVertically) {
-                    InspectorText(a.toString(), Modifier.weight(1f), centered = true)
-                    InspectorText(b.toString(), Modifier.weight(1f), centered = true)
-                    listOf("C" to row.c, "D" to row.d).forEach { (output, checked) ->
-                        Box(
-                            Modifier.weight(1f).height(40.dp).semantics { contentDescription = "A为$a，B为$b，输出$output" }
-                                .toggleable(checked, role = Role.Checkbox) { next ->
-                                    val rows = value.rows.toMutableList()
-                                    rows[index] = if (output == "C") row.copy(c = next) else row.copy(d = next)
-                                    update(value.copy(rows = rows))
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) { InspectorCheck(checked) }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TypeSelection(types: Set<FlowType>, onChange: (Set<FlowType>) -> Unit) {
-    FlowType.entries.forEach { type ->
-        val checked = type in types
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 40.dp).clip(FieldShape).background(Surface)
-                .toggleable(checked, role = Role.Checkbox) { onChange(if (it) types + type else types - type) }
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            InspectorText(type.label, Modifier.weight(1f))
-            InspectorCheck(checked)
-        }
-    }
-}
-
-@Composable
-private fun InspectorCheck(checked: Boolean) {
-    Box(
-        Modifier.size(18.dp).background(if (checked) Accent else Color.White, FieldShape)
-            .border(1.dp, if (checked) Accent else Outline, FieldShape),
-        contentAlignment = Alignment.Center,
-    ) { if (checked) PlannerIcon("check", 14.dp, Color.White) }
-}

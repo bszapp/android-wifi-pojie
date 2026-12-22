@@ -7,6 +7,7 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerModule
 import io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerOutputPort
 import io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerScanAction
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
+import io.github.bszapp.wifitoolbox.contract.world.ModuleStatus
 import io.github.bszapp.wifitoolbox.service.FlowCommandResult
 import io.github.bszapp.wifitoolbox.service.WorldPublishedFlow
 import io.github.bszapp.wifitoolbox.service.supplyAll
@@ -27,7 +28,13 @@ private class Instance(private val host: WorldModuleHost) : WorldServiceModule {
     private val flow = controllers.flow()
     private var publication: WorldPublishedFlow? = null
 
-    override fun routingState() = contract.inputState(host.flows.inputs(ScannerInputPort.id))
+    override fun routingState() = contract.inputState(host.flows.inputs(ScannerInputPort.id)).let { state ->
+        if (state.recipe != null && publication?.demands?.value?.isNotEmpty() != true) {
+            state.copy(status = ModuleStatus.BLOCKED)
+        } else {
+            state
+        }
+    }
 
     override fun refresh() {
         val inputs = host.flows.inputs(ScannerInputPort.id)

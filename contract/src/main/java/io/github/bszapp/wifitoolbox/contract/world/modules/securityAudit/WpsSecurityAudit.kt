@@ -5,10 +5,10 @@ import io.github.bszapp.wifitoolbox.contract.world.flow.WpsHandshake
 import kotlinx.parcelize.Parcelize
 
 /**
- * # PIN漏洞检测
+ * # PIN安全测试
  *
  * 评估弱 PIN、随机数缺陷（pixie dust）漏洞与本次批量 PIN 尝试的实际结果。
- * PIN记录与弱密码记录归属同一个漏洞检测任务，共用排队与网卡窗口。
+ * PIN记录与弱密码记录归属同一个安全测试任务，共用排队与网卡窗口。
  * 同一网络可创建不同类型的独立记录，各记录分别保存阶段和运行状态。
  *
  * ## 三阶段状态机
@@ -31,12 +31,12 @@ import kotlinx.parcelize.Parcelize
  *
  * - **错误**（结果已知，直接推进游标，不重试不冷却）：走完 M3/M4 却没有 M5，
  *   说明 AP 校验了我们 M4 里的前半段并判了不通过——就是这个 PIN 不对。
- * - **异常**（结果未知，按 [WpsSecurityAuditConfig.retryCount] / [WpsSecurityAuditConfig.cooldownBaseMillis]
- *   重试同一个 PIN 并指数冷却，用尽后假装已试完再推进）：还没走到 M3 就结束的握手，
+ * - **异常**（结果未知，按 [WpsSecurityAuditConfig.cooldownBaseMillis]
+ *   无限重试同一个 PIN 并指数冷却）：还没走到 M3 就结束的握手，
  *   典型是收到 M2 后被 NACK（路由器防护已开启）、未关联、超时、supplicant 拒绝命令、脚本异常。
  *
- * [WpsSecurityAuditConfig.retryCount] 为 6 表示无限重试：防护期内握手一直进不去 M3，
- * 就一直重试同一个 PIN，直到防护解除、握手重新走完 M3/M4，那一次的"错误"才把游标推到下一个。
+ * 防护期内握手一直进不去 M3时会持续重试同一个 PIN，直到防护解除、握手重新走完 M3/M4，
+ * 那一次的"错误"才把游标推到下一个。
  *
  * 脚本会把 NACK 的具体原因（前/后半段不匹配、CONFIG_ERROR）随结果回传，仅用于日志与展示，
  * 不参与游标推进判断。MAC 策略复用 [PskSecurityAuditMacMode]。
@@ -51,8 +51,6 @@ data class WpsSecurityAuditConfig(
     /** 复用弱密码检测的 MAC 策略；WPS 走网卡通道，任何策略都会实际改写本机 MAC。 */
     val macMode: PskSecurityAuditMacMode = PskSecurityAuditMacMode.DEVICE,
     val macChangeThreshold: Int = 1,
-    /** 超时/异常的重试次数；6 表示无限，与弱密码检测一致。 */
-    val retryCount: Int = 6,
     val cooldownBaseMillis: Long = 1000,
     /** 单次尝试最大用时，到点中断本次尝试（不论走到哪一步）并按一次异常处理；范围同弱密码检测。 */
     val attemptTimeoutMillis: Long = 5000,
@@ -61,11 +59,10 @@ data class WpsSecurityAuditConfig(
     val interfaceName: String = "wlan0",
 ) : Parcelable
 
-/** 统一漏洞检测运行行为以弱密码调度配置为来源，PIN保留自身专属状态。 */
+/** 统一安全测试运行行为以弱密码调度配置为来源，PIN保留自身专属状态。 */
 fun WpsSecurityAuditConfig.withSharedAuditBehavior(config: PskSecurityAuditConfig) = copy(
     macMode = config.macMode,
     macChangeThreshold = config.macChangeThreshold,
-    retryCount = config.retryCount,
     cooldownBaseMillis = config.cooldownBaseMillis,
     attemptTimeoutMillis = config.connection.timeoutMillis,
     detailedLogging = config.detailedLogging,

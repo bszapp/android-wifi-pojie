@@ -58,7 +58,7 @@ import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-/** PIN漏洞检测的配置、目标与详情抽屉，与弱密码检测共用同一份历史数据源。 */
+/** PIN安全测试的配置、目标与详情抽屉，与弱密码检测共用同一份历史数据源。 */
 @Composable
 fun WpsAuditSheets(model: PskSecurityAuditUiState) {
     val form by model.wpsForm.collectAsStateWithLifecycle()
@@ -69,9 +69,9 @@ fun WpsAuditSheets(model: PskSecurityAuditUiState) {
     SingleOverlayBottomSheet(show = form.show, title = when (form.page) {
         WpsAuditSheetPage.TARGET -> "PIN检测"
         WpsAuditSheetPage.ACCESS_POINTS -> "选择接入点"
-        WpsAuditSheetPage.CONFIGURATION -> "漏洞检测运行行为"
-        WpsAuditSheetPage.DETAIL -> "PIN漏洞检测详情"
-        WpsAuditSheetPage.RECOVERY -> "未完成的PIN漏洞检测"
+        WpsAuditSheetPage.CONFIGURATION -> "安全测试运行行为"
+        WpsAuditSheetPage.DETAIL -> "PIN安全测试详情"
+        WpsAuditSheetPage.RECOVERY -> "未完成的PIN安全测试"
     }, onDismissRequest = model::dismissWps) {
         Column(Modifier.fillMaxWidth().heightIn(max = maxHeight), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -108,7 +108,7 @@ fun WpsAuditSheets(model: PskSecurityAuditUiState) {
                         if (form.saved) item {
                             Text("此网络已有保存配置，测试成功后保存配置的密码可能随之变化。", style = MiuixTheme.textStyles.body2)
                         }
-                        if (!form.supportsWps) item { Text("此网络未广播 WPS 能力，无法进行PIN漏洞检测。", style = MiuixTheme.textStyles.body2) }
+                        if (!form.supportsWps) item { Text("此网络未广播 WPS 能力，无法进行PIN安全测试。", style = MiuixTheme.textStyles.body2) }
                         form.selectedMac?.let { mac -> item {
                             Card(Modifier.fillMaxWidth()) {
                                 BasicComponent(title = form.ssid.ifEmpty { "隐藏网络" }, summary = "接入点 $mac")

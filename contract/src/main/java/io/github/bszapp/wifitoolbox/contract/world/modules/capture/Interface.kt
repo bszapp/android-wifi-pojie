@@ -8,11 +8,13 @@ import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModuleContract
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePort
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
+import io.github.bszapp.wifitoolbox.contract.world.modules.standardNetworkModuleMap
 
 object CaptureModule : WorldModuleContract {
     override val kind = CaptureKind
     override val recipes = listOf(CaptureRecipe)
     override val ports = listOf(CaptureInputPort)
+    override val map = standardNetworkModuleMap("item_port_liquid_purifier_1", ports)
     override val actions = setOf(
         RecordAction,
         StopRecordingAction,

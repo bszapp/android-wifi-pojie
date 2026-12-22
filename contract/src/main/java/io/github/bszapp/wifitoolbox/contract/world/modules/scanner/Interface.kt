@@ -8,11 +8,13 @@ import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModuleContract
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePort
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
+import io.github.bszapp.wifitoolbox.contract.world.modules.standardNetworkModuleMap
 
 object ScannerModule : WorldModuleContract {
     override val kind = ScannerKind
     override val recipes = listOf(ScannerRecipe)
     override val ports = listOf(ScannerInputPort, ScannerOutputPort)
+    override val map = standardNetworkModuleMap("item_port_winder_1", ports)
     override val actions = setOf(ScannerScanAction)
 }
 

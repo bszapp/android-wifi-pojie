@@ -271,25 +271,12 @@ private fun DictionaryAuditMemberLine(record: AuditRecord.Dictionary, number: In
             style = MiuixTheme.textStyles.footnote1,
             color = MiuixTheme.colorScheme.primary,
         )
-        if (record.config.connectionMethod == PskSecurityAuditConnectionMethod.NETWORK_CARD) {
-            val window = record.window
-            if (window != null) {
-                Row {
-                    Text("网卡", style = MiuixTheme.textStyles.footnote1,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                    Text(window, style = MiuixTheme.textStyles.footnote1,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                }
-            } else {
-                Text("未占用网卡", style = MiuixTheme.textStyles.footnote1,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-            }
-        } else {
-            Text("系统连接", style = MiuixTheme.textStyles.footnote1,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-        }
+        Text(record.window ?: if (record.state == PskSecurityAuditNetworkState.UNSCHEDULED) "无调度" else "排队中",
+            style = MiuixTheme.textStyles.footnote1,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
         val action = when (record.state) {
             PskSecurityAuditNetworkState.CONNECTING -> record.stage?.label() ?: "正在连接路由器"
+            PskSecurityAuditNetworkState.UNSCHEDULED -> "没有符合能力和运行设置的managed控制流"
             PskSecurityAuditNetworkState.QUEUED -> "等待调度"
             PskSecurityAuditNetworkState.COOLDOWN -> "等待第${record.retryCount}次重试"
             else -> record.message
@@ -341,10 +328,9 @@ private fun WpsAuditInline(
             ) {
                 Text("PIN检测", style = MiuixTheme.textStyles.footnote1,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                record.window?.let { window ->
-                    Text(window, style = MiuixTheme.textStyles.footnote1,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                }
+                Text(record.window ?: if (record.state == PskSecurityAuditNetworkState.UNSCHEDULED) "无调度" else "排队中",
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                 Text(
                     record.stateLabel(),
                     style = MiuixTheme.textStyles.footnote1,
@@ -406,6 +392,12 @@ private fun WpsAuditInline(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 when {
+                    record.state == PskSecurityAuditNetworkState.UNSCHEDULED -> Text(
+                        "没有支持WPS且已启用的managed控制流",
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        maxLines = 1,
+                    )
                     record.state == PskSecurityAuditNetworkState.QUEUED -> Text(
                         "等待连接",
                         style = MiuixTheme.textStyles.footnote1,

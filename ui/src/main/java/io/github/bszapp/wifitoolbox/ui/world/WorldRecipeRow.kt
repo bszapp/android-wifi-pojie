@@ -3,12 +3,14 @@ package io.github.bszapp.wifitoolbox.ui.world
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
@@ -33,12 +35,12 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
-internal fun WorldRecipeRow(recipe: WorldRecipe) {
+internal fun WorldRecipeRow(recipe: WorldRecipe, active: Boolean = false) {
     val colors = MiuixTheme.colorScheme
-    val frame = RoundedCornerShape(12.dp)
+    val frame = RoundedCornerShape(8.dp)
     Box(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}
-        .background(colors.surface, frame)
-        .border(1.dp, colors.dividerLine, frame)) {
+        .background(if (active) colors.primary.copy(alpha = .12f) else colors.surface, frame)
+        .border(if (active) 2.dp else 1.dp, if (active) colors.primary else colors.dividerLine, frame)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp)) {
             val mode = when (recipe.interfaceMode) {
@@ -60,6 +62,7 @@ internal fun WorldRecipeRow(recipe: WorldRecipe) {
                         emptyLabel = "无输入",
                         quantity = requirement.quantityLabel(),
                         mode = mode.takeIf { index == 0 },
+                        port = requirement.inputPort?.uppercase(),
                     )
                 }
             }
@@ -73,7 +76,9 @@ internal fun WorldRecipeRow(recipe: WorldRecipe) {
                         Icon(Icons.Rounded.Add, "加", Modifier.padding(top = 15.dp).size(16.dp),
                             tint = colors.onSurfaceVariantSummary)
                     }
-                    RecipeSlot(output, Modifier.weight(1f), emptyLabel = "无输出")
+                    RecipeSlot(output, Modifier.weight(1f), emptyLabel = "无输出",
+                        port = recipe.outputPorts.getOrNull(index)?.uppercase(),
+                        mode = if (recipe.outputPorts.isNotEmpty()) "真值表" else null)
                 }
             }
         }
@@ -87,7 +92,7 @@ private fun WorldFlowRequirement.quantityLabel(): String = when {
 }
 
 @Composable
-private fun RecipeSlot(type: FlowType?, modifier: Modifier, emptyLabel: String, quantity: String? = null, mode: String? = null) {
+private fun RecipeSlot(type: FlowType?, modifier: Modifier, emptyLabel: String, quantity: String? = null, mode: String? = null, port: String? = null) {
     val colors = MiuixTheme.colorScheme
     val shape = RoundedCornerShape(8.dp)
     val icon = when (type) {
@@ -99,7 +104,8 @@ private fun RecipeSlot(type: FlowType?, modifier: Modifier, emptyLabel: String, 
         null -> Icons.Rounded.Remove
     }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Box(Modifier.size(46.dp).background(colors.secondaryVariant, shape)
+        if (port != null) Text(port, style = MiuixTheme.textStyles.subtitle)
+        Box(Modifier.widthIn(max = 46.dp).fillMaxWidth().aspectRatio(1f).background(colors.secondaryVariant, shape)
             .border(1.dp, colors.dividerLine, shape), contentAlignment = Alignment.Center) {
             Icon(icon, null, Modifier.size(24.dp), tint = if (type == null) colors.onSurfaceVariantSummary else colors.onSurface)
             if (type != null && quantity != null) {

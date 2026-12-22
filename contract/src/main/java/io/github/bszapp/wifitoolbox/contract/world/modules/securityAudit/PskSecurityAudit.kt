@@ -9,12 +9,12 @@ import kotlinx.parcelize.Parcelize
 /**
  * # 在线弱密码检测
  *
- * 通用任务管理器中同时只有一个漏洞检测任务，包含弱密码与PIN记录。一次提交可在它内部创建多个测试记录，
+ * 通用任务管理器中同时只有一个安全测试任务，包含弱密码与PIN记录。一次提交可在它内部创建多个测试记录，
  * 即使目标 SSID 相同，各记录也有自己的记录 ID 和运行状态；日志归属同一个顶层任务。
  * Service 使用弱密码检测专用系统/网卡执行器，按最久未尝试优先调度，默认单线程串行执行；
  * 网卡方式只使用 [PskSecurityAuditConfig.selectedInterfaces] 选中的可用网卡并行执行，
  * 每个窗口一次只跑一个密码，内部测试做完一次尝试即回到队尾重新排号。
- * 超时/拒绝接入按配置重试及指数冷却。6 表示无限重试，0 表示不重试。
+ * 超时、拒绝接入或执行异常按指数冷却无限重试，直到得到确定结果或用户停止。
  * 队列为空时调度器与顶层任务一同结束；之后再次提交才创建新的顶层任务 ID。
  *
  * 字典内容通过 FD 流传输，不进入 Binder Parcelable。顶层任务通过通用任务 ID 停止，
@@ -49,7 +49,6 @@ data class PskSecurityAuditConfig(
         timeoutMillis = 5000,
         failureFlags = ManagedConnectionFailureConditions(false, ManagedHandshakeAttemptsCondition(1), null),
     ),
-    val retryCount: Int = 6,
     val cooldownBaseMillis: Long = 1000,
     val handshakeTimeoutMillis: Long = 1500,
     val maxHandshakeAttempts: Int = 1,
@@ -82,5 +81,5 @@ data class PskSecurityAuditTaskInput(
     val network: PskSecurityAuditNetworkInput,
 ) : Parcelable
 
-enum class PskSecurityAuditNetworkState { QUEUED, CONNECTING, COOLDOWN, SUCCEEDED, EXHAUSTED, STOPPED, ERROR }
+enum class PskSecurityAuditNetworkState { UNSCHEDULED, QUEUED, CONNECTING, COOLDOWN, SUCCEEDED, EXHAUSTED, STOPPED }
 

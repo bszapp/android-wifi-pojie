@@ -84,8 +84,8 @@ fun PskSecurityAuditSheets(model: PskSecurityAuditUiState) {
     val maxHeight = LocalConfiguration.current.screenHeightDp.dp * .8f
     SingleOverlayBottomSheet(
         show = form.show, title = when (form.page) {
-            PskSecurityAuditSheetPage.TYPE -> "创建漏洞检测任务"
-            PskSecurityAuditSheetPage.CONFIGURATION -> "漏洞检测运行行为"
+            PskSecurityAuditSheetPage.TYPE -> "创建安全测试任务"
+            PskSecurityAuditSheetPage.CONFIGURATION -> "安全测试运行行为"
             PskSecurityAuditSheetPage.DICTIONARIES -> "选择字典"
             PskSecurityAuditSheetPage.DETAIL -> "弱密码检测详情"
             PskSecurityAuditSheetPage.SAVED -> "已保存的网络"
@@ -393,28 +393,15 @@ internal fun UnifiedAuditConfiguration(
             style = MiuixTheme.textStyles.subtitle,
             color = MiuixTheme.colorScheme.primary
         )
-        AuditDisclosure("异常重试", "超时或拒绝接入时重试，达到上限后尝试下一个密码。冷却时间逐次翻倍。")
+        AuditDisclosure("异常重试", "超时、拒绝接入或执行异常时无限重试当前候选，冷却时间逐次翻倍。")
         AuditSlider(
-            "重试次数",
-            config.retryCount.toLong(),
-            0,
-            6,
-            1,
-            "次",
-            valueText = if (config.retryCount == 6) "无限" else null
-        ) {
-            onChange(config.copy(retryCount = it.toInt()))
-        }
-        AnimatedVisibility(config.retryCount != 0) {
-            AuditSlider(
-                "冷却翻倍基数", config.cooldownBaseMillis, 0, 8000, 500, "ms",
-                valueText = if (config.cooldownBaseMillis == 0L) "不冷却" else null
-            ) { onChange(config.copy(cooldownBaseMillis = it)) }
-        }
+            "冷却翻倍基数", config.cooldownBaseMillis, 0, 8000, 500, "ms",
+            valueText = if (config.cooldownBaseMillis == 0L) "不冷却" else null
+        ) { onChange(config.copy(cooldownBaseMillis = it)) }
         Text("单次尝试", style = MiuixTheme.textStyles.subtitle,
             color = MiuixTheme.colorScheme.primary)
         AuditDisclosure("最大尝试时间", "弱密码连接和PIN握手达到时间上限后，统一按异常重试规则处理。")
-        AuditSlider("最大尝试时间", connection.timeoutMillis, 1000L, 10000L, 500L, "ms") {
+        AuditSlider("最大尝试时间", connection.timeoutMillis, 1000L, 15000L, 500L, "ms") {
             onChange(config.copy(connection = connection.copy(timeoutMillis = it)))
         }
         Text("弱密码失败标志", style = MiuixTheme.textStyles.subtitle,
@@ -650,7 +637,7 @@ fun PskSecurityAuditTaskSheet(
     val running = task?.snapshot?.state == TaskExecutionState.RUNNING
     val safeBottom = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()
     SingleOverlayBottomSheet(
-        show = show, title = "漏洞检测",
+        show = show, title = "安全测试",
         onDismissRequest = { show = false }, onDismissFinished = onDismiss
     ) {
         Column(
@@ -776,7 +763,7 @@ private fun AuditLogAction(
 
 private fun copyAuditLogs(context: Context, text: String) {
     (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-        .setPrimaryClip(ClipData.newPlainText("漏洞检测日志", text))
+        .setPrimaryClip(ClipData.newPlainText("安全测试日志", text))
     Toast.makeText(context, "已复制当前可见日志", Toast.LENGTH_SHORT).show()
 }
 
@@ -844,7 +831,7 @@ fun PskSecurityAuditHistoryContent(
         topBar = {
             BlurredBar(backdrop) {
                 TopAppBar(
-                    title = "漏洞检测历史",
+                    title = "安全测试历史",
                     color = if (backdrop != null) Color.Transparent else MiuixTheme.colorScheme.surface,
                     navigationIcon = {
                         IconButton(onClick = { navigator.pop() }) {
@@ -876,7 +863,7 @@ fun PskSecurityAuditHistoryContent(
                 ),
                 verticalArrangement = Arrangement.spacedBy(8.dp), overscrollEffect = null
             ) {
-                if (sorted.isEmpty()) item { Text("暂无漏洞检测历史") }
+                if (sorted.isEmpty()) item { Text("暂无安全测试历史") }
                 items(
                     sorted,
                     key = { if (it is AuditHistoryRecord.Dictionary) "dictionary-${it.ssid}" else "wps-${it.id}" }) { record ->
@@ -936,13 +923,13 @@ internal fun auditCooldownRemainingLabel(nextAttemptAt: Long?): String {
 
 internal fun PskSecurityAuditNetworkState.label(kind: AuditRecordKind = AuditRecordKind.DICTIONARY) =
     when (this) {
+        PskSecurityAuditNetworkState.UNSCHEDULED -> "无调度"
         PskSecurityAuditNetworkState.QUEUED -> "排队中"
         PskSecurityAuditNetworkState.CONNECTING -> if (kind == AuditRecordKind.WPS) "握手中" else "测试中"
         PskSecurityAuditNetworkState.COOLDOWN -> "冷却中"
         PskSecurityAuditNetworkState.SUCCEEDED -> if (kind == AuditRecordKind.WPS) "取得密码" else "发现弱密码"
         PskSecurityAuditNetworkState.EXHAUSTED -> if (kind == AuditRecordKind.WPS) "已结束" else "字典已耗尽"
         PskSecurityAuditNetworkState.STOPPED -> "已停止"
-        PskSecurityAuditNetworkState.ERROR -> "执行异常"
     }
 
 internal fun wpsPhaseLabel(phase: WpsSecurityAuditPhase) = when (phase) {

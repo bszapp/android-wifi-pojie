@@ -8,18 +8,11 @@ import io.github.bszapp.wifitoolbox.contract.world.WorldPhysicalEndpoint
 import io.github.bszapp.wifitoolbox.contract.world.WorldBelt
 import io.github.bszapp.wifitoolbox.contract.world.WorldPort
 import io.github.bszapp.wifitoolbox.contract.world.WorldPortSide
-import io.github.bszapp.wifitoolbox.contract.world.modules.leftPorts
-import io.github.bszapp.wifitoolbox.contract.world.modules.FilterModule
-import io.github.bszapp.wifitoolbox.contract.world.modules.OneWayValveModule
+import io.github.bszapp.wifitoolbox.contract.world.modules.mappedSockets
 import io.github.bszapp.wifitoolbox.contract.world.modules.outputPorts
 import io.github.bszapp.wifitoolbox.contract.world.modules.physicalPortIndex
 import io.github.bszapp.wifitoolbox.contract.world.modules.physicalPortIndices
-import io.github.bszapp.wifitoolbox.contract.world.modules.physicalPortMultiplier
-import io.github.bszapp.wifitoolbox.contract.world.modules.rightPorts
-import io.github.bszapp.wifitoolbox.contract.world.modules.isLogisticsJunction
-import io.github.bszapp.wifitoolbox.contract.world.modules.worldInternalPortGroups
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
-import kotlin.math.max
 
 internal data class WorldSocketGeometry(
     val port: WorldPort,
@@ -38,37 +31,21 @@ internal operator fun WorldCell.plus(other: WorldCell) = WorldCell(x + other.x, 
 
 internal fun worldModuleSockets(module: WorldModule): List<WorldSocketGeometry> {
     val contract = worldModuleContract(module.kind)
-    val multiplier = contract.physicalPortMultiplier()
-    val inputs = contract.leftPorts.size * multiplier
-    val outputs = contract.rightPorts.size * multiplier
-    val junction = contract.isLogisticsJunction()
-    val compact = contract == FilterModule || contract == OneWayValveModule
-    val turns = if (junction) 0 else module.turns
-    val halfWidth = if (junction || compact) 0 else max(1, max(inputs, outputs) / 2)
+    val turns = if (contract.map.fixedRotation) 0 else module.turns
     val center = WorldCell(module.x, module.y)
     fun socket(side: WorldPortSide, index: Int, local: WorldCell, normal: WorldCell) = WorldSocketGeometry(
         WorldPort(module.id, side, index),
         center + local.rotated(turns),
         normal.rotated(turns),
     )
-    if (junction) return listOf(
-        socket(WorldPortSide.LEFT, 0, WorldCell(0, 0), WorldCell(-1, 0)),
-        socket(WorldPortSide.LEFT, 1, WorldCell(0, 0), WorldCell(0, -1)),
-        socket(WorldPortSide.RIGHT, 0, WorldCell(0, 0), WorldCell(1, 0)),
-        socket(WorldPortSide.RIGHT, 1, WorldCell(0, 0), WorldCell(0, 1)),
-    )
-    if (compact) return listOf(
-        socket(WorldPortSide.LEFT, 0, WorldCell(0, 0), WorldCell(0, -1)),
-        socket(WorldPortSide.RIGHT, 0, WorldCell(0, 0), WorldCell(0, 1)),
-    )
-    fun column(index: Int, count: Int) = if (count == 1) 0 else -halfWidth + index * 2 * halfWidth / (count - 1)
-    return buildList {
-        repeat(inputs) { index ->
-            add(socket(WorldPortSide.LEFT, index, WorldCell(column(index, inputs), -1), WorldCell(0, -1)))
-        }
-        repeat(outputs) { index ->
-            add(socket(WorldPortSide.RIGHT, index, WorldCell(column(index, outputs), 1), WorldCell(0, 1)))
-        }
+    return contract.mappedSockets().map { mapped ->
+        val value = mapped.socket
+        socket(
+            mapped.port.side,
+            mapped.index,
+            WorldCell(value.x, value.y),
+            WorldCell(value.outward.dx, value.outward.dy),
+        )
     }
 }
 
@@ -94,11 +71,8 @@ internal class WorldTopology(
     private val ports = modules.mapValues { (id, module) ->
         val contract = worldModuleContract(module.kind)
         buildMap {
-            contract.leftPorts.forEachIndexed { index, port ->
-                put(port.id, WorldPort(id, port.side, contract.physicalPortIndex(index)))
-            }
-            contract.rightPorts.forEachIndexed { index, port ->
-                put(port.id, WorldPort(id, port.side, contract.physicalPortIndex(index)))
+            contract.ports.forEach { port ->
+                put(port.id, WorldPort(id, port.side, contract.physicalPortIndex(port.id)))
             }
         }
     }
@@ -126,9 +100,7 @@ internal class WorldTopology(
         val contract = worldModuleContract(module.kind)
         if (contract.outputPorts.isEmpty()) return true
         val outputs = contract.outputPorts.flatMapTo(hashSetOf()) { output ->
-            val sidePorts = if (output.side == WorldPortSide.LEFT) contract.leftPorts else contract.rightPorts
-            val logicalIndex = sidePorts.indexOfFirst { it.id == output.id }
-            contract.physicalPortIndices(logicalIndex).map { index ->
+            contract.physicalPortIndices(output.id).map { index ->
                 WorldPort(moduleId, output.side, index)
             }
         }
@@ -141,8 +113,8 @@ internal class WorldTopology(
 
     private fun buildPhysicalConnections(): Map<String, WorldPhysicalConnection> {
         val sockets = modules.values.filterNot { it.coreOwned }.flatMap(::worldModuleSockets)
-        val logisticsModules = modules.values.filter {
-            worldModuleContract(it.kind).isLogisticsJunction()
+        val directSocketModules = modules.values.filter {
+            worldModuleContract(it.kind).map.directSocketConnection
         }.mapTo(hashSetOf(), WorldModule::id)
         val result = linkedMapOf<String, WorldPhysicalConnection>()
 
@@ -162,7 +134,7 @@ internal class WorldTopology(
             for (secondIndex in index + 1 until sockets.size) {
                 val second = sockets[secondIndex]
                 if (first.port.moduleId == second.port.moduleId) continue
-                if (first.port.moduleId !in logisticsModules && second.port.moduleId !in logisticsModules) continue
+                if (first.port.moduleId !in directSocketModules && second.port.moduleId !in directSocketModules) continue
                 if (first.cell + first.outward == second.cell && second.cell + second.outward == first.cell) {
                     connect(WorldPhysicalEndpoint.Port(first.port), WorldPhysicalEndpoint.Port(second.port))
                 }
@@ -190,10 +162,15 @@ internal class WorldTopology(
                 val (coreCell, outward) = worldCoreSocket(corePlacement, slot)
                 val outside = coreCell + outward
                 if (outside == cell && belt.type.connects(-outward.x, -outward.y)) {
-                    val output = worldModuleContract(module.kind).rightPorts
+                    val contract = worldModuleContract(module.kind)
+                    val output = contract.outputPorts
                     if (output.isNotEmpty()) connect(
                         WorldPhysicalEndpoint.Belt(cell),
-                        WorldPhysicalEndpoint.Port(WorldPort(moduleId, WorldPortSide.RIGHT, 0)),
+                        WorldPhysicalEndpoint.Port(WorldPort(
+                            moduleId,
+                            output.first().side,
+                            contract.physicalPortIndex(output.first().id),
+                        )),
                     )
                 }
             }
@@ -228,15 +205,9 @@ internal class WorldTopology(
 
         for ((id, module) in modules) {
             val contract = worldModuleContract(module.kind)
-            contract.leftPorts.indices.forEach { logicalIndex ->
-                val endpoints = contract.physicalPortIndices(logicalIndex).map { index ->
-                    WorldPhysicalEndpoint.Port(WorldPort(id, WorldPortSide.LEFT, index))
-                }
-                endpoints.drop(1).forEach { link(endpoints.first(), it) }
-            }
-            contract.rightPorts.indices.forEach { logicalIndex ->
-                val endpoints = contract.physicalPortIndices(logicalIndex).map { index ->
-                    WorldPhysicalEndpoint.Port(WorldPort(id, WorldPortSide.RIGHT, index))
+            contract.ports.forEach { port ->
+                val endpoints = contract.physicalPortIndices(port.id).map { index ->
+                    WorldPhysicalEndpoint.Port(WorldPort(id, port.side, index))
                 }
                 endpoints.drop(1).forEach { link(endpoints.first(), it) }
             }
@@ -244,7 +215,7 @@ internal class WorldTopology(
 
         for ((id, module) in modules) {
             val contract = worldModuleContract(module.kind)
-            for (group in worldInternalPortGroups(contract)) {
+            for (group in contract.map.internalPortGroups) {
                 val endpoints = group.map { WorldPhysicalEndpoint.Port(port(id, it)) }
                 val first = endpoints.firstOrNull() ?: continue
                 endpoints.drop(1).forEach { link(first, it) }

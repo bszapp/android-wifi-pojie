@@ -37,6 +37,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
 import io.github.bszapp.wifitoolbox.contract.world.modules.*
+import io.github.bszapp.wifitoolbox.contract.world.modules.logicGenerator.LogicGeneratorModule
+import io.github.bszapp.wifitoolbox.contract.world.modules.logicCalculator.LogicCalculatorModule
 import kotlin.math.roundToInt
 
 private val ink = Color(0xff334155)
@@ -100,6 +102,8 @@ internal fun WorldPlannerWorkbench(
         LaunchedEffect(compact) { editor.palette = !compact }
         val open = editor.palette
         val panelWidth = minOf(375.dp, maxWidth - 68.dp)
+        var showDeviceNames by rememberSaveable { mutableStateOf(true) }
+        var showDeviceIcons by rememberSaveable { mutableStateOf(false) }
         Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().height(48.dp).background(Color.White).padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -120,17 +124,21 @@ internal fun WorldPlannerWorkbench(
                 if (!compact && open) LeftDock(
                     editor, panel, panelWidth, placementGroup, { placementGroup = it },
                     { showShortcutSettings = true }, {},
+                    showDeviceNames, { showDeviceNames = !showDeviceNames },
+                    showDeviceIcons, { showDeviceIcons = !showDeviceIcons },
                 )
                 Box(Modifier.weight(1f).fillMaxHeight()) {
                     WorldBeltCanvas(
                         editor, world, !busy && !editor.configuring && editor.candidates.isEmpty() &&
                             !(compact && open) && !showShortcutSettings,
-                        shortcutStore.bindings, numericKinds,
+                        shortcutStore.bindings, numericKinds, showDeviceNames, showDeviceIcons,
                     )
                     CanvasTools(editor, !open)
                     if (compact && open) LeftDock(
                         editor, panel, panelWidth, placementGroup, { placementGroup = it },
                         { showShortcutSettings = true }, { editor.palette = false },
+                        showDeviceNames, { showDeviceNames = !showDeviceNames },
+                        showDeviceIcons, { showDeviceIcons = !showDeviceIcons },
                     )
                 }
             }
@@ -204,6 +212,10 @@ private fun LeftDock(
     selectPlacementGroup: (PlacementGroup) -> Unit,
     openShortcuts: () -> Unit,
     finish: () -> Unit,
+    showDeviceNames: Boolean,
+    toggleDeviceNames: () -> Unit,
+    showDeviceIcons: Boolean,
+    toggleDeviceIcons: () -> Unit,
 ) {
     Column(Modifier.width(width).fillMaxHeight().background(Color.White).pointerInput(Unit) { detectTapGestures {} }
         .padding(horizontal = 10.dp)) {
@@ -268,6 +280,12 @@ private fun LeftDock(
                         PaletteButton(Modifier.fillMaxWidth(), "再次点击打开属性", "settings",
                             selected = editor.openInspectorOnSecondClick) {
                             editor.openInspectorOnSecondClick = !editor.openInspectorOnSecondClick
+                        }
+                        PaletteButton(Modifier.fillMaxWidth(), "显示设备名称", "settings", selected = showDeviceNames) {
+                            toggleDeviceNames()
+                        }
+                        PaletteButton(Modifier.fillMaxWidth(), "显示设备头像", "settings", selected = showDeviceIcons) {
+                            toggleDeviceIcons()
                         }
                         PaletteButton(Modifier.fillMaxWidth(), "快捷键", "settings") { openShortcuts() }
                     }

@@ -35,8 +35,12 @@ import io.github.bszapp.wifitoolbox.contract.world.flow.WorldNetwork
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldScan
 import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import top.yukonga.miuix.kmp.basic.BasicComponent
+import io.github.bszapp.wifitoolbox.ui.model.WifiDeviceRiskCatalog
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiListContent
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiListPageActions
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiListPageState
@@ -87,6 +91,7 @@ internal fun WorldAuditPanel(
     var scan by remember { mutableStateOf<WorldScan?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var scanRequested by remember { mutableStateOf(false) }
+    var riskCatalog by remember { mutableStateOf<WifiDeviceRiskCatalog?>(null) }
     val taskState by taskController.state.collectAsStateWithLifecycle()
     val auditBatch by model.batch.collectAsStateWithLifecycle()
     val auditTasks by model.auditTasks.collectAsStateWithLifecycle()
@@ -111,12 +116,33 @@ internal fun WorldAuditPanel(
     }
     LaunchedEffect(active, module.id, inputs) {
         if (!active) return@LaunchedEffect
-        while (true) {
+        controller.moduleChanges
+            .filter { it.moduleId == module.id }
+            .map { Unit }
+            .onStart { emit(Unit) }
+            .conflate()
+            .collect {
             try { readState() }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Exception) { error = failure.message ?: "读取漏洞检测状态失败" }
-            delay(850)
+            catch (failure: Exception) { error = failure.message ?: "读取安全测试状态失败" }
         }
+    }
+
+    val scannedNetworks = scan?.results.orEmpty()
+    val assets = LocalContext.current.assets
+    LaunchedEffect(assets, scannedNetworks.isNotEmpty()) {
+        if (scannedNetworks.isNotEmpty() && riskCatalog == null) {
+            riskCatalog = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                WifiDeviceRiskCatalog(assets)
+            }
+        }
+    }
+    val assessments = remember(riskCatalog, scannedNetworks) {
+        riskCatalog?.let { catalog ->
+            scannedNetworks.associate { network ->
+                network.bssid.lowercase() to catalog.assess(network.asScanResult())
+            }
+        }.orEmpty()
     }
 
     fun refresh() = commands.runScan {
@@ -170,6 +196,7 @@ internal fun WorldAuditPanel(
             state = WifiListPageState(
                 wifiState = WifiState.Underlying(UnderlyingScanData(scanResults.value,
                     scanRequested || scan?.scanning == true, null)),
+                deviceAssessments = assessments,
                 savedWifiList = savedNetworks.value,
                 extension = securityAuditWifiListExtension(model, auditTasks, history),
             ),

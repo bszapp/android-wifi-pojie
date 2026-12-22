@@ -20,7 +20,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
-import io.github.bszapp.wifitoolbox.contract.world.modules.*
+import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 
 @Composable
 internal fun rememberPlannerImage(path: String): ImageBitmap {
@@ -32,22 +32,8 @@ internal fun rememberPlannerImage(path: String): ImageBitmap {
     }
 }
 
-// 蓝图本体、设备头像与放置列表沿用原仓库的同名资源。
-private val deviceSprites = listOf(
-    "item_port_storager_1", "item_port_furnance_1", "item_port_dismantler_1", "item_port_winder_1",
-    "item_port_mix_pool_1", "item_port_tools_asm_mc_1", "item_port_liquid_purifier_1",
-)
-
-internal fun plannerSprite(kind: ModuleKind?): String = when (kind) {
-    null -> "item_port_sp_hub_1"
-    JunctionModule.kind -> "item_log_splitter"
-    LogisticsBridgeModule.kind -> "item_log_connector"
-    FilterModule.kind, OneWayValveModule.kind -> "item_log_admission"
-    ControlValveModule.kind -> "item_port_cmpt_mc_1"
-    LogicGeneratorModule.kind -> "item_port_magic_spawner_1"
-    LogicCalculatorModule.kind -> "item_port_magic_balancer_1"
-    else -> deviceSprites[worldModuleKinds.indexOf(kind).mod(deviceSprites.size)]
-}
+internal fun plannerSprite(kind: ModuleKind?): String =
+    kind?.let { worldModuleContract(it).map.sprite } ?: "item_port_sp_hub_1"
 
 // WorkbenchIcon所使用的Lucide、MDI与Material Symbols路径。许可随资源提供。
 private val iconPaths = mapOf(

@@ -6,7 +6,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.parcelize.Parcelize
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
-import io.github.bszapp.wifitoolbox.contract.world.modules.worldInternalPortGroups
 import io.github.bszapp.wifitoolbox.contract.world.modules.leftPorts
 import io.github.bszapp.wifitoolbox.contract.world.modules.physicalPortIndex
 import io.github.bszapp.wifitoolbox.contract.world.modules.physicalPortIndices
@@ -192,30 +191,24 @@ data class WorldSnapshot(
         modules.forEach { module ->
             val contract = worldModuleContract(module.kind)
             val portsById = buildMap {
-                contract.leftPorts.forEachIndexed { index, port ->
+                contract.leftPorts.forEach { port ->
                     put(port.id, WorldPhysicalEndpoint.Port(WorldPort(
-                        module.id, WorldPortSide.LEFT, contract.physicalPortIndex(index),
+                        module.id, port.side, contract.physicalPortIndex(port.id),
                     )))
                 }
-                contract.rightPorts.forEachIndexed { index, port ->
+                contract.rightPorts.forEach { port ->
                     put(port.id, WorldPhysicalEndpoint.Port(WorldPort(
-                        module.id, WorldPortSide.RIGHT, contract.physicalPortIndex(index),
+                        module.id, port.side, contract.physicalPortIndex(port.id),
                     )))
                 }
             }
-            contract.leftPorts.indices.forEach { logicalIndex ->
-                val endpoints = contract.physicalPortIndices(logicalIndex).map { index ->
-                    WorldPhysicalEndpoint.Port(WorldPort(module.id, WorldPortSide.LEFT, index))
+            contract.ports.forEach { port ->
+                val endpoints = contract.physicalPortIndices(port.id).map { index ->
+                    WorldPhysicalEndpoint.Port(WorldPort(module.id, port.side, index))
                 }
                 endpoints.drop(1).forEach { link(endpoints.first(), it) }
             }
-            contract.rightPorts.indices.forEach { logicalIndex ->
-                val endpoints = contract.physicalPortIndices(logicalIndex).map { index ->
-                    WorldPhysicalEndpoint.Port(WorldPort(module.id, WorldPortSide.RIGHT, index))
-                }
-                endpoints.drop(1).forEach { link(endpoints.first(), it) }
-            }
-            for (group in worldInternalPortGroups(contract)) {
+            for (group in contract.map.internalPortGroups) {
                 val endpoints = group.mapNotNull(portsById::get)
                 endpoints.firstOrNull()?.let { first -> endpoints.drop(1).forEach { link(first, it) } }
             }

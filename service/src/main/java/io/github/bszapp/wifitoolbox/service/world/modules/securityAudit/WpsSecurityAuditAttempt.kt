@@ -52,6 +52,22 @@ internal class WpsSecurityAuditAttempt(
     fun ensureRunning() { if (stopped) throw InterruptedException("PIN记录已收到停止请求") }
     fun finishStopped() { stopEntry(entry, context) }
 
+    fun refreshSchedulingState(hasInput: Boolean, now: Long): Boolean {
+        if (!active || entry.record.state == PskSecurityAuditNetworkState.CONNECTING) return false
+        val state = when {
+            entry.readyAt > now -> PskSecurityAuditNetworkState.COOLDOWN
+            hasInput -> PskSecurityAuditNetworkState.QUEUED
+            else -> PskSecurityAuditNetworkState.UNSCHEDULED
+        }
+        if (entry.record.state == state) return false
+        entry.record = entry.record.copy(
+            state = state,
+            message = if (state == PskSecurityAuditNetworkState.UNSCHEDULED) "无调度" else entry.record.message,
+            updatedAt = System.currentTimeMillis(),
+        )
+        return true
+    }
+
     fun runAttempt(input: ManagedAuditInput, managed: ManagedAuditController, child: TaskContext) {
         val attempts = entry.record.attempts
         val session = PinSession(
@@ -68,18 +84,16 @@ internal class WpsSecurityAuditAttempt(
             attempt(entry, child, session)
         } catch (_: NetworkStoppedException) {
             stopEntry(entry, child)
-        } catch (_: InterruptedException) {
+        } catch (error: InterruptedException) {
             Thread.interrupted()
             if (stopped) stopEntry(entry, child)
+            else if (!error.message.isNullOrBlank()) {
+                retryException(entry, child, input, error.message ?: error.javaClass.name)
+            }
             else entry.record = entry.record.copy(state = PskSecurityAuditNetworkState.QUEUED,
                 attempts = attempts, nextAttemptAt = null, message = "排队中")
         } catch (error: Exception) {
-            entry.record = entry.record.copy(state = PskSecurityAuditNetworkState.ERROR,
-                nextAttemptAt = null, message = "PIN执行异常：${error.message ?: error.javaClass.name}")
-            val pin = entry.record.attemptPin ?: entry.pendingPin.orEmpty()
-            child.logAuditResult("${input.logSource}:PIN(${logValue(entry.record.ssid)},${logValue(pin)}):" +
-                "异常(${logValue(error.message ?: error.javaClass.name)})")
-            throw error
+            retryException(entry, child, input, error.message ?: error.javaClass.name)
         } finally {
             if (stopped && entry.record.active) stopEntry(entry, child)
             entry.record = entry.record.copy(window = null, handshakeProgress = null, attemptPin = null,
@@ -122,8 +136,9 @@ internal class WpsSecurityAuditAttempt(
         entry.lastAttemptAt = started
         val localMac = selectMac(entry, selectedConfig)
         val targetMac = resolveMac(entry) ?: run {
-            entry.record = entry.record.copy(state = PskSecurityAuditNetworkState.ERROR, nextAttemptAt = null,
-                updatedAt = System.currentTimeMillis(), message = "当前扫描结果没有同名且带 WPS 广播的接入点")
+            val reason = "当前扫描结果没有同名且带WPS广播的接入点"
+            context.logAuditResult("${session.input.logSource}:PIN(${logValue(entry.record.ssid)},${logValue(pin)}):异常($reason)")
+            retryOrAdvance(entry, selectedConfig, reason)
             publish(context)
             return
         }
@@ -149,10 +164,6 @@ internal class WpsSecurityAuditAttempt(
             throw stop
         } catch (error: Exception) {
             if (stopped) throw InterruptedException("PIN记录已收到停止请求")
-            entry.record = entry.record.copy(state = PskSecurityAuditNetworkState.ERROR, nextAttemptAt = null, handshakeProgress = null, attemptPin = null,
-                updatedAt = System.currentTimeMillis(), message = "WPS 会话异常：${error.message ?: error.javaClass.name}")
-            publish(context)
-            // 无法取得完整且已清理的本轮结果，会话不能继续交给后续网络。
             throw ConnectionCleanupException(error)
         }
         val result = managedAttempt.result
@@ -202,14 +213,14 @@ internal class WpsSecurityAuditAttempt(
                 context.log("[${entry.record.ssid}] 前四位已确定：${pin.take(4)}")
             }
             // 单次用时上限：不管掐在哪一步，这次都只算没跑完，按一次异常走重试与冷却。
-            result.timedOut -> retryOrAdvance(entry, context, selectedConfig, reason)
+            result.timedOut -> retryOrAdvance(entry, selectedConfig, reason)
             // 错误：握手走到 M3/M4 后路由器没给有效答复，结果已知就是这个 PIN 不对，直接推进。
             isPinRejected(result) -> {
                 context.log("[${entry.record.ssid}] $reason，判定为 PIN 错误，推进游标")
                 advance(entry)
             }
             // 异常：握手没走到 M3（收到 M2 后被 NACK、未关联、超时、脚本异常），重试当前 PIN 并指数冷却。
-            else -> retryOrAdvance(entry, context, selectedConfig, reason)
+            else -> retryOrAdvance(entry, selectedConfig, reason)
         }
         publish(context)
     }
@@ -300,24 +311,24 @@ internal class WpsSecurityAuditAttempt(
     }
 
     /**
-     * 异常重试：重跑同一次握手，冷却时间按次数翻倍；用尽后假装这个 PIN 已试完、推进游标。
-     *
-     * [WpsSecurityAuditConfig.retryCount] 为 6 表示无限重试——异常状态下握手根本没跑起来，
-     * 重跑多少次都不会改变 PIN 的结论，卡在这里等于没测。
+     * 异常重试：重跑同一次握手，冷却时间按次数翻倍，直到取得确定结果或用户停止。
      */
-    private fun retryOrAdvance(entry: Entry, context: TaskContext, selectedConfig: WpsSecurityAuditConfig, reason: String) {
+    private fun retryOrAdvance(entry: Entry, selectedConfig: WpsSecurityAuditConfig, reason: String) {
         val count = entry.record.retryCount + 1
-        if (PskSecurityAuditQueue.retryExhausted(selectedConfig.retryCount, count)) {
-            context.log("[${entry.record.ssid}] $reason，重试已用尽，推进游标")
-            advance(entry)
-        } else {
-            val delay = cooldownMillis(selectedConfig, count)
-            entry.readyAt = PskSecurityAuditQueue.readyAt(entry.lastAttemptAt, delay)
-            entry.record = entry.record.copy(retryCount = count,
-                state = if (delay > 0) PskSecurityAuditNetworkState.COOLDOWN else PskSecurityAuditNetworkState.QUEUED,
-                message = "$reason，第 $count 次重试",
-                nextAttemptAt = PskSecurityAuditQueue.displayTime(entry.readyAt))
-        }
+        val delay = cooldownMillis(selectedConfig, count)
+        entry.readyAt = PskSecurityAuditQueue.readyAt(entry.lastAttemptAt, delay)
+        entry.record = entry.record.copy(retryCount = count,
+            state = if (delay > 0) PskSecurityAuditNetworkState.COOLDOWN else PskSecurityAuditNetworkState.QUEUED,
+            handshakeProgress = null, attemptPin = null,
+            message = "$reason，第${count}次重试",
+            nextAttemptAt = PskSecurityAuditQueue.displayTime(entry.readyAt))
+    }
+
+    private fun retryException(entry: Entry, context: TaskContext, input: ManagedAuditInput, reason: String) {
+        val pin = entry.record.attemptPin ?: entry.pendingPin.orEmpty()
+        context.logAuditResult("${input.logSource}:PIN(${logValue(entry.record.ssid)},${logValue(pin)}):" +
+            "异常(${logValue(reason)})")
+        retryOrAdvance(entry, config, reason)
     }
 
     private fun advance(entry: Entry) {

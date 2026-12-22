@@ -8,6 +8,7 @@ import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModuleContract
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePort
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
+import io.github.bszapp.wifitoolbox.contract.world.modules.standardNetworkModuleMap
 import io.github.bszapp.wifitoolbox.contract.settings.AuditLogPanelConfig
 import io.github.bszapp.wifitoolbox.contract.settings.SettingItem
 import io.github.bszapp.wifitoolbox.contract.task.TaskUpdateRequest
@@ -48,17 +49,18 @@ object SecurityAuditModule : WorldModuleContract {
     override val kind = SecurityAuditKind
     override val recipes = listOf(SecurityAuditRecipe)
     override val ports = listOf(SecurityAuditInputPort)
+    override val map = standardNetworkModuleMap("item_port_tools_asm_mc_1", ports)
     override val actions = setOf(SecurityAuditScanAction)
     override fun settings(): List<SettingItem> = listOf(PskSecurityAuditSettings())
 }
 
 val SecurityAuditInputPort = WorldModulePort("inputs", WorldModulePortDirection.INPUT)
 
-val SecurityAuditKind = ModuleKind("securityAudit", "漏洞检测", panel = true)
+val SecurityAuditKind = ModuleKind("securityAudit", "安全测试", panel = true)
 val SecurityAuditRecipe = WorldRecipe(
     "securityAudit.audit", SecurityAuditKind,
     requirements = listOf(
-        WorldFlowRequirement(FlowType.SCAN, minimum = 0, maximum = Int.MAX_VALUE),
+        WorldFlowRequirement(FlowType.SCAN),
         WorldFlowRequirement(FlowType.MANAGED, minimum = 0, maximum = Int.MAX_VALUE),
     ),
 )

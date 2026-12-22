@@ -10,7 +10,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /**
- * 漏洞检测顶层任务的共享窗口调度器，同时受理字典和PIN记录。
+ * 安全测试顶层任务的共享窗口调度器，同时受理字典和PIN记录。
  *
  * 调度线程只负责领号、开窗与收尾，[entries] 的读写也只发生在它身上；真正阻塞在连接上的
  * 工作交给工作线程，结果经 [outcomes] 回流。这样两种模式共用同一套状态机：
@@ -119,6 +119,7 @@ internal class SecurityAuditDispatcher(
                     reap()
                     closeUnusedNetworkCardSessions()
                     retireExhaustedPools()
+                    refreshSchedulingStates()
                     dispatch()
                     retireExhaustedPools()
                     val active: List<PskSecurityAuditQueueEntry> = entries.filter { it.record.active } + pins.filter { it.active }
@@ -151,11 +152,7 @@ internal class SecurityAuditDispatcher(
                     }
                 } catch (stop: InterruptedException) {
                     throw stop
-                } catch (error: ConnectionCleanupException) {
-                    auditContext()?.logAuditResult("上一轮清理未确认，停止继续分配窗口：${error.cause?.message ?: error.message}")
-                    throw error
                 } catch (error: Exception) {
-                    auditContext()?.log("本轮异常，保留当前位置继续：${error.message ?: error.javaClass.name}")
                     Thread.sleep(100)
                 }
             }
@@ -185,10 +182,12 @@ internal class SecurityAuditDispatcher(
     private fun availableInputs(): List<ManagedAuditInput> = managed.inputs()
 
     private fun dictionaryInputs(): List<ManagedAuditInput> = availableInputs().filter {
-        it.source !in config.managedSourceBlacklist
+        it.available && it.source !in config.managedSourceBlacklist
     }
 
-    private fun wpsInputs(): List<ManagedAuditInput> = availableInputs().filter(ManagedAuditInput::supportsWps)
+    private fun wpsInputs(): List<ManagedAuditInput> = availableInputs().filter {
+        it.available && it.supportsWps && it.source !in config.managedSourceBlacklist
+    }
 
     private fun allInputs(): List<ManagedAuditInput> =
         (dictionaryInputs() + wpsInputs()).distinctBy(ManagedAuditInput::id)
@@ -240,7 +239,7 @@ internal class SecurityAuditDispatcher(
     private fun startPin(pin: WpsSecurityAuditAttempt, input: ManagedAuditInput) {
         val child = pin.context.forAttempt(pin.record.ssid, {}, {
             pin.ensureRunning()
-            if (!managed.contains(input.id) || wpsInputs().none { it.id == input.id }) throw AttemptChanged()
+            if (!managed.contains(input.id)) throw AttemptChanged("MANAGED输入已移除")
         }, { config }, AuditRecordKind.WPS)
         val job = Job(pin.record.id, input, pin.record.ssid, "", null, config,
             child, SystemClock.elapsedRealtime(), 0, pin)
@@ -251,10 +250,7 @@ internal class SecurityAuditDispatcher(
                 try {
                     pin.runAttempt(input, managed, child)
                     outcomes.offer(Outcome.PinFinished(job.recordId, input.id))
-                } catch (error: ConnectionCleanupException) {
-                    outcomes.offer(Outcome.CleanupFailed(job.recordId, input.id, error))
                 } catch (error: Throwable) {
-                    pin.context.log("PIN尝试异常：${error.message ?: error.javaClass.name}")
                     outcomes.offer(Outcome.PinFinished(job.recordId, input.id))
                 }
             }, "security-audit-pin-${input.id}").apply { isDaemon = true; start() }
@@ -298,8 +294,8 @@ internal class SecurityAuditDispatcher(
             // 工作线程只投递数据，记录改写统一回到调度线程，避免并发写同一条记录。
             stages.offer(StageUpdate(entry.record.id, token, stage))
         }, {
-            if (token != entry.attemptToken || !managed.contains(input.id) ||
-                dictionaryInputs().none { it.id == input.id }) throw AttemptChanged()
+            if (token != entry.attemptToken) throw AttemptChanged()
+            if (!managed.contains(input.id)) throw AttemptChanged("MANAGED输入已移除")
         }, { config })
         val job = Job(entry.record.id, input, entry.record.input.ssid, password, mac,
             selectedConfig, child, started, position)
@@ -366,10 +362,10 @@ internal class SecurityAuditDispatcher(
             outcomes.offer(Outcome.Finished(job.recordId, job.input.id, attempt.result, duration,
                 rejectionDescription = attempt.rejectionDescription,
                 configurationPrepared = attempt.configurationPrepared))
-        } catch (_: AttemptChanged) {
+        } catch (error: AttemptChanged) {
             Thread.interrupted()
             logWorkerFailure(job, workerStartedAt, "AttemptChanged", null)
-            outcomes.offer(Outcome.Aborted(job.recordId, job.input.id))
+            outcomes.offer(Outcome.Aborted(job.recordId, job.input.id, error.retryableError))
         } catch (_: InterruptedException) {
             // 任务停止：交还窗口，收尾由调度线程统一处理。
             logWorkerFailure(job, workerStartedAt, "InterruptedException", null)
@@ -378,7 +374,6 @@ internal class SecurityAuditDispatcher(
             logWorkerFailure(job, workerStartedAt, error.javaClass.simpleName, error.message)
             outcomes.offer(Outcome.CleanupFailed(job.recordId, job.input.id, error))
         } catch (error: Exception) {
-            job.child.log("[${job.ssid}] 执行异常：${error.message ?: error.javaClass.name}")
             logWorkerFailure(job, workerStartedAt, error.javaClass.simpleName, error.message)
             outcomes.offer(Outcome.Finished(job.recordId, job.input.id, ConnectionAttemptResult.ERROR, duration,
                 error.message ?: error.javaClass.name))
@@ -438,7 +433,6 @@ internal class SecurityAuditDispatcher(
         }
         if (job.pin != null) {
             publish()
-            if (outcome is Outcome.CleanupFailed) throw outcome.cause
             return
         }
         val entry = entries.firstOrNull { it.record.id == outcome.recordId } ?: return
@@ -450,12 +444,9 @@ internal class SecurityAuditDispatcher(
                 updatedAt = System.currentTimeMillis())
         }
         if (outcome is Outcome.CleanupFailed) {
-            entry.heldIndex?.let { entry.pool?.release(it) }
-            entry.heldIndex = null
-            entry.record = entry.record.copy(state = PskSecurityAuditNetworkState.ERROR, stage = null,
-                updatedAt = System.currentTimeMillis(), message = "上一轮断开未确认，已停止继续连接")
+            scheduleRetry(entry, outcome.cause.cause?.message ?: outcome.cause.message ?: "连接清理异常")
             publish()
-            throw outcome.cause
+            return
         }
         if (!entry.record.active) {
             // 记录已被停止或被共享池的成功结论收走：本轮结果作废，只交还候选与窗口。
@@ -467,9 +458,13 @@ internal class SecurityAuditDispatcher(
         }
         when (outcome) {
             is Outcome.Aborted -> {
-                // 配置或共享关系变化，本轮作废但候选与位置都保留，稍后重新排号。
-                entry.record = entry.record.copy(state = PskSecurityAuditNetworkState.QUEUED, stage = null,
-                    nextAttemptAt = null, message = "排队中", attempts = entry.record.attempts - 1)
+                if (outcome.errorMessage != null) {
+                    scheduleRetry(entry, outcome.errorMessage)
+                } else {
+                    // 共享关系变化，本轮作废但候选与位置都保留，稍后重新排号。
+                    entry.record = entry.record.copy(state = PskSecurityAuditNetworkState.QUEUED, stage = null,
+                        nextAttemptAt = null, message = "排队中", attempts = entry.record.attempts - 1)
+                }
                 publish()
             }
             is Outcome.Finished -> finishAttempt(entry, job, outcome, context)
@@ -481,7 +476,7 @@ internal class SecurityAuditDispatcher(
     /** 仅在占用窗口的一次尝试已结束并回收窗口后输出一条精简记录。 */
     private fun logAttemptOutcome(job: Job, outcome: Outcome, context: TaskContext) {
         val errorText = when (outcome) {
-            is Outcome.Aborted -> return
+            is Outcome.Aborted -> outcome.errorMessage ?: return
             is Outcome.CleanupFailed -> outcome.cause.cause?.message ?: outcome.cause.message ?: "连接清理异常"
             is Outcome.Finished -> if (outcome.result == ConnectionAttemptResult.ERROR)
                 outcome.errorMessage ?: job.child.attemptError ?: "连接执行异常，未返回错误详情"
@@ -551,24 +546,12 @@ internal class SecurityAuditDispatcher(
             }
             ConnectionAttemptResult.FAILED -> advance(entry)
             ConnectionAttemptResult.TIMEOUT, ConnectionAttemptResult.REJECTED -> {
-                val count = entry.record.retryCount + 1
-                if (PskSecurityAuditQueue.retryExhausted(config.retryCount, count)) advance(entry)
-                else {
-                    val delay = cooldownMillis(count)
-                    // 时间使用单调钟；仅用于展示的下次时间转换成墙上时间。
-                    entry.readyAt = PskSecurityAuditQueue.readyAt(entry.lastAttemptAt, delay)
-                    entry.record = entry.record.copy(retryCount = count,
-                        state = if (delay > 0) PskSecurityAuditNetworkState.COOLDOWN else PskSecurityAuditNetworkState.QUEUED,
-                        message = "${if (result == ConnectionAttemptResult.TIMEOUT) "超时" else outcome.rejectionDescription ?: "路由器拒绝接入"}，第 $count 次重试",
-                        nextAttemptAt = PskSecurityAuditQueue.displayTime(entry.readyAt))
-                }
+                scheduleRetry(entry,
+                    if (result == ConnectionAttemptResult.TIMEOUT) "超时"
+                    else outcome.rejectionDescription ?: "路由器拒绝接入")
             }
             ConnectionAttemptResult.ERROR -> {
-                // 结果未知但候选交还，让同池其他成员接着试它。
-                entry.heldIndex?.let { entry.pool?.release(it) }
-                entry.heldIndex = null
-                entry.record = entry.record.copy(state = PskSecurityAuditNetworkState.ERROR,
-                    message = "连接执行异常，请查看任务日志")
+                scheduleRetry(entry, outcome.errorMessage ?: job.child.attemptError ?: "连接执行异常")
             }
         }
         if (!entry.record.active && entry.record.state != PskSecurityAuditNetworkState.SUCCEEDED) {
@@ -703,7 +686,7 @@ internal class SecurityAuditDispatcher(
                     (it.record.groupId ?: it.record.id) == update.groupId
             }.forEach { stopEntry(it, "用户停止此候选池的测试") }
             Command.StopAll -> {
-                entries.filter { it.record.active }.forEach { stopEntry(it, "用户停止漏洞检测") }
+                entries.filter { it.record.active }.forEach { stopEntry(it, "用户停止安全测试") }
                 pins.filter { it.active }.forEach { pin ->
                     pin.requestStop()
                     if (pin.record.id !in running) pin.finishStopped()
@@ -713,10 +696,6 @@ internal class SecurityAuditDispatcher(
                 config = update.config
                 pinConfig = pinConfig.withSharedAuditBehavior(config)
                 pins.filter { it.active }.forEach { it.configure(pinConfig) }
-                val enabledInputIds = dictionaryInputs().mapTo(hashSetOf(), ManagedAuditInput::id)
-                running.values.filter { job ->
-                    job.pin == null && job.input.id !in enabledInputIds
-                }.forEach { job -> entries.firstOrNull { it.record.id == job.recordId }?.let { it.attemptToken++ } }
                 entries.filter { it.record.active }.forEach {
                     it.record = it.record.copy(config = config)
                     if (it.record.retryCount > 0 && !running.containsKey(it.record.id)) {
@@ -794,6 +773,46 @@ internal class SecurityAuditDispatcher(
         auditContext()?.publishAuditNetworks(config, entries.map { it.record } + pins.map { it.record }, visibleWindows, pinConfig)
     }
 
+    private fun refreshSchedulingStates() {
+        val now = SystemClock.elapsedRealtime()
+        val dictionaryAvailable = dictionaryInputs().isNotEmpty()
+        val wpsAvailable = wpsInputs().isNotEmpty()
+        var changed = false
+        entries.filter { it.record.active && it.record.id !in running }.forEach { entry ->
+            val state = when {
+                entry.readyAt > now -> PskSecurityAuditNetworkState.COOLDOWN
+                dictionaryAvailable -> PskSecurityAuditNetworkState.QUEUED
+                else -> PskSecurityAuditNetworkState.UNSCHEDULED
+            }
+            if (entry.record.state != state) {
+                entry.record = entry.record.copy(
+                    state = state,
+                    message = if (state == PskSecurityAuditNetworkState.UNSCHEDULED) "无调度" else entry.record.message,
+                    updatedAt = System.currentTimeMillis(),
+                )
+                changed = true
+            }
+        }
+        pins.filter { it.active && it.record.id !in running }.forEach { pin ->
+            if (pin.refreshSchedulingState(wpsAvailable, now)) changed = true
+        }
+        if (changed) publish()
+    }
+
+    private fun scheduleRetry(entry: Entry, reason: String) {
+        val count = entry.record.retryCount + 1
+        val delay = cooldownMillis(count)
+        entry.readyAt = PskSecurityAuditQueue.readyAt(entry.lastAttemptAt, delay)
+        entry.record = entry.record.copy(
+            retryCount = count,
+            state = if (delay > 0) PskSecurityAuditNetworkState.COOLDOWN else PskSecurityAuditNetworkState.QUEUED,
+            stage = null,
+            message = "$reason，第${count}次重试",
+            nextAttemptAt = PskSecurityAuditQueue.displayTime(entry.readyAt),
+            updatedAt = System.currentTimeMillis(),
+        )
+    }
+
     private fun forgetNetwork(entry: Entry, context: TaskContext) {
         val inputId = entry.configurationInputId ?: return
         if (entry.configurationCleanupAttempted) return
@@ -841,7 +860,7 @@ internal class SecurityAuditDispatcher(
     private fun cooldownMillis(retries: Int): Long =
         PskSecurityAuditQueue.cooldownMillis(config.cooldownBaseMillis, retries)
 
-    private class AttemptChanged : InterruptedException()
+    private class AttemptChanged(val retryableError: String? = null) : InterruptedException(retryableError)
 
     private fun groupKey(entry: Entry): Pair<String, String> =
         entry.record.input.ssid to (entry.record.groupId ?: entry.record.id)
@@ -858,7 +877,8 @@ internal class SecurityAuditDispatcher(
         data class Finished(override val recordId: String, override val inputId: String,
             val result: ConnectionAttemptResult, val duration: Long, val errorMessage: String? = null,
             val rejectionDescription: String? = null, val configurationPrepared: Boolean = false) : Outcome
-        data class Aborted(override val recordId: String, override val inputId: String) : Outcome
+        data class Aborted(override val recordId: String, override val inputId: String,
+            val errorMessage: String? = null) : Outcome
         data class CleanupFailed(override val recordId: String, override val inputId: String,
             val cause: ConnectionCleanupException) : Outcome
     }

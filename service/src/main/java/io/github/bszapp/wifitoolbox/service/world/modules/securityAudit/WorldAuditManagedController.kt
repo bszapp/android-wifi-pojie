@@ -21,6 +21,7 @@ internal data class ManagedAuditInput(
     val source: String,
     val displayName: String,
     val logSource: String,
+    val available: Boolean,
     val supportsWps: Boolean,
 )
 
@@ -50,7 +51,7 @@ internal interface ManagedAuditController : AutoCloseable {
     fun restoreOrForget(inputId: String, ssid: String, password: String?, sink: ManagedConnectionSink)
 }
 
-/** 漏洞检测模块按每条MANAGED输入线独立持有调度会话。 */
+/** 安全测试模块按每条MANAGED输入线独立持有调度会话。 */
 internal class WorldAuditManagedController(
     private val flows: WorldModuleFlows,
     private val androidApi: () -> AndroidApi,
@@ -62,18 +63,21 @@ internal class WorldAuditManagedController(
     private val sessions = ConcurrentHashMap<String, InputSession>()
 
     override fun inputs(): List<ManagedAuditInput> =
-        managedInputIds().mapIndexed { index, connectionUuid ->
-        val flow = flows.managedFlow(SecurityAuditInputPort.id, connectionUuid)
-        val state = flow.state.value
-        ManagedAuditInput(
-            id = connectionUuid,
-            index = index,
-            source = flow.upstreamName,
-            displayName = flow.upstreamName,
-            logSource = flow.upstreamName,
-            supportsWps = state.supportsWps,
-        )
-    }
+        managedInputIds().mapIndexedNotNull { index, connectionUuid ->
+            runCatching {
+                val flow = flows.managedFlow(SecurityAuditInputPort.id, connectionUuid)
+                val state = flow.state.value
+                ManagedAuditInput(
+                    id = connectionUuid,
+                    index = index,
+                    source = flow.upstreamName,
+                    displayName = flow.upstreamName,
+                    logSource = flow.upstreamName,
+                    available = state.available,
+                    supportsWps = state.supportsWps,
+                )
+            }.getOrNull()
+        }
 
     override fun contains(inputId: String): Boolean =
         inputId in managedInputIds()
@@ -96,7 +100,7 @@ internal class WorldAuditManagedController(
     }
 
     private fun resolve(inputId: String): Pair<ManagedFlow, InputSession> {
-        check(contains(inputId)) { "漏洞检测模块的MANAGED输入已移除" }
+        check(contains(inputId)) { "安全测试模块的MANAGED输入已移除" }
         val flow = flows.managedFlow(SecurityAuditInputPort.id, inputId)
         val session = sessions.compute(inputId) { _, existing ->
             when {

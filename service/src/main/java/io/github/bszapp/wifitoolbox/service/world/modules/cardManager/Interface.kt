@@ -90,7 +90,17 @@ private class CardManagerRuntime(
             controller.acceptsMonitor(host.moduleId) -> CardManagerMonitorRecipe.interfaceMode
             else -> null
         }
-        return contract.inputState(inputs, mode).copy(outputName = name)
+        val matched = contract.inputState(inputs, mode).copy(outputName = name)
+        val publication = when (matched.recipe) {
+            CardManagerManagedRecipe -> managedPublication
+            CardManagerMonitorRecipe -> monitorPublication
+            else -> null
+        }
+        return if (matched.recipe != null && publication?.demands?.value?.isNotEmpty() != true) {
+            matched.copy(status = ModuleStatus.BLOCKED)
+        } else {
+            matched
+        }
     }
 
     override fun close() {

@@ -60,10 +60,6 @@ internal fun WorldRoutesScreen(controller: IWorldController, bottom: Dp) {
     val snapshot by controller.snapshot.collectAsStateWithLifecycle()
     val state = snapshot
     val commands = rememberWorldCommands()
-    var moduleId by rememberSaveable { mutableStateOf<Long?>(null) }
-    var configuring by rememberSaveable { mutableStateOf(false) }
-    var editorPatch by remember { mutableStateOf<((WorldPatch) -> Unit)?>(null) }
-    val bindEditorPatch = remember { { value: ((WorldPatch) -> Unit)? -> editorPatch = value } }
     if (state == null) {
         Scaffold(topBar = { TopAppBar(title = "路由") }) { padding ->
             Box(Modifier.padding(padding)) { BasicComponent(title = "正在读取路由世界") }
@@ -75,45 +71,7 @@ internal fun WorldRoutesScreen(controller: IWorldController, bottom: Dp) {
             world = state,
             commands = commands,
             applyPatch = controller::patch,
-            openModule = { moduleId = it; configuring = false },
-            bindPatch = bindEditorPatch,
         )
-    }
-    val selected = state.modules.find { it.id == moduleId }
-    val configuration = selected?.configuration
-    if (selected != null && configuration != null && configuring) {
-        WorldSettingsDialog(configuration, commands.busy, onDismiss = { configuring = false }) { updated ->
-            val patch = WorldPatch(configureModules = listOf(WorldModuleConfiguration(selected.id, updated)))
-            editorPatch?.invoke(patch) ?: commands.run { controller.patch(patch) }
-            configuring = false
-        }
-    } else if (selected != null) {
-        val removeNode: () -> Unit = {
-            val patch = WorldPatch(removeModules = listOf(selected.id))
-            editorPatch?.invoke(patch) ?: commands.run { controller.patch(patch) }
-            moduleId = null
-        }
-        WindowDialog(show = true, title = selected.title(), onDismissRequest = { moduleId = null }) {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val recipes = selected.kind.recipes
-                if (recipes.isNotEmpty()) {
-                    Text(text = "支持的配方", style = MiuixTheme.textStyles.headline1)
-                    recipes.forEach { WorldRecipeRow(it) }
-                }
-                if (configuration != null) {
-                    TextButton(text = "配置模块", modifier = Modifier.fillMaxWidth(), enabled = !commands.busy,
-                        onClick = { configuring = true })
-                }
-                worldModuleUis[selected.kind]?.RouteActions(
-                    selected, commands.busy,
-                    { action, argument, value ->
-                        commands.run { controller.action(selected.id, action, argument, value) }
-                    },
-                    removeNode,
-                )
-                TextButton(text = "移除节点", modifier = Modifier.fillMaxWidth(), enabled = !commands.busy, onClick = removeNode)
-            }
-        }
     }
     commands.FailureDialog()
 }

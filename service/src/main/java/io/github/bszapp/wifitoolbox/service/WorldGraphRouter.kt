@@ -1,7 +1,6 @@
 package io.github.bszapp.wifitoolbox.service
 
 import io.github.bszapp.wifitoolbox.contract.world.*
-import io.github.bszapp.wifitoolbox.contract.world.modules.isLogisticsJunction
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import java.util.ArrayDeque
 
@@ -32,7 +31,7 @@ internal class WorldRouter {
             require(configuration?.javaClass == default?.javaClass) { "模块配置类型不符" }
             modules[id] = WorldModule(
                 id, node.kind, node.name, node.x, node.y,
-                if (contract.isLogisticsJunction()) 0 else node.turns and 3,
+                if (contract.map.fixedRotation) 0 else node.turns and 3,
                 configuration, node.coreOwned,
             )
         }
@@ -76,7 +75,7 @@ internal class WorldRouter {
 
         for (move in patch.moveModules) {
             val item = requireNotNull(modules[move.moduleId]) { "模块已移除" }
-            val turns = if (worldModuleContract(item.kind).isLogisticsJunction()) 0 else move.turns and 3
+            val turns = if (worldModuleContract(item.kind).map.fixedRotation) 0 else move.turns and 3
             modules[item.id] = item.copy(x = move.x, y = move.y, turns = turns)
         }
         for (change in patch.configureModules) {

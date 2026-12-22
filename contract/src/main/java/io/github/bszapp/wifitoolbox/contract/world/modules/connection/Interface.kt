@@ -8,11 +8,13 @@ import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModuleContract
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePort
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
+import io.github.bszapp.wifitoolbox.contract.world.modules.standardNetworkModuleMap
 
 object ConnectionModule : WorldModuleContract {
     override val kind = ConnectionKind
     override val recipes = listOf(ConnectionDisplayRecipe, ConnectionConnectRecipe)
     override val ports = listOf(ConnectionInputPort)
+    override val map = standardNetworkModuleMap("item_port_mix_pool_1", ports)
     override val actions = setOf(
         ConnectionScanAction,
         ConnectAction,

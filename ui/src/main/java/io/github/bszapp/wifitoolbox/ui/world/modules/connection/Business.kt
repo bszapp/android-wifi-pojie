@@ -33,7 +33,6 @@ import io.github.bszapp.wifitoolbox.ui.world.ListToolbarAction
 import top.yukonga.miuix.kmp.basic.FloatingActionButton
 import top.yukonga.miuix.kmp.basic.Icon
 import io.github.bszapp.wifitoolbox.ui.model.MergedWifiGroup
-import io.github.bszapp.wifitoolbox.ui.model.WifiDeviceRiskCatalog
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiGroupCard
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiDetailSheet
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -344,16 +343,6 @@ internal fun WorldFunctionPanel(
         }
         visible.sortedByDescending { it.isConnected }
     }
-    val assets = LocalContext.current.assets
-    var catalog by remember { mutableStateOf<WifiDeviceRiskCatalog?>(null) }
-    LaunchedEffect(assets, results.isNotEmpty()) {
-        if (results.isNotEmpty() && catalog == null) catalog = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            WifiDeviceRiskCatalog(assets)
-        }
-    }
-    val assessments = remember(catalog, results) {
-        catalog?.let { c -> results.associate { row -> row.bssid.lowercase() to c.assess(row.bssid, row.wps) } }.orEmpty()
-    }
     var detail by remember { mutableStateOf<MergedWifiGroup?>(null) }
     var detailOpen by remember { mutableStateOf(false) }
     var detailConnectionInfo by remember { mutableStateOf(false) }
@@ -414,7 +403,7 @@ internal fun WorldFunctionPanel(
                     it.link?.ssid?.removeSurrounding("\"") == group.ssid
                 }
                 WifiGroupCard(
-                    group = group, assessments = group.networks.mapNotNull { assessments[it.BSSID.lowercase()] },
+                    group = group,
                     handshakeDeviceCount = 0, discoveredHiddenNameCount = 0,
                     monitorMode = !canConnect || group.ssid.isEmpty(),
                     onDisconnect = {
@@ -487,7 +476,6 @@ internal fun WorldFunctionPanel(
         WifiDetailSheet(
             show = detailOpen,
             group = currentGroup,
-            deviceAssessments = assessments,
             managedConnections = groupConnections,
             openConnectionInfo = detailConnectionInfo,
             onDisconnectManagedConnection = { inputId ->

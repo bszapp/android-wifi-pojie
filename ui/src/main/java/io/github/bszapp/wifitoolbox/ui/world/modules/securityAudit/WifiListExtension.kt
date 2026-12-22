@@ -33,7 +33,6 @@ internal fun securityAuditWifiListExtension(
     val results = latestRecords.filter { record ->
         when (record.state) {
             PskSecurityAuditNetworkState.SUCCEEDED -> record.password != null
-            PskSecurityAuditNetworkState.ERROR -> true
             PskSecurityAuditNetworkState.STOPPED -> record !is AuditRecord.Dictionary ||
                 (record.ssid to (record.groupId ?: record.id)) !in successfulPools
             else -> false

@@ -34,6 +34,7 @@ internal class TaskManager(
     private val onError: (operation: String, error: Throwable) -> Unit,
     private val executionAvailable: () -> Boolean = { true },
     private val logs: ModuleTaskLogs,
+    private val onChanged: () -> Unit,
 ) : AutoCloseable {
     private val lock = Any()
     private val records = linkedMapOf<Long, TaskRecord>()
@@ -47,7 +48,7 @@ internal class TaskManager(
 
     fun start(request: TaskStartRequest): Long {
         val payload = request.payload as? WpsSecurityAuditRequest
-            ?: error("漏洞检测模块只接受PIN检测任务")
+            ?: error("安全测试模块只接受PIN检测任务")
         return runPinAudit(payload.input)
     }
 
@@ -68,9 +69,9 @@ internal class TaskManager(
             check(!closed) { "任务管理器已关闭" }
             val current = currentTaskId?.let(records::get)
             check(current == null || current.snapshot.request.payload is SecurityAuditRequest &&
-                current.snapshot.state == TaskExecutionState.RUNNING && !current.stopRequested) { "已有其他任务正在运行或漏洞检测正在结束" }
+                current.snapshot.state == TaskExecutionState.RUNNING && !current.stopRequested) { "已有其他任务正在运行或安全测试正在结束" }
             val dispatcher = current?.auditDispatcher ?: newAuditDispatcher(normalized.schedulerConfig, normalized.config)
-            check(dispatcher.isAccepting()) { "漏洞检测正在结束" }
+            check(dispatcher.isAccepting()) { "安全测试正在结束" }
             val isNew = current == null
             val record = current ?: run {
                 check(nextTaskId < Long.MAX_VALUE) { "任务ID已耗尽" }
@@ -83,11 +84,11 @@ internal class TaskManager(
                 }
             }
             check(dispatcher.configure(normalized.schedulerConfig) && dispatcher.configurePins(normalized.config) &&
-                dispatcher.submitPins(normalized.targets, TaskContext(record.snapshot.taskId, this))) { "漏洞检测正在结束" }
+                dispatcher.submitPins(normalized.targets, TaskContext(record.snapshot.taskId, this))) { "安全测试正在结束" }
             if (isNew) taskExecutor.execute { executeAudit(dispatcher, record.snapshot.taskId) }
             record to isNew
         }
-        appendLog(parent.snapshot.taskId, "漏洞检测已加入${normalized.targets.size}条PIN测试记录", compactAuditEntry = true)
+        onChanged()
         return parent.snapshot.taskId
     }
 
@@ -220,14 +221,18 @@ internal class TaskManager(
         networks: List<AuditRecord>,
         progressOf: (revision: Long, activeCount: Int) -> TaskProgress,
     ) {
-        synchronized(lock) {
+        val changed = synchronized(lock) {
             val record = records[taskId] ?: return
             val active = networks.count { it.active }
             if (record.auditNetworks == networks && record.snapshot.progress == progressOf(record.auditRevision, active)) return
             record.auditNetworks = networks
             record.auditRevision++
-            updateProgress(taskId, progressOf(record.auditRevision, networks.count { it.active }))
+            record.snapshot = record.snapshot.copy(
+                progress = progressOf(record.auditRevision, networks.count { it.active }),
+            )
+            true
         }
+        if (changed) onChanged()
     }
 
     fun stop(taskId: Long): Boolean {
@@ -359,7 +364,10 @@ internal class TaskManager(
             if (!detailedLogging && !compactAuditEntry) return
             true
         }
-        if (accepted) logs.append(taskId, text)
+        if (accepted) {
+            logs.append(taskId, text)
+            onChanged()
+        }
     }
 
     internal fun updateProgress(
@@ -375,6 +383,7 @@ internal class TaskManager(
             )
             record.snapshot
         }
+        onChanged()
     }
 
     internal fun isStopRequested(taskId: Long): Boolean = synchronized(lock) {
@@ -398,11 +407,11 @@ internal class TaskManager(
                     is AuditRecord.Wps -> record.window?.let { it to "PIN,${record.ssid},${record.attemptPin ?: "?"}" }
                 }
             }.toMap()
-            return@synchronized "漏洞检测\n" + windows.joinToString("\n") { "$it> ${busy[it] ?: "IDLE"}" }
+            return@synchronized "安全测试\n" + windows.joinToString("\n") { "$it> ${busy[it] ?: "IDLE"}" }
         }
         val current = active.firstOrNull { it.state == PskSecurityAuditNetworkState.CONNECTING }
-        if (current != null) "漏洞检测：${current.ssid}，${current.message}"
-        else "漏洞检测：${active.size}条记录等待窗口或冷却"
+        if (current != null) "安全测试：${current.ssid}，${current.message}"
+        else "安全测试：${active.size}条记录等待窗口或冷却"
     }
 
     /** 旧版剩余时间格式：不足1分钟为「<1m」，其余按「Xd Xh Xm」拼接。 */
@@ -445,6 +454,7 @@ internal class TaskManager(
         }
         Log.d(STOP_TEST_TAG,
             "manager.finish task=$taskId state=${snapshot.state} stopRequested=${isStopRequested(taskId)}")
+        onChanged()
     }
 
     private fun validateUpdate(snapshot: TaskSnapshot, update: TaskUpdateRequest) {
@@ -465,7 +475,7 @@ internal class TaskManager(
                 is PskSecurityAuditStopRecord -> java.util.UUID.fromString(payload.recordId)
                 is PskSecurityAuditStopGroup -> java.util.UUID.fromString(payload.groupId)
                 is PskSecurityAuditRemove -> require(payload.ssid.toByteArray(Charsets.UTF_8).size in 1..32)
-                else -> error("漏洞检测不支持此更新")
+                else -> error("安全测试不支持此更新")
             }
             return
         }
@@ -502,7 +512,7 @@ internal class TaskManager(
                 is PskSecurityAuditRemove -> validateWpsTarget(WpsSecurityAuditTarget(payload.ssid, payload.mac))
                 is WpsSecurityAuditAdd -> validateWpsAudit(WpsSecurityAuditTaskInput(
                     (request.payload as WpsSecurityAuditRequest).input.config, payload.targets))
-                else -> error("PIN漏洞检测不支持此更新")
+                else -> error("PIN安全测试不支持此更新")
             }
             return
         }
@@ -537,9 +547,9 @@ internal class TaskManager(
     }
 
     private fun validateWpsAuditConfig(config: WpsSecurityAuditConfig) {
-        require(config.attemptTimeoutMillis in 1000L..10000L) { "PIN单次尝试时间超出范围" }
-        check(normalModeTaskReadyProvider()) { "PIN漏洞检测只能在普通模式且容器环境已配置时运行" }
-        require(config.retryCount in 0..6 && config.cooldownBaseMillis in 0..8000) { "重试/冷却配置非法" }
+        require(config.attemptTimeoutMillis in 1000L..15000L) { "PIN单次尝试时间超出范围" }
+        check(normalModeTaskReadyProvider()) { "PIN安全测试只能在普通模式且容器环境已配置时运行" }
+        require(config.cooldownBaseMillis in 0..8000) { "冷却配置非法" }
         require(config.macChangeThreshold in 1..5) { "异常时更换的连续重试次数应为 1～5" }
         managedAuditController.validateWpsEnvironment()
     }
@@ -555,20 +565,17 @@ internal class TaskManager(
 
     private fun validateAuditConfig(config: PskSecurityAuditConfig) {
         check(normalModeTaskReadyProvider()) { "弱密码检测只能在普通网卡模式运行" }
-        require(config.retryCount in 0..6 && config.cooldownBaseMillis in 0..8000) { "重试/冷却配置非法" }
+        require(config.cooldownBaseMillis in 0..8000) { "冷却配置非法" }
         require(config.macChangeThreshold in 1..5) { "异常时更换的连续重试次数应为 1～5" }
         require(config.selectedInterfaces.distinct().size == config.selectedInterfaces.size &&
             config.selectedInterfaces.all { it.matches(Regex("[A-Za-z0-9_.-]{1,15}")) }) { "所选网卡名称非法或重复" }
         require(config.managedSourceBlacklist.distinct().size == config.managedSourceBlacklist.size &&
             config.managedSourceBlacklist.all(String::isNotBlank)) { "MANAGED输入名称黑名单非法或重复" }
         validateConnectionConfig(config.connection)
-        if (managedAuditController.inputs().any { it.source !in config.managedSourceBlacklist }) {
-            managedAuditController.validatePasswordEnvironment()
-        }
     }
 
     private fun validateConnectionConfig(config: ManagedConnectionConfig) {
-        require(config.timeoutMillis > 0L) { "任务超时时间必须大于 0" }
+        require(config.timeoutMillis in 1000L..15000L) { "任务超时时间应为1000到15000ms" }
         config.failureFlags.handshakeAttemptsExceeded?.let {
             require(it.maxHandshakeAttempts > 0) { "最大握手次数必须大于 0" }
         }

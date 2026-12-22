@@ -20,7 +20,7 @@ import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
- * 弱密码检测/PIN漏洞检测子模式的任务详情 FAB：
+ * 弱密码检测/PIN安全测试子模式的任务详情 FAB：
  * 运行中为脉冲动画图标；空闲为静态日志图标。点击打开当前类型最新任务的详情，
  * 没有任何任务时打开空日志详情。
  */

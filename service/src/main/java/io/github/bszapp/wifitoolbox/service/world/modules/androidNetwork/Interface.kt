@@ -56,7 +56,7 @@ private class AndroidNetworkRuntime(
     override fun routingState() = WorldModuleRoutingState(
         available = true,
         outputName = "系统API",
-        status = ModuleStatus.WORKING,
+        status = if (publication.demands.value.isEmpty()) ModuleStatus.BLOCKED else ModuleStatus.WORKING,
         recipe = AndroidNetworkSystemRecipe,
     )
 

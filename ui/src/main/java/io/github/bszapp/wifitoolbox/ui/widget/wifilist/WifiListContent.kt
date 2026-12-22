@@ -579,7 +579,7 @@ private data class WifiGroupTag(
 @Composable
 internal fun WifiGroupCard(
     group: MergedWifiGroup,
-    assessments: List<WifiDeviceAssessment>,
+    assessments: List<WifiDeviceAssessment> = emptyList(),
     handshakeDeviceCount: Int,
     discoveredHiddenNameCount: Int,
     extension: WifiListItemExtension? = null,

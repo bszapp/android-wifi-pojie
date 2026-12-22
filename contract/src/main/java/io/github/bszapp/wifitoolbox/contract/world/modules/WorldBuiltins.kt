@@ -18,46 +18,63 @@ private val junctionPorts = listOf(
 
 object JunctionModule : BuiltinContract("junction", "分汇流器") {
     override val ports = junctionPorts
+    override val map = WorldModuleMap(
+        sprite = "item_log_splitter",
+        ports = mapOf(
+            "west" to listOf(WorldModuleMapSocket(0, 0, WorldBeltEdge.WEST, flexible = true)),
+            "north" to listOf(WorldModuleMapSocket(0, 0, WorldBeltEdge.NORTH, flexible = true)),
+            "east" to listOf(WorldModuleMapSocket(0, 0, WorldBeltEdge.EAST, flexible = true)),
+            "south" to listOf(WorldModuleMapSocket(0, 0, WorldBeltEdge.SOUTH, flexible = true)),
+        ),
+        internalPortGroups = listOf(junctionPorts.map(WorldModulePort::id)),
+        fixedRotation = true,
+        directSocketConnection = true,
+    )
 }
 
 object LogisticsBridgeModule : BuiltinContract("logisticsBridge", "物流桥") {
     override val ports = junctionPorts
+    override val map = JunctionModule.map.copy(
+        sprite = "item_log_connector",
+        internalPortGroups = listOf(listOf("west", "east"), listOf("north", "south")),
+    )
 }
-
-fun worldInternalPortGroups(contract: WorldModuleContract): List<List<String>> = when (contract) {
-    JunctionModule -> listOf(junctionPorts.map(WorldModulePort::id))
-    LogisticsBridgeModule -> listOf(listOf("west", "east"), listOf("north", "south"))
-    else -> emptyList()
-}
-
-fun WorldModuleContract.isLogisticsJunction(): Boolean =
-    this == JunctionModule || this == LogisticsBridgeModule
 
 object FilterModule : BuiltinContract("filter", "过滤器") {
     override val ports = listOf(WorldModulePort("a", LINE, LEFT), WorldModulePort("b", LINE, RIGHT))
+    override val map = WorldModuleMap(
+        sprite = "item_log_admission",
+        ports = mapOf(
+            "a" to listOf(WorldModuleMapSocket(0, 0, WorldBeltEdge.NORTH)),
+            "b" to listOf(WorldModuleMapSocket(0, 0, WorldBeltEdge.SOUTH)),
+        ),
+    )
     override val defaultConfiguration = WorldConfiguration.Filter()
 }
 
 object OneWayValveModule : BuiltinContract("oneWayValve", "单向阀") {
     override val ports = listOf(WorldModulePort("in", LINE, LEFT), WorldModulePort("out", LINE, RIGHT))
+    override val map = WorldModuleMap(
+        sprite = "item_log_admission",
+        ports = mapOf(
+            "in" to listOf(WorldModuleMapSocket(0, 0, WorldBeltEdge.NORTH)),
+            "out" to listOf(WorldModuleMapSocket(0, 0, WorldBeltEdge.SOUTH)),
+        ),
+    )
     override val defaultConfiguration = WorldConfiguration.Valve()
 }
 
-object ControlValveModule : BuiltinContract("controlValve", "控制阀") {
+object ControlValveModule : BuiltinContract("controlValve", "逻辑控制阀") {
     override val ports = listOf(
         WorldModulePort("a", LINE, LEFT), WorldModulePort("logic", INPUT), WorldModulePort("b", LINE, RIGHT),
     )
-}
-
-object LogicGeneratorModule : BuiltinContract("logicGenerator", "逻辑发生器") {
-    override val ports = listOf(WorldModulePort("in", INPUT), WorldModulePort("out", OUTPUT))
-    override val defaultConfiguration = WorldConfiguration.Generator()
-}
-
-object LogicCalculatorModule : BuiltinContract("logicCalculator", "逻辑计算器") {
-    override val ports = listOf(
-        WorldModulePort("a", INPUT), WorldModulePort("b", INPUT),
-        WorldModulePort("c", OUTPUT), WorldModulePort("d", OUTPUT),
+    override val map = WorldModuleMap(
+        sprite = "item_port_cmpt_mc_1",
+        ports = mapOf(
+            "a" to (-1..1).map { y -> WorldModuleMapSocket(-1, y, WorldBeltEdge.WEST) },
+            "logic" to listOf(WorldModuleMapSocket(0, -1, WorldBeltEdge.NORTH)),
+            "b" to (-1..1).map { y -> WorldModuleMapSocket(1, y, WorldBeltEdge.EAST) },
+        ),
     )
-    override val defaultConfiguration = WorldConfiguration.Calculator()
 }
+

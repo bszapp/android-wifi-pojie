@@ -335,12 +335,47 @@ class CommunicationDecoder:
         self.pending_frames = deque()
         self.pending_frame_bytes = 0
 
+    @staticmethod
+    def new_session():
+        return dict(protocol="unknown", cipher=None, groupCipher=None,
+            validation=None, steps=set(), ptk=None, credential=None,
+            handshakeId=None, status="protocolUnknown", eapolFrames={}, verified={})
+
+    @staticmethod
+    def working_session(session):
+        return session.get("candidate") or session
+
+    @staticmethod
+    def begin_candidate(session, device):
+        candidate = CommunicationDecoder.new_session()
+        previous = session.get("handshakeId")
+        if previous is None and device["handshakes"]:
+            previous = device["handshakes"][-1]["id"]
+        candidate["ignoredHandshakeId"] = previous
+        session["candidate"] = candidate
+        return candidate
+
+    @staticmethod
+    def candidate_is_decisive(session):
+        # 保留上一次已经验证成功的解密会话，直到新会话也真正可用。
+        # 仅收齐 M1 至 M4 的步骤标签并不能证明新 PTK 已经通过密码和 MIC 校验；
+        # 残缺或无法验证的新握手不得覆盖仍可解密后续通信的旧会话。
+        return session["status"] in ("ready", "secure", "plaintext")
+
+    def promote_candidate(self, bssid, mac, session):
+        candidate = session.pop("candidate", None)
+        if candidate is None:
+            return session
+        self.sessions[(bssid, mac)] = candidate
+        return candidate
+
     def queue_packet(self, packet, bssid, mac, direction, timestamp):
         dot = packet.getlayer(Dot11)
         if dot is None or int(dot.type) != 2 or not int(dot.FCfield) & 0x40:
             return
         session = self.sessions.get((bssid, mac)) if mac else None
-        if mac and (not session or session["status"] != "loading"):
+        working = self.working_session(session) if session else None
+        if mac and (not working or working["status"] != "loading"):
             return
         size = len(packet)
         if size > 65535:
@@ -348,7 +383,7 @@ class CommunicationDecoder:
         while self.pending_frames and (len(self.pending_frames) >= 512 or self.pending_frame_bytes + size > 2 * 1024 * 1024):
             self.pending_frame_bytes -= self.pending_frames.popleft()[-1]
         self.pending_frames.append((packet, bssid, mac, direction, timestamp,
-            session["handshakeId"] if session else None, time.monotonic(), size))
+            working["handshakeId"] if working else None, time.monotonic(), size))
         self.pending_frame_bytes += size
 
     def ready_packets(self, access_points):
@@ -360,14 +395,15 @@ class CommunicationDecoder:
             packet, bssid, mac, direction, timestamp, handshake_id, queued_at, size = item
             point = access_points.get(bssid)
             session = self.sessions.get((bssid, mac)) if mac else None
+            working = self.working_session(session) if session else None
             keep = False
             if point and now - queued_at <= 2.0:
-                if mac and session and session["handshakeId"] == handshake_id:
-                    if session["status"] == "ready":
+                if mac and working and working["handshakeId"] == handshake_id:
+                    if working["status"] == "ready":
                         for decoded in self.cleartext(packet, bssid, mac, direction) or ():
                             yield bssid, mac, decoded, direction, timestamp, packet
                     else:
-                        keep = session["status"] == "loading"
+                        keep = working["status"] == "loading"
                 elif mac is None:
                     if self.group_clients.get(bssid):
                         for target, decoded in self.group_packets(packet, point):
@@ -381,65 +417,75 @@ class CommunicationDecoder:
         self.pending_frames = waiting
 
     def session(self, bssid, mac):
-        return self.sessions.setdefault((bssid, mac), dict(protocol="unknown", cipher=None,
-            validation=None, steps=set(), ptk=None, credential=None, handshakeId=None,
-            status="protocolUnknown", eapolFrames={}, verified={}))
+        return self.sessions.setdefault((bssid, mac), self.new_session())
 
     def inspect(self, packet, access_point, device, eapol, credential_store, writer):
         bssid, mac = access_point["bssid"], device["mac"]
         session = self.session(bssid, mac)
         dot = packet.getlayer(Dot11)
-        if session["status"] == "ready" and int(dot.type) == 2 and int(dot.FCfield) & 0x40:
+        if session["status"] == "ready" and "candidate" not in session and int(dot.type) == 2 and int(dot.FCfield) & 0x40:
             # Key changes arrive through EAPOL, and credential changes through refresh().
             # Do not repeat handshake bookkeeping for every protected data frame.
             return session
         if int(dot.type) == 0 and int(dot.subtype) in (0, 2, 11) and str(dot.addr2).lower() == mac:
             # A new connection attempt must not inherit the last connection's SAE label/key.
-            self.sessions[(bssid, mac)] = session = dict(protocol="unknown",
-                cipher=None, validation=None, steps=set(), ptk=None, credential=None,
-                handshakeId=None, status="protocolUnknown", eapolFrames={}, verified={})
+            if session["status"] == "ready":
+                working = self.begin_candidate(session, device)
+            else:
+                self.sessions[(bssid, mac)] = session = self.new_session()
+                working = session
             for flow_key in tuple(self.flows):
                 if flow_key[:2] == (bssid, mac):
                     self.drop_flow(flow_key)
             selected = selected_security(packet)
             if selected:
                 # Association supplies cipher context; M2 confirms the actual AKM.
-                _, session["cipher"], session["groupCipher"] = selected
+                _, working["cipher"], working["groupCipher"] = selected
                 if selected[0] == "open":
-                    session["protocol"] = "open"
+                    working["protocol"] = "open"
+        else:
+            working = self.working_session(session)
         if eapol or (int(dot.type) == 2 and int(dot.FCfield) & 0x40):
-            session["plaintextObserved"] = False
-            if session["protocol"] == "open":
-                session["protocol"] = "unknown"
+            working["plaintextObserved"] = False
+            if working["protocol"] == "open":
+                working["protocol"] = "unknown"
         record = device["activeHandshake"]
         if record is None and device["handshakes"]:
-            record = device["handshakes"][-1]
-        if record is not None and session["protocol"] != "open":
-            if session["handshakeId"] != record["id"]:
-                if session["handshakeId"] is not None:
-                    session.update(protocol="unknown", cipher=None, groupCipher=None)
-                session.update(validation=None, steps=set(), ptk=None, credential=None,
+            latest = device["handshakes"][-1]
+            if latest["id"] != working.get("ignoredHandshakeId"):
+                record = latest
+        if record is not None and working["protocol"] != "open":
+            if working["handshakeId"] != record["id"]:
+                if session["status"] == "ready" and working is session:
+                    working = self.begin_candidate(session, device)
+                if working["handshakeId"] is not None:
+                    working.update(protocol="unknown", cipher=None, groupCipher=None)
+                working.update(validation=None, steps=set(), ptk=None, credential=None,
                                handshakeId=record["id"], eapolFrames={}, verified={})
-            session["steps"].update(record["capturedSteps"])
+                working.pop("ignoredHandshakeId", None)
+            working["steps"].update(record["capturedSteps"])
             if record["validation"]:
-                session["validation"] = record["validation"]
+                working["validation"] = record["validation"]
         if eapol:
-            session["eapolFrames"][eapol["message"]] = eapol
+            working["eapolFrames"][eapol["message"]] = eapol
             if eapol["message"] == 2:
                 selected = eapol_security(eapol["frame"])
                 if selected:
-                    session["protocol"], session["cipher"], session["groupCipher"] = selected
-                elif session["protocol"] in ("sae", "owe"):
+                    working["protocol"], working["cipher"], working["groupCipher"] = selected
+                elif working["protocol"] in ("sae", "owe"):
                     # An old SAE attempt cannot label a later unobserved PSK fallback as safe.
-                    session.update(protocol="unknown", cipher=None)
-        if session["protocol"] in ("sae", "owe"):
-            session["status"] = "secure"
-        elif int(dot.type) == 2 and not int(dot.FCfield) & 0x40 and not eapol and session["protocol"] == "unknown":
+                    working.update(protocol="unknown", cipher=None)
+        if working["protocol"] in ("sae", "owe"):
+            working["status"] = "secure"
+        elif int(dot.type) == 2 and not int(dot.FCfield) & 0x40 and not eapol and working["protocol"] == "unknown":
             # The payload path confirms usable plaintext; no password IPC is needed.
-            session["status"] = "plaintext" if session.get("plaintextObserved") else "protocolUnknown"
+            working["status"] = "plaintext" if working.get("plaintextObserved") else "protocolUnknown"
         else:
-            self.prepare_key(session, access_point.get("ssidBytes"), bssid, mac, credential_store, writer)
-        if session["status"] == "ready" and str(dot.addr2).lower() == bssid:
+            self.prepare_key(working, access_point.get("ssidBytes"), bssid, mac, credential_store, writer)
+        if working is not session and self.candidate_is_decisive(working):
+            session = self.promote_candidate(bssid, mac, session)
+            working = session
+        if working["status"] == "ready" and str(dot.addr2).lower() == bssid:
             # WPA's GTK arrives in the separate two-message group handshake.
             layer = packet.getlayer(EAPOL)
             if layer is not None:
@@ -449,13 +495,13 @@ class CommunicationDecoder:
                     flags = int.from_bytes(frame[5:7], "big")
                     if 99 <= size <= len(frame) and not flags & 8 and flags & 128 and flags & 256:
                         frame = frame[:size]
-                        if session.get("groupKeyFrame") != frame:
-                            self.extract_group_key(session, bssid, dict(frame=frame,
+                        if working.get("groupKeyFrame") != frame:
+                            self.extract_group_key(working, bssid, dict(frame=frame,
                                 descriptorVersion=flags & 7, mic=frame[81:97]))
-                            session["groupKeyFrame"] = frame
+                            working["groupKeyFrame"] = frame
         device["protocol"] = session["protocol"]
         device["decryptionStatus"] = session["status"]
-        return session
+        return working
 
     def prepare_key(self, session, ssid, bssid, mac, store, writer):
         if session["protocol"] == "open" or (session["protocol"] == "unknown" and session.get("plaintextObserved")):
@@ -711,8 +757,11 @@ class CommunicationDecoder:
             device = point["devices"].get(mac) if point else None
             if device is None or session["protocol"] in ("sae", "owe"):
                 continue
+            working = self.working_session(session)
             previous = (session["protocol"], session["status"])
-            self.prepare_key(session, point.get("ssidBytes"), bssid, mac, store, writer)
+            self.prepare_key(working, point.get("ssidBytes"), bssid, mac, store, writer)
+            if working is not session and self.candidate_is_decisive(working):
+                session = self.promote_candidate(bssid, mac, session)
             device["protocol"], device["decryptionStatus"] = session["protocol"], session["status"]
             if previous != (session["protocol"], session["status"]):
                 changed.add((bssid, mac))

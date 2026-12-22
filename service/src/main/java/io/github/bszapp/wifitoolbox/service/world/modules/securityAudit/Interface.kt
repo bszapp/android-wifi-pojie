@@ -43,6 +43,7 @@ private class SecurityAuditRuntime(
         logs = host.taskLogs(),
         reportError = host::report,
         module = module,
+        onChanged = host::notifyChanged,
     )
 
     override fun auditTasks(): WorldAuditTasks = auditTasks

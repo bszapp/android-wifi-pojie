@@ -16,8 +16,6 @@ internal object PskSecurityAuditQueue {
     fun waitMillis(entries: List<PskSecurityAuditQueueEntry>): Long =
         (entries.filter { it.active }.minOf { it.readyAt } - SystemClock.elapsedRealtime()).coerceIn(1, 100)
 
-    fun retryExhausted(limit: Int, count: Int) = limit < 6 && count > limit
-
     fun cooldownMillis(base: Long, retries: Int): Long {
         if (base == 0L || retries <= 0) return 0
         val multiplier = 1L shl (retries - 1).coerceAtMost(62)

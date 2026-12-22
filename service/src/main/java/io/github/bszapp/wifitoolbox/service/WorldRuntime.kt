@@ -4,8 +4,6 @@ import android.os.ParcelFileDescriptor
 import android.os.Parcelable
 import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.world.*
-import io.github.bszapp.wifitoolbox.contract.world.modules.outputPorts
-import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import io.github.bszapp.wifitoolbox.service.world.modules.ControlValve
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldModuleHost
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModule
@@ -176,15 +174,7 @@ internal class WorldRuntime(
             router.snapshot(interfaces, flowRuntime.connectionFlows()) { item ->
                 val view = displays[item.id]
                 if (view == null) item else {
-                    val contract = worldModuleContract(item.kind)
-                    val status = when {
-                        view.status == ModuleStatus.ERROR || view.error != null -> ModuleStatus.ERROR
-                        view.recipe == null -> ModuleStatus.IDLE
-                        contract.outputPorts.isNotEmpty() && !router.topology.hasConnectedOutput(item.id) ->
-                            ModuleStatus.BLOCKED
-                        else -> ModuleStatus.WORKING
-                    }
-                    item.copy(status = status, recipe = view.recipe, error = view.error)
+                    item.copy(status = view.status, recipe = view.recipe, error = view.error)
                 }
             }
         }

@@ -16,7 +16,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlin.math.min
 
-/** 世界漏洞检测模块的旧版任务页面镜像。服务端任务编号在单个模块内递增。 */
+/** 世界安全测试模块的旧版任务页面镜像。服务端任务编号在单个模块内递增。 */
 internal class SecurityAuditTaskController(
     context: Context,
     private val settings: ISettingsManager,
@@ -42,11 +42,13 @@ internal class SecurityAuditTaskController(
     init {
         scope.launch(Dispatchers.IO) { store.load() }
         job = scope.launch(Dispatchers.IO) {
-            while (isActive) {
+            merge(
+                refresh,
+                controller.moduleChanges.filter { it.moduleId == module }.map { Unit },
+            ).onStart { emit(Unit) }.conflate().collect {
                 runCatching { reconcile() }.onFailure { error ->
                     if (error !is CancellationException) reportError(error)
                 }
-                withTimeoutOrNull(500) { refresh.first() }
             }
         }
     }
@@ -113,7 +115,7 @@ internal class SecurityAuditTaskController(
         startWpsSecurityAudit(wpsSecurityAuditStartRequest(input.copy(schedulerConfig = auditConfig.value)))
 
     private suspend fun startWpsSecurityAudit(request: TaskStartRequest): Long = withContext(Dispatchers.IO) {
-        require(request.payload is WpsSecurityAuditRequest) { "漏洞检测模块只接受PIN检测任务" }
+        require(request.payload is WpsSecurityAuditRequest) { "安全测试模块只接受PIN检测任务" }
         PagedDataTransport.decode(
             controller.transact(module, SecurityAuditRunPins(request)),
             SecurityAuditLong::class.java,
@@ -242,7 +244,7 @@ internal class SecurityAuditTaskController(
             if (revision != null && revision != page.revision) return readRecords(task)
             revision = page.revision
             total = page.totalCount
-            require(page.fromIndex == result.size) { "漏洞检测分页不连续" }
+            require(page.fromIndex == result.size) { "安全测试分页不连续" }
             result.addAll(page.records)
         } while (result.size < total)
         return revision to result

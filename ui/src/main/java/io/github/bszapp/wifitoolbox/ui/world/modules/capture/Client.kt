@@ -17,13 +17,15 @@ internal class CaptureClient(
 ) {
     private val repository = CaptureRepositories.get(context, controller)
 
-    suspend fun state(): WorldCaptureState = PagedDataTransport.decode(
-        controller.transact(module, CaptureReadState()),
-        WorldCaptureState::class.java,
-    )
+    suspend fun state(): WorldCaptureState = withContext(Dispatchers.IO) {
+        PagedDataTransport.decode(
+            controller.transact(module, CaptureReadState()),
+            WorldCaptureState::class.java,
+        )
+    }
 
-    suspend fun accessPoints(session: Long): List<MonitorAccessPointSummary> {
-        if (session == 0L) return emptyList()
+    suspend fun accessPoints(session: Long): List<MonitorAccessPointSummary> = withContext(Dispatchers.IO) {
+        if (session == 0L) return@withContext emptyList()
         var expected = session
         var after: String? = null
         val values = mutableListOf<MonitorAccessPointSummary>()
@@ -39,12 +41,13 @@ internal class CaptureClient(
                 continue
             }
             values += page.values
-            after = page.nextAfter ?: return values
+            after = page.nextAfter ?: break
         }
+        values
     }
 
-    suspend fun devices(session: Long, bssid: String): List<MonitorDevice> {
-        if (session == 0L) return emptyList()
+    suspend fun devices(session: Long, bssid: String): List<MonitorDevice> = withContext(Dispatchers.IO) {
+        if (session == 0L) return@withContext emptyList()
         var expected = session
         var after: String? = null
         val values = mutableListOf<MonitorDevice>()
@@ -60,33 +63,36 @@ internal class CaptureClient(
                 continue
             }
             values += page.values
-            after = page.nextAfter ?: return values
+            after = page.nextAfter ?: break
         }
+        values
     }
 
-    suspend fun handshakes(session: Long, bssid: String, mac: String): List<MonitorHandshakeRecord> {
-        if (session == 0L) return emptyList()
-        var expected = session
-        var after: String? = null
-        val values = mutableListOf<MonitorHandshakeRecord>()
-        while (true) {
-            val page = PagedDataTransport.decode(
-                controller.transact(module, CaptureReadHandshakes(expected, bssid, mac, after)),
-                MonitorHandshakePage::class.java,
-            )
-            if (page.reset) {
-                values.clear()
-                expected = page.sessionGeneration
-                after = null
-                continue
+    suspend fun handshakes(session: Long, bssid: String, mac: String): List<MonitorHandshakeRecord> =
+        withContext(Dispatchers.IO) {
+            if (session == 0L) return@withContext emptyList()
+            var expected = session
+            var after: String? = null
+            val values = mutableListOf<MonitorHandshakeRecord>()
+            while (true) {
+                val page = PagedDataTransport.decode(
+                    controller.transact(module, CaptureReadHandshakes(expected, bssid, mac, after)),
+                    MonitorHandshakePage::class.java,
+                )
+                if (page.reset) {
+                    values.clear()
+                    expected = page.sessionGeneration
+                    after = null
+                    continue
+                }
+                values += page.values
+                after = page.nextAfter ?: break
             }
-            values += page.values
-            after = page.nextAfter ?: return values
+            values
         }
-    }
 
-    suspend fun disconnections(session: Long): List<MonitorDisconnectionRecord> {
-        if (session == 0L) return emptyList()
+    suspend fun disconnections(session: Long): List<MonitorDisconnectionRecord> = withContext(Dispatchers.IO) {
+        if (session == 0L) return@withContext emptyList()
         var expected = session
         var after: String? = null
         val values = mutableListOf<MonitorDisconnectionRecord>()
@@ -102,19 +108,24 @@ internal class CaptureClient(
                 continue
             }
             values += page.values
-            after = page.nextAfter ?: return values
+            after = page.nextAfter ?: break
         }
+        values
     }
 
-    suspend fun nonHandshakeBytes(): Long = PagedDataTransport.decode(
-        controller.transact(module, CaptureReadNonHandshakeBytes()),
-        CaptureLong::class.java,
-    ).value
+    suspend fun nonHandshakeBytes(): Long = withContext(Dispatchers.IO) {
+        PagedDataTransport.decode(
+            controller.transact(module, CaptureReadNonHandshakeBytes()),
+            CaptureLong::class.java,
+        ).value
+    }
 
-    suspend fun savedNetworks() = PagedDataTransport.decode(
-        controller.transact(module, CaptureReadSavedNetworks()),
-        SavedWifiList::class.java,
-    ).networks
+    suspend fun savedNetworks() = withContext(Dispatchers.IO) {
+        PagedDataTransport.decode(
+            controller.transact(module, CaptureReadSavedNetworks()),
+            SavedWifiList::class.java,
+        ).networks
+    }
 
     suspend fun window(
         query: MonitorCommunicationQuery,

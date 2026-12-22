@@ -4,6 +4,7 @@ import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.WorldRecipe
 import io.github.bszapp.wifitoolbox.contract.world.WorldConfiguration
+import io.github.bszapp.wifitoolbox.contract.world.WorldBeltEdge
 import io.github.bszapp.wifitoolbox.contract.world.WorldPortSide
 import io.github.bszapp.wifitoolbox.contract.world.modules.androidNetwork.AndroidNetworkModule
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.CaptureModule
@@ -12,6 +13,8 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.connection.Connection
 import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceModule
 import io.github.bszapp.wifitoolbox.contract.world.modules.scanner.ScannerModule
 import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.SecurityAuditModule
+import io.github.bszapp.wifitoolbox.contract.world.modules.logicGenerator.LogicGeneratorModule
+import io.github.bszapp.wifitoolbox.contract.world.modules.logicCalculator.LogicCalculatorModule
 import io.github.bszapp.wifitoolbox.contract.settings.SettingItem
 import android.os.Parcelable
 import kotlinx.parcelize.Parcelize
@@ -25,10 +28,35 @@ data class WorldModulePort(
     val side: WorldPortSide = if (direction == WorldModulePortDirection.OUTPUT) WorldPortSide.RIGHT else WorldPortSide.LEFT,
 ) : Parcelable
 
+/** 地图上的一个物理插口。它通过所在的[WorldModuleMap.ports]条目映射到一个逻辑端口。 */
+data class WorldModuleMapSocket(
+    val x: Int,
+    val y: Int,
+    val outward: WorldBeltEdge,
+    val flexible: Boolean = false,
+    val label: String? = null,
+)
+
+/** 模块自己公布给世界和编辑器的地图外观及物理插口声明。 */
+data class WorldModuleMap(
+    val sprite: String,
+    val ports: Map<String, List<WorldModuleMapSocket>>,
+    val internalPortGroups: List<List<String>> = emptyList(),
+    val fixedRotation: Boolean = false,
+    val directSocketConnection: Boolean = false,
+)
+
+data class WorldMappedSocket(
+    val port: WorldModulePort,
+    val index: Int,
+    val socket: WorldModuleMapSocket,
+)
+
 interface WorldModuleContract {
     val kind: ModuleKind
     val recipes: List<WorldRecipe>
     val ports: List<WorldModulePort>
+    val map: WorldModuleMap
     val actions: Set<WorldAction>
     val defaultConfiguration: WorldConfiguration? get() = null
     fun settings(): List<SettingItem> = emptyList()
@@ -46,17 +74,25 @@ val WorldModuleContract.leftPorts: List<WorldModulePort>
 val WorldModuleContract.rightPorts: List<WorldModulePort>
     get() = ports.filter { it.side == WorldPortSide.RIGHT }
 
-/** 普通网络设备的一个逻辑端口在地图上展开为三个等价物理端口。 */
-const val NETWORK_DEVICE_PORT_MULTIPLIER = 3
+fun WorldModuleContract.mappedSockets(side: WorldPortSide? = null): List<WorldMappedSocket> {
+    val result = mutableListOf<WorldMappedSocket>()
+    val sideIndices = mutableMapOf(WorldPortSide.LEFT to 0, WorldPortSide.RIGHT to 0)
+    ports.forEach { port ->
+        val sockets = map.ports.getValue(port.id)
+        sockets.forEach { socket ->
+            val index = sideIndices.getValue(port.side)
+            sideIndices[port.side] = index + 1
+            if (side == null || side == port.side) result += WorldMappedSocket(port, index, socket)
+        }
+    }
+    return result
+}
 
-fun WorldModuleContract.physicalPortMultiplier(): Int =
-    if (this is BuiltinContract) 1 else NETWORK_DEVICE_PORT_MULTIPLIER
+fun WorldModuleContract.physicalPortIndex(portId: String): Int =
+    mappedSockets().first { it.port.id == portId }.index
 
-fun WorldModuleContract.physicalPortIndex(logicalIndex: Int, copy: Int = 0): Int =
-    logicalIndex * physicalPortMultiplier() + copy
-
-fun WorldModuleContract.physicalPortIndices(logicalIndex: Int): IntRange =
-    physicalPortIndex(logicalIndex)..physicalPortIndex(logicalIndex, physicalPortMultiplier() - 1)
+fun WorldModuleContract.physicalPortIndices(portId: String): List<Int> =
+    mappedSockets().filter { it.port.id == portId }.map(WorldMappedSocket::index)
 
 val worldModuleContracts: List<WorldModuleContract> = listOf(
     AndroidNetworkModule,
@@ -86,6 +122,15 @@ private val validateWorldModuleContracts = run {
     worldModuleContracts.forEach { contract ->
         require(contract.ports.distinctBy(WorldModulePort::id).size == contract.ports.size) {
             "模块端口ID重复：${contract.kind.id}"
+        }
+        require(contract.map.ports.keys == contract.ports.mapTo(linkedSetOf(), WorldModulePort::id)) {
+            "模块地图插口与逻辑端口不一致：${contract.kind.id}"
+        }
+        require(contract.map.ports.values.all { it.isNotEmpty() }) {
+            "模块逻辑端口没有地图插口：${contract.kind.id}"
+        }
+        require(contract.map.internalPortGroups.flatten().all { id -> id in contract.map.ports }) {
+            "模块内部连通组引用了未知端口：${contract.kind.id}"
         }
     }
     true

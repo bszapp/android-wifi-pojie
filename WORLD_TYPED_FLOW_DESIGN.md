@@ -13,7 +13,7 @@
 - 验证模块提交的UUID确实属于该模块。
 - 按UUID中转标准化状态、命令、事件、结果和包体。
 
-世界图管理器不执行扫描、连接、WPS、漏洞检测、监听录制或信道控制。
+世界图管理器不执行扫描、连接、WPS、安全测试、监听录制或信道控制。
 
 网卡管理器内部继续负责：
 
@@ -30,9 +30,9 @@
 | 流 | 数据提供方 | 数据使用方 | 实际传递内容 |
 |---|---|---|---|
 | InterfaceFlow | 网卡接口模块 | 网卡管理器 | 接口名 |
-| ManagedFlow | Android网络管理或managed网卡管理器 | 扫描、连接、漏洞检测 | managed状态、命令、任务事件和结果 |
+| ManagedFlow | Android网络管理或managed网卡管理器 | 扫描、连接、安全测试 | managed状态、命令、任务事件和结果 |
 | MonitorFlow | monitor网卡管理器 | 监听模式 | 信道状态、收包控制、信道控制和PCAP包体 |
-| ScanFlow | 扫描控制器 | 连接、漏洞检测 | 扫描中状态和网络结果 |
+| ScanFlow | 扫描控制器 | 连接、安全测试 | 扫描中状态和网络结果 |
 
 没有业务用途的通用信封、代次、事件序号、回复关联号、射频租约和消费游标不进入协议。
 
@@ -62,11 +62,11 @@ InterfaceFlow没有刷新命令。刷新由网卡管理器内部调度。
 
 ~~~kotlin
 data class ManagedState(
-    val available: Boolean, // 扫描器、连接和漏洞检测据此拒绝使用当前输入；系统WiFi关闭时直接为false
+    val available: Boolean, // 扫描器、连接和安全测试据此拒绝使用当前输入；系统WiFi关闭时直接为false
     val scanning: Boolean, // 扫描页和扫描控制器据此显示当前是否仍在扫描
     val scanResults: List<WorldNetwork>, // 扫描控制器直接收集并合并这些网络结果
     val link: WorldLinkInfo?, // 连接模块显示当前已连接网络、地址和连接状态
-    val supportsWps: Boolean, // 连接和漏洞检测据此决定是否允许发送WPS命令
+    val supportsWps: Boolean, // 连接和安全测试据此决定是否允许发送WPS命令
     val supportsLocalMac: Boolean, // 连接和WPS表单据此决定是否允许填写本地MAC
 )
 ~~~
@@ -94,7 +94,7 @@ sealed interface ManagedCommand<out Result> {
     // 扫描控制器发送；完成后ManagedState.scanResults已经更新
 
     data class Connect(
-        val request: ManagedConnectRequest, // 连接模块或漏洞检测传入现有连接参数
+        val request: ManagedConnectRequest, // 连接模块或安全测试传入现有连接参数
     ) : ManagedCommand<ManagedResult.Connection>
 
     data class Disconnect(
@@ -102,7 +102,7 @@ sealed interface ManagedCommand<out Result> {
     ) : ManagedCommand<Unit>
 
     data class Wps(
-        val request: ManagedWpsRequest, // 连接模块或漏洞检测传入现有PBC或PIN参数
+        val request: ManagedWpsRequest, // 连接模块或安全测试传入现有PBC或PIN参数
     ) : ManagedCommand<ManagedResult.Wps>
 }
 ~~~
@@ -140,7 +140,7 @@ sealed interface ManagedEvent {
     ) : ManagedEvent
 
     data class ConnectionProgress(
-        val value: ManagedConnectionState, // 连接模块和漏洞检测使用的关联、握手和失败阶段
+        val value: ManagedConnectionState, // 连接模块和安全测试使用的关联、握手和失败阶段
     ) : ManagedEvent
 
     data class WpsProgress(
@@ -267,15 +267,15 @@ interface MonitorFlow : WorldFlow {
 
 ~~~kotlin
 data class ScanState(
-    val scanning: Boolean, // 连接页和漏洞检测页显示扫描是否正在进行
-    val results: List<WorldNetwork>, // 连接和漏洞检测直接使用的当前合并网络列表
+    val scanning: Boolean, // 连接页和安全测试页显示扫描是否正在进行
+    val results: List<WorldNetwork>, // 连接和安全测试直接使用的当前合并网络列表
 )
 
 interface ScanFlow : WorldFlow {
     val state: StateFlow<ScanState> // StateFlow向所有下游广播当前扫描状态和结果
 
     suspend fun scan(): FlowCommandResult
-    // 扫描页、连接页或漏洞检测页请求扫描控制器调用其所有ManagedFlow输入
+    // 扫描页、连接页或安全测试页请求扫描控制器调用其所有ManagedFlow输入
 }
 ~~~
 
@@ -343,7 +343,7 @@ val inputs: List<String>
 | 分流器 | 任意一种流 | 同一种流 | 复用上游流对象 |
 | 扫描控制器 | 一个或多个ManagedFlow | ScanFlow | 调用Scan并合并各输入的scanResults |
 | 网络连接 | ScanFlow和零个或多个ManagedFlow | 无 | 显示网络并在选定managed输入上执行连接或WPS |
-| 漏洞检测 | ScanFlow和零个或多个ManagedFlow | 无 | 在选定managed输入上执行现有密码或PIN任务 |
+| 安全测试 | ScanFlow和零个或多个ManagedFlow | 无 | 在选定managed输入上执行现有密码或PIN任务 |
 | 监听模式 | 一个或多个MonitorFlow | 无 | 控制收包和信道，处理扫描、跳频、录制及解析 |
 
 ## 10.世界数据流之外的功能
@@ -383,6 +383,6 @@ val inputs: List<String>
 - Android扫描与rootfs扫描。
 - 普通连接、保存网络连接、替换连接和连通性测试。
 - WPS PBC、WPS PIN、停止、配置修改后重启和日志。
-- 漏洞检测的密码任务、PIN任务、暂停、停止和结果保存。
+- 安全测试的密码任务、PIN任务、暂停、停止和结果保存。
 - monitor扫描、跳频、自动频宽、开始录制和暂停录制。
 - PCAP录制、清理、导出、接入点解析、源抓包解析和通信详情。

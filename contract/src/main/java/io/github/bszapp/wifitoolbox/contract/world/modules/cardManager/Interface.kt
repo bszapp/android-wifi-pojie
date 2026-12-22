@@ -8,11 +8,13 @@ import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModuleContract
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePort
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
+import io.github.bszapp.wifitoolbox.contract.world.modules.standardNetworkModuleMap
 
 object CardManagerModule : WorldModuleContract {
     override val kind = CardManagerKind
     override val recipes = listOf(CardManagerManagedRecipe, CardManagerMonitorRecipe)
     override val ports = listOf(CardManagerInputPort, CardManagerOutputPort)
+    override val map = standardNetworkModuleMap("item_port_dismantler_1", ports)
     override val actions = emptySet<WorldAction>()
 }
 

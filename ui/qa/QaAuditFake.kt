@@ -1,4 +1,4 @@
-// UI QA 假数据扩展：WifiDetailSheet 的分组、弱密码检测 / PIN漏洞检测任务快照。
+// UI QA 假数据扩展：WifiDetailSheet 的分组、弱密码检测 / PIN安全测试任务快照。
 
 package qa
 
@@ -166,7 +166,7 @@ fun qaPskSecurityAuditTracked(): TrackedTaskState {
     )
 }
 
-/** PIN漏洞检测：两网络跑 Fairy Dust / First Half 阶段。 */
+/** PIN安全测试：两网络跑 Fairy Dust / First Half 阶段。 */
 fun qaWpsAuditTracked(): TrackedTaskState {
     val targets = listOf(
         WpsSecurityAuditTarget(ssid = "TP-LINK_A302", mac = "1c:7c:59:a3:02:11"),
@@ -245,7 +245,7 @@ fun qaWpsAuditTracked(): TrackedTaskState {
         ),
         logs = auditLog(
             12L,
-            "开始任务：PIN漏洞检测，共3个网络" to 0L,
+            "开始任务：PIN安全测试，共3个网络" to 0L,
             "TP-LINK_A302：PixieDust无弱点，转First Half" to 1_200L,
             "TP-LINK_A302：第一段PIN 3419/10000" to 2_100L,
         ),
