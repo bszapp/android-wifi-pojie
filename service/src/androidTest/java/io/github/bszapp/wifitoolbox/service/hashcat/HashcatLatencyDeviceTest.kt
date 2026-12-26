@@ -75,7 +75,7 @@ object HashcatLatencyDeviceTest {
                         }
                         is HashcatEvent.StepProgress -> if (event.finished) println("STEP iteration=$iteration atMs=$at ${event.step}")
                         is HashcatEvent.ParseError -> error("Output parsing failed: $event")
-                        is HashcatEvent.KernelStep, HashcatEvent.KernelReady -> Unit
+                        is HashcatEvent.KernelPlan, is HashcatEvent.KernelDetail, is HashcatEvent.KernelStep, HashcatEvent.KernelReady -> Unit
                     }
                 }
             }

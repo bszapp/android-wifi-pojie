@@ -408,9 +408,9 @@ fun qaHashcatKernelsCompiling(): HashcatKernelSnapshot = HashcatKernelSnapshot(
     stage = "正在编译PBKDF2内核（第2步）",
     steps = listOf(
         HashcatKernelStep("step-1", "解压内核源码", 1_000L, 6_000L),
-        HashcatKernelStep("step-2", "编译PBKDF2内核", 6_000L, null),
-        HashcatKernelStep("step-3", "编译WPA校验内核", 0L, null),
-        HashcatKernelStep("step-4", "打包缓存", 0L, null),
+        HashcatKernelStep("step-2", "编译PBKDF2内核", 6_000L, null, "编译OpenCL源码"),
+        HashcatKernelStep("step-3", "编译WPA校验内核", null, null),
+        HashcatKernelStep("step-4", "打包缓存", null, null),
     ),
     revision = 1L,
 )

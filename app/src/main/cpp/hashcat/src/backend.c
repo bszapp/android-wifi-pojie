@@ -12715,6 +12715,10 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
       {
         if (hc_clCreateProgramWithSource (hashcat_ctx, device_param->opencl_context, 1, (const char **) kernel_sources, NULL, &device_param->opencl_program[program]) == -1) return false;
 
+        #if defined (WLANTOOL_ANDROID_HASHCAT)
+        if (getenv ("HASHCAT_PRECOMPILE") != NULL) event_log_info (hashcat_ctx, "Hashcat kernel detail: %u|PROGRAM|%s|构建OpenCL程序", device_param->device_id + 1, kernel_name);
+        #endif
+
         CL_rc = hc_clBuildProgram (hashcat_ctx, device_param->opencl_program[program], 1, &device_param->opencl_device, build_options_buf, NULL, NULL);
 
         hc_clGetProgramBuildInfo (hashcat_ctx, device_param->opencl_program[program], device_param->opencl_device, CL_PROGRAM_BUILD_LOG, 0, NULL, &build_log_size);
@@ -12722,6 +12726,10 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
       else
       {
         if (hc_clCreateProgramWithSource (hashcat_ctx, device_param->opencl_context, 1, (const char **) kernel_sources, NULL, &p1) == -1) return false;
+
+        #if defined (WLANTOOL_ANDROID_HASHCAT)
+        if (getenv ("HASHCAT_PRECOMPILE") != NULL) event_log_info (hashcat_ctx, "Hashcat kernel detail: %u|PROGRAM|%s|编译OpenCL源码", device_param->device_id + 1, kernel_name);
+        #endif
 
         CL_rc = hc_clCompileProgram (hashcat_ctx, p1, 1, &device_param->opencl_device, build_options_buf, 0, NULL, NULL, NULL, NULL);
 
@@ -12780,6 +12788,10 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
 
         cl_program fin;
 
+        #if defined (WLANTOOL_ANDROID_HASHCAT)
+        if (getenv ("HASHCAT_PRECOMPILE") != NULL) event_log_info (hashcat_ctx, "Hashcat kernel detail: %u|PROGRAM|%s|链接OpenCL程序", device_param->device_id + 1, kernel_name);
+        #endif
+
         if (hc_clLinkProgram (hashcat_ctx, device_param->opencl_context, 1, &device_param->opencl_device, NULL, 1, t2, NULL, NULL, &fin) == -1)
         {
           hc_clReleaseProgramPtr (hashcat_ctx, &p1);
@@ -12804,6 +12816,10 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
         char *binary = (char *) hcmalloc (binary_size);
 
         if (hc_clGetProgramInfo (hashcat_ctx, device_param->opencl_program[program], CL_PROGRAM_BINARIES, sizeof (char *), &binary, NULL) == -1) return false;
+
+        #if defined (WLANTOOL_ANDROID_HASHCAT)
+        if (getenv ("HASHCAT_PRECOMPILE") != NULL) event_log_info (hashcat_ctx, "Hashcat kernel detail: %u|PROGRAM|%s|保存原始程序缓存", device_param->device_id + 1, kernel_name);
+        #endif
 
         if (write_kernel_binary (hashcat_ctx, cached_file, binary, binary_size) == false) return false;
 
@@ -12941,6 +12957,10 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
 
     if (device_param->is_opencl == true)
     {
+      #if defined (WLANTOOL_ANDROID_HASHCAT)
+      if (getenv ("HASHCAT_PRECOMPILE") != NULL) event_log_info (hashcat_ctx, "Hashcat kernel detail: %u|PROGRAM|%s|加载已缓存程序", device_param->device_id + 1, kernel_name);
+      #endif
+
       if (hc_clCreateProgramWithBinary (hashcat_ctx, device_param->opencl_context, 1, &device_param->opencl_device, kernel_lengths, (const unsigned char **) kernel_sources, NULL, &device_param->opencl_program[program]) == -1) return false;
 
       const char *binary_options = build_options_buf;
@@ -13008,17 +13028,17 @@ static bool android_final_kernel_filename (hashcat_ctx_t *hashcat_ctx, const cha
   return true;
 }
 
-static void android_finalize_kernel_cache (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const hc_dev_program_t program, const char *cached_file)
+static void android_finalize_kernel_cache (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const hc_dev_program_t program, const char *cached_file, const char *step_name)
 {
   char final_file[256] = { 0 };
 
   if (android_final_kernel_filename (hashcat_ctx, cached_file, program, final_file) == false) return;
 
-  if (getenv ("HASHCAT_PRECOMPILE") != NULL) event_log_info (hashcat_ctx, "Hashcat kernel step: %u|CACHE|%s|START", device_param->device_id + 1, final_file);
+  if (getenv ("HASHCAT_PRECOMPILE") != NULL) event_log_info (hashcat_ctx, "Hashcat kernel step: %u|CACHE|%s|START|%s", device_param->device_id + 1, step_name, final_file);
 
   if (kernel_is_cached (final_file, false) == true)
   {
-    if (getenv ("HASHCAT_PRECOMPILE") != NULL) event_log_info (hashcat_ctx, "Hashcat kernel step: %u|CACHE|%s|DONE", device_param->device_id + 1, final_file);
+    if (getenv ("HASHCAT_PRECOMPILE") != NULL) event_log_info (hashcat_ctx, "Hashcat kernel step: %u|CACHE|%s|DONE|%s", device_param->device_id + 1, step_name, final_file);
 
     return;
   }
@@ -13037,7 +13057,116 @@ static void android_finalize_kernel_cache (hashcat_ctx_t *hashcat_ctx, hc_device
 
   hcfree (binary);
 
-  if ((getenv ("HASHCAT_PRECOMPILE") != NULL) && (kernel_is_cached (final_file, false) == true)) event_log_info (hashcat_ctx, "Hashcat kernel step: %u|CACHE|%s|DONE", device_param->device_id + 1, final_file);
+  if ((getenv ("HASHCAT_PRECOMPILE") != NULL) && (kernel_is_cached (final_file, false) == true)) event_log_info (hashcat_ctx, "Hashcat kernel step: %u|CACHE|%s|DONE|%s", device_param->device_id + 1, step_name, final_file);
+}
+
+static void android_emit_precompile_plan (hashcat_ctx_t *hashcat_ctx)
+{
+  const backend_ctx_t  *backend_ctx  = hashcat_ctx->backend_ctx;
+  const hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  if (hashconfig->attack_exec != ATTACK_EXEC_OUTSIDE_KERNEL) return;
+
+  for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
+  {
+    const hc_device_param_t *device_param = &backend_ctx->devices_param[backend_devices_idx];
+
+    if (device_param->skipped == true) continue;
+    if (device_param->memory_hit_shared == true) continue;
+
+    const u32 dev = device_param->device_id + 1;
+    const u32 kern_type = hashconfig->kern_type;
+
+    event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|PROGRAM|shared_kernel", dev);
+    event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|gpu_memset", dev);
+    event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|gpu_bzero", dev);
+    event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|gpu_atinit", dev);
+    event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|gpu_decompress", dev);
+    event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|gpu_utf8_to_utf16", dev);
+    event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|PROGRAM|main_kernel", dev);
+
+    if (user_options->slow_candidates == false)
+    {
+      if ((user_options->attack_mode != ATTACK_MODE_STRAIGHT) && (user_options->attack_mode != ATTACK_MODE_GENERIC) && (user_options->attack_mode != ATTACK_MODE_ASSOCIATION))
+      {
+        event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|PROGRAM|mp_kernel", dev);
+      }
+
+      event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|PROGRAM|amp_kernel", dev);
+    }
+
+    char kernel_name[64] = { 0 };
+
+    snprintf (kernel_name, sizeof (kernel_name), "m%05u_init", kern_type);
+    event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name);
+
+    snprintf (kernel_name, sizeof (kernel_name), "m%05u_loop", kern_type);
+    event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name);
+
+    snprintf (kernel_name, sizeof (kernel_name), "m%05u_comp", kern_type);
+    event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name);
+
+    if (hashconfig->opts_type & OPTS_TYPE_LOOP_PREPARE)  { snprintf (kernel_name, sizeof (kernel_name), "m%05u_loop_prepare", kern_type);  event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name); }
+    if (hashconfig->opts_type & OPTS_TYPE_LOOP_EXTENDED) { snprintf (kernel_name, sizeof (kernel_name), "m%05u_loop_extended", kern_type); event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name); }
+    if (hashconfig->opts_type & OPTS_TYPE_HOOK12)        { snprintf (kernel_name, sizeof (kernel_name), "m%05u_hook12", kern_type);        event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name); }
+    if (hashconfig->opts_type & OPTS_TYPE_HOOK23)        { snprintf (kernel_name, sizeof (kernel_name), "m%05u_hook23", kern_type);        event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name); }
+    if (hashconfig->opts_type & OPTS_TYPE_INIT2)         { snprintf (kernel_name, sizeof (kernel_name), "m%05u_init2", kern_type);         event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name); }
+    if (hashconfig->opts_type & OPTS_TYPE_LOOP2_PREPARE) { snprintf (kernel_name, sizeof (kernel_name), "m%05u_loop2_prepare", kern_type); event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name); }
+    if (hashconfig->opts_type & OPTS_TYPE_LOOP2)         { snprintf (kernel_name, sizeof (kernel_name), "m%05u_loop2", kern_type);         event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name); }
+    if (hashconfig->opts_type & OPTS_TYPE_AUX1)          { snprintf (kernel_name, sizeof (kernel_name), "m%05u_aux1", kern_type);          event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name); }
+    if (hashconfig->opts_type & OPTS_TYPE_AUX2)          { snprintf (kernel_name, sizeof (kernel_name), "m%05u_aux2", kern_type);          event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name); }
+    if (hashconfig->opts_type & OPTS_TYPE_AUX3)          { snprintf (kernel_name, sizeof (kernel_name), "m%05u_aux3", kern_type);          event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name); }
+    if (hashconfig->opts_type & OPTS_TYPE_AUX4)          { snprintf (kernel_name, sizeof (kernel_name), "m%05u_aux4", kern_type);          event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name); }
+    if (hashconfig->opts_type & OPTS_TYPE_AUX5)          { snprintf (kernel_name, sizeof (kernel_name), "m%05u_aux5", kern_type);          event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|%s", dev, kernel_name); }
+
+    if (user_options->slow_candidates == false)
+    {
+      event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|KERNEL|amp", dev);
+    }
+
+    if ((kern_type == 22000) && (device_param->is_opencl == true))
+    {
+      bool cache_disable = false;
+
+      if (device_param->opencl_platform_vendor_id == VENDOR_ID_APPLE)
+      {
+        if (device_param->opencl_device_type & CL_DEVICE_TYPE_CPU) cache_disable = true;
+      }
+
+      #if defined (DEBUG)
+      cache_disable = true;
+      #endif
+
+      if (cache_disable == false)
+      {
+        event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|CACHE|shared_kernel", dev);
+
+        if (user_options->slow_candidates == false)
+        {
+          event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|CACHE|amp_kernel", dev);
+        }
+
+        event_log_info (hashcat_ctx, "Hashcat kernel plan: %u|CACHE|main_kernel", dev);
+      }
+    }
+  }
+
+  if ((hashconfig->opts_type & OPTS_TYPE_SELF_TEST_DISABLE) == 0)
+  {
+    event_log_info (hashcat_ctx, "Hashcat kernel plan: 0|SELFTEST|GPU self-test");
+  }
+}
+
+static void android_emit_borrowed_program_step (hashcat_ctx_t *hashcat_ctx, const hc_device_param_t *device_param, const char *kernel_name)
+{
+  if (getenv ("HASHCAT_PRECOMPILE") == NULL) return;
+
+  const u32 dev = device_param->device_id + 1;
+
+  event_log_info (hashcat_ctx, "Hashcat kernel step: %u|PROGRAM|%s|START", dev, kernel_name);
+  event_log_info (hashcat_ctx, "Hashcat kernel detail: %u|PROGRAM|%s|复用已编译程序", dev, kernel_name);
+  event_log_info (hashcat_ctx, "Hashcat kernel step: %u|PROGRAM|%s|DONE", dev, kernel_name);
 }
 #endif
 
@@ -14019,6 +14148,10 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
   backend_ctx->kernel_accel_warnings = false;
   backend_ctx->extra_size_warning    = false;
   backend_ctx->mixed_warnings        = false;
+
+  #if defined (WLANTOOL_ANDROID_HASHCAT)
+  if (getenv ("HASHCAT_PRECOMPILE") != NULL) android_emit_precompile_plan (hashcat_ctx);
+  #endif
 
   for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
   {
@@ -15267,6 +15400,10 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
       device_param->opencl_program[HC_DEV_PROGRAM_SHARED] = opencl_program_borrow (hashcat_ctx, device_param, backend_devices_idx, HC_DEV_PROGRAM_SHARED);
 
+      #if defined (WLANTOOL_ANDROID_HASHCAT)
+      if (device_param->opencl_program[HC_DEV_PROGRAM_SHARED] != NULL) android_emit_borrowed_program_step (hashcat_ctx, device_param, "shared_kernel");
+      #endif
+
       const bool rc_load_kernel = (device_param->opencl_program[HC_DEV_PROGRAM_SHARED] != NULL) ? true : load_kernel (hashcat_ctx, device_param, "shared_kernel", source_file, cached_file, build_options_buf, cache_disable, HC_DEV_PROGRAM_SHARED);
 
       if (rc_load_kernel == false)
@@ -15457,6 +15594,10 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
       device_param->opencl_program[HC_DEV_PROGRAM_MAIN] = opencl_program_borrow (hashcat_ctx, device_param, backend_devices_idx, HC_DEV_PROGRAM_MAIN);
 
+      #if defined (WLANTOOL_ANDROID_HASHCAT)
+      if (device_param->opencl_program[HC_DEV_PROGRAM_MAIN] != NULL) android_emit_borrowed_program_step (hashcat_ctx, device_param, "main_kernel");
+      #endif
+
       const bool rc_load_kernel = (device_param->opencl_program[HC_DEV_PROGRAM_MAIN] != NULL) ? true : load_kernel (hashcat_ctx, device_param, "main_kernel", source_file, cached_file, build_options_module_buf, cache_disable_main, HC_DEV_PROGRAM_MAIN);
 
       if (rc_load_kernel == false)
@@ -15505,6 +15646,10 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
         generate_cached_kernel_mp_filename (hashconfig->opti_type, hashconfig->opts_type, folder_config->cache_dir, device_name_chksum_amp_mp, cached_file, device_param->is_metal);
 
         device_param->opencl_program[HC_DEV_PROGRAM_MP] = opencl_program_borrow (hashcat_ctx, device_param, backend_devices_idx, HC_DEV_PROGRAM_MP);
+
+        #if defined (WLANTOOL_ANDROID_HASHCAT)
+        if (device_param->opencl_program[HC_DEV_PROGRAM_MP] != NULL) android_emit_borrowed_program_step (hashcat_ctx, device_param, "mp_kernel");
+        #endif
 
         const bool rc_load_kernel = (device_param->opencl_program[HC_DEV_PROGRAM_MP] != NULL) ? true : load_kernel (hashcat_ctx, device_param, "mp_kernel", source_file, cached_file, build_options_buf, cache_disable, HC_DEV_PROGRAM_MP);
 
@@ -15556,6 +15701,10 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
         generate_cached_kernel_amp_filename (user_options_extra->attack_kern, folder_config->cache_dir, device_name_chksum_amp_mp, cached_file, device_param->is_metal);
 
         device_param->opencl_program[HC_DEV_PROGRAM_AMP] = opencl_program_borrow (hashcat_ctx, device_param, backend_devices_idx, HC_DEV_PROGRAM_AMP);
+
+        #if defined (WLANTOOL_ANDROID_HASHCAT)
+        if (device_param->opencl_program[HC_DEV_PROGRAM_AMP] != NULL) android_emit_borrowed_program_step (hashcat_ctx, device_param, "amp_kernel");
+        #endif
 
         const bool rc_load_kernel = (device_param->opencl_program[HC_DEV_PROGRAM_AMP] != NULL) ? true : load_kernel (hashcat_ctx, device_param, "amp_kernel", source_file, cached_file, build_options_buf, cache_disable, HC_DEV_PROGRAM_AMP);
 
@@ -16007,13 +16156,13 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
       {
         generate_cached_kernel_shared_filename (folder_config->cache_dir, device_param->opencl_chksum_amp_mp, cached_file, false);
 
-        android_finalize_kernel_cache (hashcat_ctx, device_param, HC_DEV_PROGRAM_SHARED, cached_file);
+        android_finalize_kernel_cache (hashcat_ctx, device_param, HC_DEV_PROGRAM_SHARED, cached_file, "shared_kernel");
 
         if (device_param->opencl_program[HC_DEV_PROGRAM_AMP] != NULL)
         {
           generate_cached_kernel_amp_filename (user_options_extra->attack_kern, folder_config->cache_dir, device_param->opencl_chksum_amp_mp, cached_file, false);
 
-          android_finalize_kernel_cache (hashcat_ctx, device_param, HC_DEV_PROGRAM_AMP, cached_file);
+          android_finalize_kernel_cache (hashcat_ctx, device_param, HC_DEV_PROGRAM_AMP, cached_file, "amp_kernel");
         }
       }
 
@@ -16021,7 +16170,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
       {
         generate_cached_kernel_filename (user_options->slow_candidates, hashconfig->attack_exec, user_options_extra->attack_kern, kern_type, hashconfig->opti_type, folder_config->cache_dir, device_param->opencl_chksum, cached_file, false);
 
-        android_finalize_kernel_cache (hashcat_ctx, device_param, HC_DEV_PROGRAM_MAIN, cached_file);
+        android_finalize_kernel_cache (hashcat_ctx, device_param, HC_DEV_PROGRAM_MAIN, cached_file, "main_kernel");
       }
     }
     #endif

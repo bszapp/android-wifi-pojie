@@ -65,9 +65,19 @@ class HashcatOutputParser(
     }
 
     private fun parseLine(line: String) {
+        kernelPlan.find(line)?.let { match ->
+            onEvent(HashcatEvent.KernelPlan(match.groupValues[1].toInt(), match.groupValues[2], match.groupValues[3]))
+            return
+        }
+        kernelDetail.find(line)?.let { match ->
+            onEvent(HashcatEvent.KernelDetail(match.groupValues[1].toInt(), match.groupValues[2],
+                match.groupValues[3], match.groupValues[4]))
+            return
+        }
         kernelStep.find(line)?.let { match ->
             onEvent(HashcatEvent.KernelStep(match.groupValues[1].toInt(), match.groupValues[2],
-                match.groupValues[3], match.groupValues[4] == "DONE"))
+                match.groupValues[3], match.groupValues[4] == "DONE",
+                match.groupValues[5].takeIf { it.isNotEmpty() }))
             return
         }
         if (line.trim() == "Hashcat kernel preparation complete") {
@@ -131,7 +141,9 @@ class HashcatOutputParser(
     }
 
     private companion object {
-        val kernelStep = Regex("Hashcat kernel step: ([0-9]+)\\|([A-Z]+)\\|([^|\\r\\n]+)\\|(START|DONE)")
+        val kernelPlan = Regex("Hashcat kernel plan: ([0-9]+)\\|([A-Z]+)\\|([^|\\r\\n]+)")
+        val kernelDetail = Regex("Hashcat kernel detail: ([0-9]+)\\|([A-Z]+)\\|([^|\\r\\n]+)\\|([^\\r\\n]+)")
+        val kernelStep = Regex("Hashcat kernel step: ([0-9]+)\\|([A-Z]+)\\|([^|\\r\\n]+)\\|(START|DONE)(?:\\|([^\\r\\n]+))?")
         val indexPercent = Regex("\\(([0-9.]+)%\\)")
         val phasePattern = Regex(
             "Initializing backend runtimes\\. Please be patient\\.\\.\\.|" +

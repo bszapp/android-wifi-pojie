@@ -91,7 +91,7 @@ object HashcatDeviceTest {
                         }
                     }
                     is HashcatEvent.ParseError -> error("解析失败：$event")
-                    is HashcatEvent.KernelStep, HashcatEvent.KernelReady -> Unit
+                    is HashcatEvent.KernelPlan, is HashcatEvent.KernelDetail, is HashcatEvent.KernelStep, HashcatEvent.KernelReady -> Unit
                 }
             }
         }

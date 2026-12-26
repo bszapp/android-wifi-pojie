@@ -291,7 +291,7 @@ internal class HashcatManager(
                                 (previousDuration + event.snapshot.runningMillis)).toLong() else 0,
                     ) }
                     is HashcatEvent.ParseError -> File(dir, "run.log").appendText("\n解析错误：${event.message}\n")
-                    is HashcatEvent.KernelStep, HashcatEvent.KernelReady -> Unit
+                    is HashcatEvent.KernelPlan, is HashcatEvent.KernelDetail, is HashcatEvent.KernelStep, HashcatEvent.KernelReady -> Unit
                 }
             }
             val state = when {

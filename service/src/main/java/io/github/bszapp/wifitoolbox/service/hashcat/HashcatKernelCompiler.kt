@@ -73,32 +73,64 @@ internal class HashcatKernelCompiler(
                     deviceMemoryLimitMiB = 1024, runtimeDirectory = runtime, precompile = true)) { event ->
                     when (event) {
                         is HashcatEvent.Output -> log.appendText(event.text)
+                        is HashcatEvent.KernelPlan -> {
+                            val id = stepId(event.device, event.kind, event.name)
+                            val label = stepLabel(event.device, event.kind, event.name)
+                            change {
+                                if (steps.any { it.id == id }) this
+                                else copy(steps = steps + HashcatKernelStep(id, label))
+                            }
+                        }
+                        is HashcatEvent.KernelDetail -> {
+                            val id = stepId(event.device, event.kind, event.name)
+                            val label = stepLabel(event.device, event.kind, event.name)
+                            change {
+                                val updated = steps.toMutableList()
+                                val index = updated.indexOfFirst { it.id == id }
+                                val next = if (index >= 0) updated[index].copy(detail = event.detail)
+                                    else HashcatKernelStep(id, label, detail = event.detail)
+                                if (index >= 0) updated[index] = next else updated.add(next)
+                                copy(stage = "${next.label}：${event.detail}", steps = updated)
+                            }
+                        }
                         is HashcatEvent.KernelStep -> {
                             val now = System.currentTimeMillis()
-                            val id = "${event.device}:${event.kind}:${event.name}"
-                            val prefix = when (event.kind) {
-                                "PROGRAM" -> "编译程序"
-                                "KERNEL" -> "创建内核"
-                                "CACHE" -> "保存编译缓存"
-                                else -> "计算设备自检"
-                            }
-                            val label = "${if (event.device > 0) "设备${event.device} · " else ""}$prefix · ${File(event.name).name}"
+                            val id = stepId(event.device, event.kind, event.name)
+                            val label = stepLabel(event.device, event.kind, event.name)
                             change {
-                                val steps = steps.toMutableList()
-                                val index = steps.indexOfFirst { it.id == id }
-                                val previous = steps.getOrNull(index) ?: HashcatKernelStep(id, label, now)
-                                val next = previous.copy(finishedAt = now.takeIf { event.finished })
-                                if (index >= 0) steps[index] = next else steps.add(next)
-                                copy(stage = label, steps = steps)
+                                val updated = steps.toMutableList()
+                                val index = updated.indexOfFirst { it.id == id }
+                                val previous = updated.getOrNull(index) ?: HashcatKernelStep(id, label)
+                                val next = previous.copy(
+                                    startedAt = previous.startedAt ?: now,
+                                    finishedAt = if (event.finished) now else previous.finishedAt,
+                                )
+                                if (index >= 0) updated[index] = next else updated.add(next)
+                                val stageText = next.detail?.let { "${next.label}：$it" } ?: next.label
+                                copy(stage = stageText, steps = updated)
                             }
                             if (event.kind == "CACHE" && event.finished) {
-                                val file = File(event.name).canonicalFile
+                                val cachePath = event.path ?: error("内核缓存路径缺失：${event.name}")
+                                val file = File(cachePath).canonicalFile
                                 require(file.parentFile == File(cache, "kernels").canonicalFile) { "内核缓存路径无效" }
                                 caches.add(file)
                             }
                         }
                         HashcatEvent.KernelReady -> ready = true
-                        is HashcatEvent.Phase -> if (event.phase == HashcatPhase.LOADING_DEVICES) change { copy(stage = "识别当前设备") }
+                        is HashcatEvent.Phase -> {
+                            val phaseLabel = when (event.phase) {
+                                HashcatPhase.LOADING_BACKEND -> "加载计算后端"
+                                HashcatPhase.LOADING_DEVICES -> "识别计算设备"
+                                HashcatPhase.LOADING_BRIDGES -> "加载计算桥接"
+                                HashcatPhase.READING_HANDSHAKES -> "准备自检输入"
+                                HashcatPhase.BUILDING_KERNELS -> "初始化设备内核"
+                                HashcatPhase.SELF_TEST -> "计算设备自检"
+                                else -> null
+                            }
+                            if (phaseLabel != null) change {
+                                if (steps.any { it.isRunning }) this else copy(stage = phaseLabel)
+                            }
+                        }
                         is HashcatEvent.ParseError -> error("内核进度解析失败：${event.message}")
                         else -> Unit
                     }
@@ -107,7 +139,7 @@ internal class HashcatKernelCompiler(
             check(ready && result.exitCode in 0..1 && caches.size >= 3) {
                 "内核编译未完成（退出码 ${result.exitCode}）\n${log.takeIf { it.isFile }?.readText()?.takeLast(8192).orEmpty()}"
             }
-            check(current.steps.all { it.finishedAt != null }) { "存在未完成的内核编译步骤" }
+            check(current.steps.all { it.isFinished }) { "存在未完成的内核编译步骤" }
             val record = JSONObject().put("programHash", hash).put("environment", environment())
                 .put("files", JSONArray().apply { caches.forEach { file ->
                     check(file.isFile && file.length() > 0) { "编译缓存未保存" }
@@ -131,6 +163,19 @@ internal class HashcatKernelCompiler(
             if (current.state == HashcatKernelState.COMPILING) change { copy(state = HashcatKernelState.READY, stage = "内核编译完成") }
             synchronized(lock) { completion }.complete(Unit)
         }
+    }
+
+    private fun stepId(device: Int, kind: String, name: String): String = "$device:$kind:$name"
+
+    private fun stepLabel(device: Int, kind: String, name: String): String {
+        val prefix = when (kind) {
+            "PROGRAM" -> "编译程序"
+            "KERNEL" -> "创建内核"
+            "CACHE" -> "保存编译缓存"
+            else -> "计算设备自检"
+        }
+        val target = File(name).name
+        return if (device > 0) "设备${device}$prefix（$target）" else "$prefix（$target）"
     }
 
     private fun change(update: HashcatKernelSnapshot.() -> HashcatKernelSnapshot) {

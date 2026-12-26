@@ -80,7 +80,15 @@ data class HashcatStatusSnapshot(
 }
 
 sealed interface HashcatEvent {
-    data class KernelStep(val device: Int, val kind: String, val name: String, val finished: Boolean) : HashcatEvent
+    data class KernelPlan(val device: Int, val kind: String, val name: String) : HashcatEvent
+    data class KernelDetail(val device: Int, val kind: String, val name: String, val detail: String) : HashcatEvent
+    data class KernelStep(
+        val device: Int,
+        val kind: String,
+        val name: String,
+        val finished: Boolean,
+        val path: String? = null,
+    ) : HashcatEvent
     data object KernelReady : HashcatEvent
     data class StepProgress(
         val step: HashcatStep,
