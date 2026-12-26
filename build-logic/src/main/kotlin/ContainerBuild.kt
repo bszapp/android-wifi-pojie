@@ -42,7 +42,7 @@ abstract class StageTerminalLibTask : DefaultTask() {
         target.mkdirs()
 
         source.walkTopDown()
-            .filter { it.isFile && it.name in setOf("libterminal.so", "libhashcat.so") }
+            .filter { it.isFile && it.name in setOf("libterminal.so", "libhashcat.so", "libpcapparser.so") }
             .forEach { file ->
                 val destination = target.resolve(file.relativeTo(source))
                 destination.parentFile.mkdirs()
@@ -242,22 +242,24 @@ fun Project.configureContainerBuild() {
           -DANDROID_PLATFORM=android-24 \
           -DANDROID_STL=c++_static \
           -DAPP_GENERATED_JNI_DIR="${'$'}WORK_DIR/out"
-        "${'$'}CMAKE_BIN" --build ./build/native --target terminal hashcat
+        "${'$'}CMAKE_BIN" --build ./build/native --target terminal hashcat pcapparser
         mkdir -p "${'$'}OUTPUT_DIR/arm64-v8a"
-        find "${'$'}OUTPUT_DIR" -type f -name '*.so' ! -name 'libterminal.so' ! -name 'libhashcat.so' -delete
+        find "${'$'}OUTPUT_DIR" -type f -name '*.so' ! -name 'libterminal.so' ! -name 'libhashcat.so' ! -name 'libpcapparser.so' -delete
         install -m 755 ./out/arm64-v8a/libterminal.so "${'$'}OUTPUT_DIR/arm64-v8a/libterminal.so"
         install -m 755 ./out/arm64-v8a/libhashcat.so "${'$'}OUTPUT_DIR/arm64-v8a/libhashcat.so"
+        install -m 755 ./out/arm64-v8a/libpcapparser.so "${'$'}OUTPUT_DIR/arm64-v8a/libpcapparser.so"
     """.trimIndent()
 
     val buildTerminal = tasks.register<Exec>("buildTerminal") {
         group = "build"
         description =
-            "Builds libterminal.so and the executable JNI libhashcat.so from source with the Linux Android NDK."
+            "Builds libterminal.so, libhashcat.so and the executable JNI libpcapparser.so with the Linux Android NDK."
         dependsOn(buildRootfs)
         inputs.files(rootProject.fileTree("app/src/main/cpp"))
         inputs.file(rootProject.file("rftoolbuilder/downloads.sh"))
         outputs.file(generatedJniDir.map { it.file("arm64-v8a/libterminal.so") })
         outputs.file(generatedJniDir.map { it.file("arm64-v8a/libhashcat.so") })
+        outputs.file(generatedJniDir.map { it.file("arm64-v8a/libpcapparser.so") })
 
         if (isWindowsHost) {
             commandLine(

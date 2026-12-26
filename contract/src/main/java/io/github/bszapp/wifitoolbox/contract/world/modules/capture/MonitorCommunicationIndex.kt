@@ -13,11 +13,14 @@ class MonitorCommunicationIndex(context: Context, private val file: File = File(
         SQLiteDatabase.openOrCreateDatabase(file, null).apply {
             execSQL("DROP TABLE IF EXISTS records")
             execSQL("CREATE TABLE records(id INTEGER PRIMARY KEY, revision INTEGER, timestamp INTEGER, bssid TEXT, mac TEXT, ssid TEXT, name TEXT, type TEXT, content TEXT, status INTEGER, container INTEGER, matches INTEGER, data BLOB)")
-            execSQL("CREATE INDEX communication_time ON records(timestamp DESC,id DESC)")
             execSQL("CREATE INDEX communication_revision ON records(revision)")
             execSQL("CREATE INDEX communication_ap ON records(bssid,mac,id)")
             execSQL("CREATE INDEX communication_type ON records(type,id)")
             execSQL("CREATE INDEX communication_filters ON records(container,matches,id)")
+            execSQL("DROP TABLE IF EXISTS viewed")
+            execSQL("CREATE TABLE viewed(id INTEGER PRIMARY KEY)")
+            execSQL("DROP TABLE IF EXISTS pending_updates")
+            execSQL("CREATE TABLE pending_updates(id INTEGER PRIMARY KEY, token INTEGER UNIQUE)")
             execSQL("DROP TABLE IF EXISTS facets")
             execSQL("CREATE TABLE facets(kind TEXT,value TEXT,count INTEGER,PRIMARY KEY(kind,value))")
             execSQL("DROP TABLE IF EXISTS search_matches")
@@ -34,7 +37,6 @@ class MonitorCommunicationIndex(context: Context, private val file: File = File(
     private var latest = 0L
     private var fetchedThrough = 0L
     private var updateSequence = 0L
-    private val pendingUpdates = linkedMapOf<Long, Long>()
     private var keyword = ""
     private var searchCursor = 0L
     private var searchThrough = 0L
@@ -56,11 +58,21 @@ class MonitorCommunicationIndex(context: Context, private val file: File = File(
         if ((scope?.first ?: -1L) > generation) return
         if (scope?.first == generation && (scope?.second ?: -1L) > session) return
         if (scope == (generation to session)) return
+        if (scope?.second != session) db.execSQL("DELETE FROM viewed")
+        db.execSQL("DELETE FROM pending_updates")
         db.execSQL("DELETE FROM records")
         db.execSQL("DELETE FROM facets")
         db.execSQL("DELETE FROM search_matches")
         scope = generation to session; oldest = 1; latest = 0; fetchedThrough = 0; keyword = ""
-        pendingUpdates.clear(); searchCursor = 0; searchThrough = 0
+        searchCursor = 0; searchThrough = 0
+    }
+
+    @Synchronized fun markViewed(session: Long, id: String): Boolean {
+        if (scope?.second != session) return false
+        return db.compileStatement("INSERT OR IGNORE INTO viewed SELECT id FROM records WHERE id=?").use {
+            it.bindLong(1, id.toLong())
+            it.executeInsert() >= 0L
+        }
     }
 
     @Synchronized fun isCurrent(generation: Long, session: Long) = scope == (generation to session)
@@ -79,13 +91,26 @@ class MonitorCommunicationIndex(context: Context, private val file: File = File(
             db.rawQuery("SELECT data FROM records WHERE id<? OR id>?", arrayOf(nextOldest.toString(), nextLatest.toString())).use {
                 while (it.moveToNext()) { updateFacets(decode(it.getBlob(0)), -1); changed = true }
             }
+            db.execSQL("DELETE FROM viewed WHERE id<? OR id>?", arrayOf(nextOldest, nextLatest))
+            db.execSQL("DELETE FROM pending_updates WHERE id<? OR id>?", arrayOf(nextOldest, nextLatest))
             db.execSQL("DELETE FROM records WHERE id<? OR id>?", arrayOf(nextOldest, nextLatest))
             db.execSQL("DELETE FROM search_matches WHERE id<? OR id>?", arrayOf(nextOldest, nextLatest))
         }
         oldest = nextOldest; latest = nextLatest
         fetchedThrough = maxOf(fetchedThrough, oldest - 1)
-        pendingUpdates.keys.removeAll { it !in oldest..latest }
-        for (id in updated) if (id in oldest..latest) pendingUpdates[id] = ++updateSequence
+        if (updated.isNotEmpty()) {
+            db.beginTransaction()
+            try {
+                db.compileStatement("INSERT OR REPLACE INTO pending_updates VALUES(?,?)").use { statement ->
+                    for (id in updated) if (id in oldest..latest) {
+                        statement.bindLong(1, id)
+                        statement.bindLong(2, ++updateSequence)
+                        statement.executeInsert()
+                    }
+                }
+                db.setTransactionSuccessful()
+            } finally { db.endTransaction() }
+        }
         return changed
     }
 
@@ -101,13 +126,20 @@ class MonitorCommunicationIndex(context: Context, private val file: File = File(
     @Synchronized fun request(): Request? {
         val owner = scope ?: return null
         val missing = fetchedThrough < latest
-        val updates = pendingUpdates.entries.filter { it.key <= fetchedThrough }.take(if (missing) 50 else 100).map { it.key }
+        val updates = db.rawQuery("SELECT id FROM pending_updates WHERE id<=? ORDER BY token LIMIT ?",
+            arrayOf(fetchedThrough.toString(), if (missing) "50" else "100")).use { cursor ->
+            buildList { while (cursor.moveToNext()) add(cursor.getLong(0)) }
+        }
         val ids = ArrayList<Long>()
         // 缺失段与已更新的旧 ID 同批请求，双方总量不超过 100。
         if (missing) for (id in (fetchedThrough + 1)..minOf(latest, fetchedThrough + 100 - updates.size)) ids.add(id)
         ids.addAll(updates)
         if (ids.isEmpty()) return null
-        return Request(owner.first, owner.second, ids, ids.mapNotNull { id -> pendingUpdates[id]?.let { id to it } }.toMap(), keyword)
+        val tokens = db.rawQuery("SELECT id,token FROM pending_updates WHERE id IN (" + ids.joinToString(",") { "?" } + ")",
+            ids.map(Long::toString).toTypedArray()).use { cursor ->
+            buildMap { while (cursor.moveToNext()) put(cursor.getLong(0), cursor.getLong(1)) }
+        }
+        return Request(owner.first, owner.second, ids, tokens, keyword)
     }
 
     @Synchronized fun apply(request: Request, page: MonitorCommunicationPage): Boolean {
@@ -117,6 +149,20 @@ class MonitorCommunicationIndex(context: Context, private val file: File = File(
         announce(request.generation, page.range, longArrayOf())
         db.beginTransaction()
         try {
+            val retained = page.records.mapTo(hashSetOf()) { it.id.toLong() }
+            request.updateTokens.forEach { (id, token) ->
+                if (id in page.processedIds) db.execSQL("DELETE FROM pending_updates WHERE id=? AND token=?", arrayOf(id, token))
+            }
+            for (id in page.processedIds) {
+                if (id in retained) continue
+                val old = db.rawQuery("SELECT data FROM records WHERE id=?", arrayOf(id.toString())).use {
+                    if (it.moveToFirst()) decode(it.getBlob(0)) else null
+                }
+                if (old != null) updateFacets(old, -1)
+                db.execSQL("DELETE FROM viewed WHERE id=?", arrayOf(id))
+                db.execSQL("DELETE FROM records WHERE id=?", arrayOf(id))
+                db.execSQL("DELETE FROM search_matches WHERE id=?", arrayOf(id))
+            }
             for (record in page.records) {
                 if (record.id.toLong() !in oldest..latest) continue
                 val old = db.rawQuery("SELECT data FROM records WHERE id=?", arrayOf(record.id)).use {
@@ -143,9 +189,6 @@ class MonitorCommunicationIndex(context: Context, private val file: File = File(
         } finally { db.endTransaction() }
         val processed = page.processedIds.toSet()
         while (fetchedThrough < latest && fetchedThrough + 1 in processed) fetchedThrough++
-        request.updateTokens.forEach { (id, token) ->
-            if (id in processed && pendingUpdates[id] == token) pendingUpdates.remove(id)
-        }
         return true
     }
 
@@ -196,17 +239,22 @@ class MonitorCommunicationIndex(context: Context, private val file: File = File(
         val start = ((first / 32 - 1).coerceAtLeast(0)) * 32
         val limit = (last - start + 64).coerceIn(64, 256)
         val rows = mutableMapOf<Int, MonitorCommunicationRecord>()
-        db.rawQuery("SELECT data FROM records WHERE $where ORDER BY timestamp DESC,id DESC LIMIT ? OFFSET ?",
+        val viewed = mutableSetOf<String>()
+        db.rawQuery("SELECT data,id IN (SELECT id FROM viewed) FROM records WHERE $where ORDER BY id DESC LIMIT ? OFFSET ?",
             (args + limit.toString() + start.toString()).toTypedArray()).use {
             var index = start
-            while (it.moveToNext()) rows[index++] = decode(it.getBlob(0))
+            while (it.moveToNext()) {
+                val row = decode(it.getBlob(0))
+                rows[index++] = row
+                if (it.getInt(1) != 0) viewed.add(row.id)
+            }
         }
         fun distinct(column: String): Set<String> = db.rawQuery("SELECT value FROM facets WHERE kind=?", arrayOf(column)).use {
             buildSet { while (it.moveToNext()) add(it.getString(0)) }
         }
         val availability = MonitorCommunicationAvailability(distinct("bssid"), distinct("mac"), distinct("type"), distinct("content"),
             distinct("status").mapNotNull { it.toIntOrNull()?.takeIf { status -> status > 0 } }.toSet(), distinct("pair"))
-        return MonitorCommunicationWindow(session, count, rows, available = availability)
+        return MonitorCommunicationWindow(session, count, rows, viewed = viewed, available = availability)
     }
 
     private fun updateFacets(record: MonitorCommunicationRecord, delta: Int) {

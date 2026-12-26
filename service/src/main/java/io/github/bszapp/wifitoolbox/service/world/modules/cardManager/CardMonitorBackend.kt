@@ -16,14 +16,8 @@ internal class CardMonitorBackend(
         return endpoint
     }
 
-    override fun subscribe(endpoint: Long, sink: MonitorFlowBackend.Sink): AutoCloseable = managers.observeMonitor(
-        manager(endpoint),
-        object : CardManagerController.MonitorFrameSink {
-            override fun frame(header: ByteArray, bytes: ByteArray, offset: Int, length: Int) {
-                sink.frame(header, bytes, offset, length)
-            }
-        },
-    )
+    override fun subscribe(endpoint: Long): MonitorFlowBackend.Subscription =
+        managers.observeMonitor(manager(endpoint))
 
     override fun initialize(endpoint: Long) {
         managers.initializeMonitor(manager(endpoint))

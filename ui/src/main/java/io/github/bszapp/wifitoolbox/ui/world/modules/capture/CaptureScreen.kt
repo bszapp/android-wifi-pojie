@@ -47,7 +47,6 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.bszapp.wifitoolbox.contract.wifilist.*
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.*
 import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
-import io.github.bszapp.wifitoolbox.ui.component.BlockingLoadingDialog
 import io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator
 import io.github.bszapp.wifitoolbox.ui.navigation.Route
 import io.github.bszapp.wifitoolbox.ui.theme.LocalEnableBlur
@@ -79,7 +78,6 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
     val filters by model.filters.collectAsStateWithLifecycle()
     val worldCapture by model.worldCapture.collectAsStateWithLifecycle()
     val accessPoints by model.accessPoints.collectAsStateWithLifecycle()
-    val opening by model.opening.collectAsStateWithLifecycle()
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val showTop by remember { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0 } }
@@ -93,9 +91,6 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
     var showFilter by rememberSaveable { mutableStateOf(false) }
     var selector by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(model, initialBssid, initialDeviceMac, module) { model.open(initialBssid, initialDeviceMac, module) }
-    LaunchedEffect(opening?.snapshotId) {
-        model.takePreparedDetail()?.let { navigator.push(Route.CaptureDetail(it, module)) }
-    }
     LaunchedEffect(keyword) { delay(300); model.updateFilters(model.filters.value.copy(keyword = keyword)) }
     LaunchedEffect(list, model) {
         snapshotFlow {
@@ -141,10 +136,18 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
         Box((if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier).fillMaxSize()) {
             LazyColumn(state = list, modifier = Modifier.fillMaxSize().scrollEndHaptic().overScrollVertical()
                 .nestedScroll(scrollBehavior.nestedScrollConnection), contentPadding = padding, overscrollEffect = null) {
-                items(display.count, key = { display.rows[it]?.let { record -> "record:" + record.id } ?: "pending:$it" }, contentType = { "record" }) { index ->
+                items(display.count, key = { index ->
+                    // 停在顶部时固定首行位置，往下翻后仍按记录编号保持阅读位置。
+                    if (index == 0 && !showTop) "head:" + display.session
+                    else display.rows[index]?.let { record -> "record:" + record.id } ?: "pending:$index"
+                }, contentType = { "record" }) { index ->
                     val record = display.rows[index]
                     if (record == null) Text("加载中", modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp).padding(16.dp))
-                    else CaptureRecordRow(record, record.id in display.viewed) { model.prepareDetail(record) }
+                    else CaptureRecordRow(record, record.id in display.viewed) {
+                        if (navigator.current() is Route.Capture) {
+                            model.prepareDetail(record)?.let { navigator.push(Route.CaptureDetail(it, module)) }
+                        }
+                    }
                 }
                 item(key = "bottom-insets") { CaptureBottomInset() }
             }
@@ -169,15 +172,6 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
     }
     CaptureFilterSheet(showFilter, selector, filters, accessPoints.map { it.asAccessPoint() }, display.available,
         onSelector = { selector = it }, onChange = model::updateFilters, onDismiss = { showFilter = false })
-    BlockingLoadingDialog(visible = opening != null && opening?.snapshotId == null,
-        operationId = opening?.operationId ?: 0L, text = "正在获取完整详情",
-        interruptionWarning = "取消本次详情读取，录制继续运行。", onInterrupt = { model.cancelOpening() }) {
-        val value = opening
-        if (value != null && value.total > 0) {
-            Text(formatMonitorByteCount(value.bytes) + " / " + formatMonitorByteCount(value.total), style = MiuixTheme.textStyles.footnote1)
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), progress = (value.bytes.toDouble() / value.total).toFloat())
-        }
-    }
     MonitorCaptureClearSheet(worldCapture?.clearProgress, model::interruptClear)
 }
 
@@ -187,7 +181,15 @@ internal fun CaptureRecordRow(record: MonitorCommunicationRecord, viewed: Boolea
     val time = remember(record.timestampUnixMillis) { SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(record.timestampUnixMillis)) }
     Column(Modifier.fillMaxWidth().alpha(if (viewed) .5f else 1f).clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 12.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (record.handshake != null) Icon(Icons.Rounded.WifiLock, null, Modifier.size(36.dp), tint = colors.primary)
+            val icon = when (record.type) {
+                MonitorCommunicationType.WPA_HANDSHAKE -> Icons.Rounded.WifiLock
+                MonitorCommunicationType.DHCP -> Icons.Rounded.Router
+                MonitorCommunicationType.ARP -> Icons.Rounded.Lan
+                MonitorCommunicationType.ICMP -> Icons.Rounded.NetworkPing
+                MonitorCommunicationType.TCP, MonitorCommunicationType.UDP -> Icons.Rounded.SwapVert
+                else -> null
+            }
+            if (icon != null) Icon(icon, null, Modifier.size(36.dp), tint = colors.primary)
             else CaptureFavicon(record.domain)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -195,10 +197,9 @@ internal fun CaptureRecordRow(record: MonitorCommunicationRecord, viewed: Boolea
                         style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(time, style = MiuixTheme.textStyles.footnote2, color = colors.onSurfaceVariantSummary)
                 }
-                Text("#" + record.id + " · " + record.domain.ifBlank { record.destination }, style = MiuixTheme.textStyles.footnote2,
+                Text("#" + record.id + "  " + record.domain.ifBlank { record.destination }, style = MiuixTheme.textStyles.footnote2,
                     color = colors.onSurfaceVariantSummary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(record.handshake?.let { "WPA/WPA2握手 · ${record.ssid} · ${handshakeStatusText(it)}" }
-                    ?: listOf(record.method.ifBlank { record.type.name }, record.url.ifBlank { record.summary }).joinToString(" "),
+                Text(captureRecordSummary(record),
                     style = MiuixTheme.textStyles.body2, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     val status = when {
@@ -210,12 +211,9 @@ internal fun CaptureRecordRow(record: MonitorCommunicationRecord, viewed: Boolea
                     }
                     Text(status, modifier = Modifier.weight(1f), style = MiuixTheme.textStyles.footnote2,
                         color = if (record.statusCode >= 400) colors.error else colors.primary)
-                    Text(record.handshake?.let { "${it.exportPacketCount} 包" + when {
-                        it.status == MonitorHandshakeStatus.IN_PROGRESS -> " · 结束后计算用时"
-                        it.durationMillis != null -> " · ${formatHandshakeDuration(it.durationMillis)}"
-                        else -> " · 未知状态"
-                    } }
-                        ?: ("↑ " + formatMonitorByteCount(record.uploadBytes) + "  ↓ " + formatMonitorByteCount(record.downloadBytes)),
+                    Text(record.handshake?.let {
+                        if (it.durationMillis != null) formatHandshakeDuration(it.durationMillis) else handshakeStatusText(it)
+                    } ?: ("上传" + formatMonitorByteCount(record.uploadBytes) + "  下载" + formatMonitorByteCount(record.downloadBytes)),
                         style = MiuixTheme.textStyles.footnote2, color = colors.onSurfaceVariantSummary)
                 }
             }
@@ -320,16 +318,17 @@ fun CaptureDetailScreen(route: Route.CaptureDetail, model: CaptureDetailViewMode
 private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetailViewModel) {
     val navigator = LocalNavigator.current
     val display by model.state.collectAsStateWithLifecycle()
-    val channel by model.channel.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val list = rememberLazyListState()
     val scrollBehavior = MiuixScrollBehavior()
     val backdrop = rememberBlurBackdrop(LocalEnableBlur.current)
     val colors = MiuixTheme.colorScheme
-    val record = display.record
+    val record = display.record ?: if (display.error == null) model.initialRecord(route.snapshotId, route.moduleId) else null
     var response by rememberSaveable { mutableStateOf(false) }
     var tab by rememberSaveable { mutableStateOf(0) }
-    var hex by rememberSaveable { mutableStateOf(false) }
+    var hexChoice by rememberSaveable(response) { mutableStateOf<Boolean?>(null) }
+    val binary = record?.type == MonitorCommunicationType.TCP && display.binary
+    val hex = hexChoice ?: binary
     var wrap by rememberSaveable { mutableStateOf(true) }
     var search by rememberSaveable { mutableStateOf(false) }
     var keyword by rememberSaveable { mutableStateOf("") }
@@ -353,6 +352,7 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
         if (response) "响应体" else "请求体") else listOf("总览", "原始")
     val selected = tab.coerceIn(0, tabs.lastIndex)
     val wanted = when {
+        selected == 0 && !http && record?.type != MonitorCommunicationType.TCP -> MonitorCommunicationChannel.DETAIL
         http && selected == 2 -> if (response) MonitorCommunicationChannel.RESPONSE_HEADERS else MonitorCommunicationChannel.REQUEST_HEADERS
         http && selected == 3 && hex -> if (response) MonitorCommunicationChannel.RAW_RESPONSE_BODY else MonitorCommunicationChannel.RAW_REQUEST_BODY
         http && selected == 3 -> if (response) MonitorCommunicationChannel.RESPONSE_BODY else MonitorCommunicationChannel.REQUEST_BODY
@@ -362,8 +362,15 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
         record?.type == MonitorCommunicationType.TCP -> if (response) MonitorCommunicationChannel.RAW_DOWNLOAD else MonitorCommunicationChannel.RAW_UPLOAD
         else -> MonitorCommunicationChannel.DETAIL
     }
-    LaunchedEffect(wanted) { model.selectChannel(wanted) }
-    LaunchedEffect(channel, selected, hex) { list.scrollToItem(0) }
+    val bodyChannel = when {
+        record == null || handshake != null -> null
+        selected != 0 -> wanted
+        record.type == MonitorCommunicationType.HTTP || record.type == MonitorCommunicationType.HTTPS ||
+            record.type == MonitorCommunicationType.UDP -> null
+        else -> wanted
+    }
+    LaunchedEffect(model, route, bodyChannel) { model.selectChannel(bodyChannel) }
+    LaunchedEffect(wanted, selected, hex) { list.scrollToItem(0) }
     LaunchedEffect(list, model) {
         snapshotFlow {
             list.layoutInfo.visibleItemsInfo.mapNotNull { (it.key as? String)?.removePrefix("body:")?.toIntOrNull() }
@@ -402,35 +409,35 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
                 if (record != null) CaptureBadge(if (response && record.statusCode > 0) record.statusCode.toString()
                     else record.method.ifBlank { record.protocol.ifBlank { record.type.name } })
             }
+            display.error?.let { Text(it, color = colors.error, modifier = Modifier.padding(12.dp), style = MiuixTheme.textStyles.body2) }
             if (selected == 0) {
                 LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth().scrollEndHaptic().overScrollVertical()
                     .nestedScroll(scrollBehavior.nestedScrollConnection), overscrollEffect = null) {
                     item {
                         if (record != null && handshake != null) CaptureHandshakeContent(record, model)
-                        else CaptureOverview(record, response)
+                        else if (record != null || display.error == null) CaptureOverview(record, response, display.chunks[0], binary)
                     }
                     item { CaptureBottomInset() }
                 }
             } else {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    CaptureTextMode("Text", !hex || !hexAllowed || selected == 2) { hex = false }
-                    if (hexAllowed && selected != 2) CaptureTextMode("Hex", hex) { hex = true }
+                    CaptureTextMode("文本", !hex || !hexAllowed || selected == 2) { hexChoice = false }
+                    if (hexAllowed && selected != 2) CaptureTextMode("十六进制", hex) { hexChoice = true }
                     Spacer(Modifier.weight(1f))
                     CaptureAction(Icons.Rounded.Search, "搜索当前已加载内容") { search = !search }
                     CaptureAction(Icons.Rounded.WrapText, if (wrap) "关闭换行" else "启用换行", selected = wrap) { wrap = !wrap }
                     CaptureAction(Icons.Rounded.ContentCopy, "复制当前已加载内容") {
-                        val text = display.chunks.entries.sortedBy { it.key }.joinToString("\n") { (page, bytes) ->
-                            if (hex && hexAllowed && selected != 2) captureHex(bytes, page * 65536L) else bytes.toString(Charsets.UTF_8)
-                        }
+                        val text = if (hex && hexAllowed && selected != 2) {
+                            display.chunks.toSortedMap().entries.joinToString("\n") { (page, bytes) -> captureHex(bytes, page * 65536L) }
+                        } else captureLoadedText(display.chunks)
                         captureCopy(context, text, "已复制当前加载内容")
                     }
-                    CaptureAction(Icons.Rounded.FileDownload, "导出此部分") { export(channel) }
+                    CaptureAction(Icons.Rounded.FileDownload, "导出此部分") { export(wanted) }
                 }
                 if (search) Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     TextField(value = keyword, onValueChange = { keyword = it }, singleLine = true, label = "在当前加载区域查找", modifier = Modifier.weight(1f))
                     CaptureAction(Icons.Rounded.Close, "关闭查找") { search = false; keyword = "" }
                 }
-                display.error?.let { Text(it, color = colors.error, modifier = Modifier.padding(12.dp), style = MiuixTheme.textStyles.body2) }
                 if (display.exporting) Text("正在导出", modifier = Modifier.padding(horizontal = 16.dp), style = MiuixTheme.textStyles.footnote2)
                 val horizontal = rememberScrollState()
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
@@ -439,8 +446,12 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
                     LazyColumn(state = list, modifier = Modifier.fillMaxSize().scrollEndHaptic().overScrollVertical()
                         .nestedScroll(scrollBehavior.nestedScrollConnection), overscrollEffect = null,
                         contentPadding = PaddingValues(vertical = 8.dp)) {
-                        if (display.totalBytes == 0L) item {
-                            Text(if (response && http && record?.statusCode == 0) "未捕获响应" else "暂未捕获到此部分内容",
+                        if (display.totalBytes == 0L && display.error == null) item {
+                            Text(when {
+                                0 !in display.chunks -> "加载中"
+                                response && http && record.statusCode == 0 -> "未捕获响应"
+                                else -> "暂未捕获到此部分内容"
+                            },
                                 color = colors.onSurfaceVariantSummary, modifier = Modifier.padding(16.dp), style = MiuixTheme.textStyles.body2)
                         }
                         items(((display.totalBytes + 4095) / 4096).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), key = { "body:$it" }) { index ->
@@ -463,6 +474,15 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
             if (record?.type == MonitorCommunicationType.DNS) BasicComponent(title = "DNS 报文（二进制）", onClick = {
                 showExports = false; export(MonitorCommunicationChannel.RAW_DNS)
             })
+            if (record?.type in listOf(MonitorCommunicationType.DHCP, MonitorCommunicationType.ARP,
+                    MonitorCommunicationType.ICMP, MonitorCommunicationType.UDP, MonitorCommunicationType.OTHER) || record?.protocol == "QUIC") {
+                if ((record?.uploadBytes ?: 0) > 0) BasicComponent(title = "上行原始字节", onClick = {
+                    showExports = false; export(MonitorCommunicationChannel.RAW_UPLOAD)
+                })
+                if ((record?.downloadBytes ?: 0) > 0) BasicComponent(title = "下行原始字节", onClick = {
+                    showExports = false; export(MonitorCommunicationChannel.RAW_DOWNLOAD)
+                })
+            }
             if (tcp && (record?.type != MonitorCommunicationType.HTTP || record.tcpStreamId.isNotEmpty())) {
                 BasicComponent(title = "上行 TCP 流（二进制）", onClick = { showExports = false; export(MonitorCommunicationChannel.RAW_UPLOAD) })
                 BasicComponent(title = "下行 TCP 流（二进制）", onClick = { showExports = false; export(MonitorCommunicationChannel.RAW_DOWNLOAD) })
@@ -471,7 +491,7 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
                 BasicComponent(title = "HTTP 请求（原始字节）", onClick = { showExports = false; export(MonitorCommunicationChannel.RAW_REQUEST) })
                 BasicComponent(title = "HTTP 响应（原始字节）", onClick = { showExports = false; export(MonitorCommunicationChannel.RAW_RESPONSE) })
             }
-            BasicComponent(title = "当前通道（完整内容）", onClick = { showExports = false; export(channel) })
+            BasicComponent(title = "当前通道（完整内容）", onClick = { showExports = false; export(wanted) })
         }
     }
 }
@@ -515,11 +535,12 @@ private fun CaptureHandshakeContent(record: MonitorCommunicationRecord, model: C
 }
 
 @Composable
-internal fun CaptureOverview(record: MonitorCommunicationRecord?, response: Boolean) {
+internal fun CaptureOverview(record: MonitorCommunicationRecord?, response: Boolean, head: ByteArray?, binary: Boolean) {
     if (record == null) { Text("加载中", modifier = Modifier.padding(16.dp)); return }
     val colors = MiuixTheme.colorScheme
     val context = LocalContext.current
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        CaptureProtocolOverview(record, head, binary)
         if (record.url.isNotBlank()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("URL", style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
@@ -534,28 +555,24 @@ internal fun CaptureOverview(record: MonitorCommunicationRecord?, response: Bool
             if (record.statusCode == 0) "未捕获响应" else record.statusCode.toString())
         if (record.contentType.isNotBlank()) CaptureKeyValue("内容类型", record.contentType)
         if (record.domain.isNotBlank()) CaptureKeyValue("域名", record.domain)
-        CaptureKeyValue("数据大小", formatMonitorByteCount(if (response) record.downloadBytes else record.uploadBytes))
+        val directional = record.type == MonitorCommunicationType.TCP || record.type == MonitorCommunicationType.HTTP
+        if (directional) CaptureKeyValue(if (response) "下行数据" else "上行数据",
+            formatMonitorByteCount(if (response) record.downloadBytes else record.uploadBytes))
         Spacer(Modifier.height(20.dp))
         Text("连接", style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Medium)
         Spacer(Modifier.height(10.dp))
         CaptureKeyValue("时间", formatHandshakeStartTime(record.timestampUnixMillis))
-        CaptureKeyValue("来源地址", if (response) record.destination else record.source)
-        CaptureKeyValue("目标地址", if (response) record.source else record.destination)
+        CaptureKeyValue("来源地址", if (directional && response) record.destination else record.source)
+        CaptureKeyValue("目标地址", if (directional && response) record.source else record.destination)
         CaptureKeyValue("网络", record.ssid.ifBlank { "<未知网络>" })
         CaptureKeyValue("接入点", record.bssid)
         if (record.deviceName.isNotBlank()) CaptureKeyValue("设备名称", record.deviceName)
-        CaptureKeyValue("设备 MAC", record.deviceMac)
-        CaptureKeyValue("上传", formatMonitorByteCount(record.uploadBytes))
-        CaptureKeyValue("下载", formatMonitorByteCount(record.downloadBytes))
-        if (record.type == MonitorCommunicationType.HTTPS) {
-            Spacer(Modifier.height(16.dp))
-            Text("HTTPS 正文保持加密，仅展示捕获到的域名和双向数据量。", style = MiuixTheme.textStyles.body2, color = colors.onSurfaceVariantSummary)
-        }
+        CaptureKeyValue("设备MAC", record.deviceMac)
     }
 }
 
 @Composable
-private fun CaptureKeyValue(key: String, value: String) {
+internal fun CaptureKeyValue(key: String, value: String) {
     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(key, modifier = Modifier.width(100.dp), style = MiuixTheme.textStyles.body2, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
         SelectionContainer(Modifier.weight(1f)) { Text(value, style = MiuixTheme.textStyles.body2) }
@@ -671,8 +688,25 @@ private fun CaptureBottomInset() {
 }
 
 private fun captureCopy(context: Context, text: String, message: String = "已复制到剪贴板") {
-    (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("抓包数据", text))
-    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    val result = try {
+        (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("抓包数据", text))
+        message
+    } catch (_: Exception) {
+        "复制失败，可使用导出保存完整内容"
+    }
+    Toast.makeText(context, result, Toast.LENGTH_SHORT).show()
+}
+
+/** 连续页先拼接字节再解码，只有跨过未加载页时才保留分隔。 */
+private fun captureLoadedText(chunks: Map<Int, ByteArray>): String {
+    val bytes = java.io.ByteArrayOutputStream()
+    var previous = -1
+    for ((page, data) in chunks.toSortedMap()) {
+        if (previous >= 0 && page != previous + 1) bytes.write(10)
+        bytes.write(data)
+        previous = page
+    }
+    return bytes.toString("UTF-8")
 }
 
 private fun captureBytes(chunks: Map<Int, ByteArray>, offset: Long, count: Int): ByteArray {

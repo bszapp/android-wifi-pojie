@@ -115,29 +115,17 @@ class MonitorCommunicationStore:
             self.db.execute("CREATE TEMP TABLE retained_ids(id INTEGER PRIMARY KEY, oldId INTEGER UNIQUE)")
             self.db.execute("INSERT INTO retained_ids(oldId) SELECT id FROM previous.records WHERE retainName>0 ORDER BY id")
             self.db.execute("""INSERT INTO records
-                SELECT m.id,r.bssid,r.mac,r.metadata,r.revision,r.retainName,r.sourceId
+                SELECT -m.id,r.bssid,r.mac,r.metadata,r.revision,r.retainName,r.sourceId
                 FROM retained_ids m JOIN previous.records r ON r.id=m.oldId""")
             self.db.execute("""INSERT INTO chunks
-                SELECT m.id,c.channel,c.part,c.start,c.offset,c.size,c.lineEnd,c.storage
+                SELECT -m.id,c.channel,c.part,c.start,c.offset,c.size,c.lineEnd,c.storage
                 FROM retained_ids m CROSS JOIN previous.chunks c WHERE c.id=m.oldId""")
             self.db.execute("DROP TABLE retained_ids")
-            for record_id, bssid, mac, text, revision in self.db.execute(
-                    "SELECT id,bssid,mac,metadata,revision FROM records ORDER BY id"):
-                metadata = json.loads(text)
-                metadata["id"] = str(record_id)
-                self.db.execute("UPDATE records SET metadata=? WHERE id=?", (encode_json(metadata), record_id))
-                self.latest = record_id
-                self.revision = max(self.revision, revision)
-                summary = self._bump((bssid, mac), added=True, parsed_delta=int(self._is_parsed(metadata)))
-                summary[1] = max(summary[1] - 1, revision)
-                self._index(record_id, encode_json(metadata))
-                for channel, offset, size, storage in self.db.execute(
-                        "SELECT channel,offset,size,storage FROM chunks WHERE id=? ORDER BY channel,part", (record_id,)):
-                    if channel in TEXT_CHANNELS:
-                        self.files[storage].seek(offset)
-                        self._index(record_id, self.files[storage].read(size).decode("utf-8", errors="replace"))
+            # Negative internal keys keep the retained sources and their content outside the public ID range.
+            self.db.execute("UPDATE records SET metadata=json_set(metadata,'$.id',CAST(id AS TEXT))")
         self.db.execute("DETACH DATABASE previous")
-        self.identities = {key: value for key, value in self.identities.items() if key in self.summaries}
+        self.identities = {key: self.identities[key] for key in self.db.execute(
+            "SELECT DISTINCT bssid,mac FROM records") if key in self.identities}
 
     def _index(self, record_id, text):
         if text.strip():
@@ -166,7 +154,7 @@ class MonitorCommunicationStore:
         if self.identities.get(key) == value:
             return
         self.identities[key] = value
-        for record_id, text in self.db.execute("SELECT id,metadata FROM records WHERE bssid=? AND mac=?", key):
+        for record_id, text in self.db.execute("SELECT id,metadata FROM records WHERE id>0 AND bssid=? AND mac=?", key):
             metadata = json.loads(text)
             metadata["ssid"], metadata["deviceName"] = value
             self.revision += 1
@@ -190,6 +178,9 @@ class MonitorCommunicationStore:
         text = encode_json(metadata)
         if len(text.encode("utf-8")) > 8192:
             raise ValueError("通信摘要超出大小上限")
+        if record_id < 0:
+            self.db.execute("UPDATE records SET metadata=? WHERE id=?", (text, record_id))
+            return
         if row and text == row[1]:
             return
         retain = 2 if handshake else int(bool(event.get("retainDeviceName")))
@@ -246,6 +237,8 @@ class MonitorCommunicationStore:
         stream.write(data)
         self.db.execute("INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?)",
                         (record_id, channel, part, start, offset, len(data), lines + data.count(b"\n"), storage))
+        if record_id < 0:
+            return
         if channel in TEXT_CHANNELS or event.get("searchable"):
             # 保留相邻分块的重叠部分，支持搜索跨块单词。
             previous = self._read(record_id, channel, max(0, start - 1024), min(start, 1024))
@@ -354,7 +347,7 @@ class MonitorCommunicationStore:
     def _detail(self, record_id, bssid, mac, cursor, channel):
         if channel not in CHANNELS:
             raise ValueError("无效的通信正文通道")
-        row = self.db.execute("SELECT metadata,revision FROM records WHERE id=? AND bssid=? AND mac=?",
+        row = self.db.execute("SELECT metadata,revision FROM records WHERE id>0 AND id=? AND bssid=? AND mac=?",
                               (record_id, bssid, mac)).fetchone()
         if row is None:
             raise ValueError("通信记录不存在")

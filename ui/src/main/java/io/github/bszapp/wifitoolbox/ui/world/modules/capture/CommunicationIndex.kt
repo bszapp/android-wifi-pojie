@@ -31,7 +31,6 @@ internal class CaptureCommunicationIndex(
     private var session = -1L
     private var cursor = -1L
     private var closed = false
-    private val viewed = mutableSetOf<String>()
 
     suspend fun window(
         query: MonitorCommunicationQuery,
@@ -45,7 +44,6 @@ internal class CaptureCommunicationIndex(
         )
         if (session != update.range.sessionGeneration || update.reset) {
             generation++
-            if (session != update.range.sessionGeneration) viewed.clear()
             session = update.range.sessionGeneration
         }
         index.announce(generation, update.range, update.ids)
@@ -75,11 +73,13 @@ internal class CaptureCommunicationIndex(
             if (!index.applySearch(request, page)) break
         }
         val result = index.window(generation, query, first, last)
-        result.copy(viewed = result.rows.values.mapNotNull { it.id.takeIf(viewed::contains) }.toSet())
+        result.copy(
+            pendingSync = update.ids.size == 100 || index.request() != null || index.searchRequest() != null,
+        )
     }
 
-    fun markViewed(owner: Long, record: String) = synchronized(viewed) {
-        if (!closed && owner == session) viewed.add(record) else false
+    suspend fun markViewed(owner: Long, record: String) = lock.withLock {
+        !closed && owner == session && index.markViewed(owner, record)
     }
 
     suspend fun close() = lock.withLock {

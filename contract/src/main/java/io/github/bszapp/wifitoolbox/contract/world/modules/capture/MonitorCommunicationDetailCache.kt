@@ -7,17 +7,64 @@ import io.github.bszapp.wifitoolbox.contract.wifilist.*
 import java.io.DataOutputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.util.UUID
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** App 所有的只读详情快照。正文全部落盘，每块与单次 IPC 限制为 64 KiB。 */
 class MonitorCommunicationDetailCache(private val context: Context, private val folder: String = "capture-details") {
-    private data class Channel(val size: Long, val complete: Boolean)
+    private data class Channel(val size: Long, val complete: Boolean, val binary: Boolean)
+
+    /** 在现有落盘路径中检验UTF-8。compact保留跨页字符，最后才判定不完整的尾部。 */
+    private class StreamPreview {
+        private val decoder = Charsets.UTF_8.newDecoder()
+        private val input = ByteBuffer.allocate(4096)
+        private val output = CharBuffer.allocate(4096)
+        var binary = false
+            private set
+
+        fun append(bytes: ByteArray, count: Int) {
+            if (binary) return
+            for (i in 0 until count) {
+                val value = bytes[i].toInt()
+                if (value in 0..8 || value in 14..31 || value == 127) {
+                    binary = true
+                    return
+                }
+            }
+            var offset = 0
+            while (offset < count) {
+                val size = minOf(input.remaining(), count - offset)
+                input.put(bytes, offset, size)
+                offset += size
+                input.flip()
+                output.clear()
+                if (decoder.decode(input, output, false).isError) {
+                    binary = true
+                    return
+                }
+                input.compact()
+            }
+        }
+
+        fun finish(): Boolean {
+            if (binary) return true
+            input.flip()
+            output.clear()
+            // Android解码器可能将未结束的字节保存在内部，flush才会报告残缺字符。
+            if (decoder.decode(input, output, true).isError || input.hasRemaining()) return true
+            return decoder.flush(output).isError
+        }
+    }
     private data class Snapshot(val directory: File, val session: Long, @Volatile var record: MonitorCommunicationRecord,
         @Volatile var channels: Map<MonitorCommunicationChannel, Channel>, val valid: () -> Boolean,
-        @Volatile var needsRefresh: Boolean = true, @Volatile var released: Boolean = false,
-        var refreshVersion: Long = 0L)
+        @Volatile var needsRefresh: Boolean = false, @Volatile var released: Boolean = false,
+        var refreshVersion: Long = 0L, val refreshLock: Mutex = Mutex(),
+        var active: File = File(directory, "0"))
     private val snapshots = mutableMapOf<String, Snapshot>()
     private val root by lazy {
         File(context.cacheDir, folder).apply {
@@ -36,49 +83,56 @@ class MonitorCommunicationDetailCache(private val context: Context, private val 
     suspend fun prepare(session: Long, id: String, valid: () -> Boolean,
         read: (String, Long, MonitorCommunicationChannel) -> MonitorCommunicationDetailPage,
         progress: (Long, Long) -> Unit): String {
+        check(valid()) { "抓包数据已重置" }
+        val initial = read(id, 0, MonitorCommunicationChannel.DETAIL)
+        val record = requireNotNull(initial.record) { "通信记录不存在" }
+        // 完整快照先冻结各通道长度，录制继续增长不会延长本次预取。
+        val heads = MonitorCommunicationChannel.entries.associateWith { channel ->
+            currentCoroutineContext().ensureActive()
+            check(valid()) { "抓包数据已重置" }
+            val sourceId = record.tcpStreamId.takeIf { it.isNotEmpty() && channel in STREAM_CHANNELS } ?: id
+            if (channel == MonitorCommunicationChannel.DETAIL) initial
+            else if (record.handshake != null) initial.copy(channel = channel, bytes = byteArrayOf(), totalBytes = 0, nextCursor = -1)
+            else read(sourceId, 0, channel)
+        }
+        return store(session, record, valid, heads, { source, cursor, channel -> read(source, cursor, channel) }, progress)
+    }
+
+    /** 页面只请求当前通道。首块可直接展示，导出仍须等待整个通道落盘。 */
+    suspend fun prepareChannel(session: Long, head: MonitorCommunicationDetailPage,
+        valid: () -> Boolean, read: suspend (Long) -> MonitorCommunicationDetailPage,
+        preview: suspend (MonitorCommunicationDetailPage) -> Unit): String {
+        currentCoroutineContext().ensureActive()
+        check(valid()) { "抓包数据已重置" }
+        val metadata = requireNotNull(head.record) { "通信记录不存在" }
+        check(head.sessionGeneration == session && head.recordId == metadata.id) { "通信详情已变更" }
+        return store(session, metadata, valid, mapOf(head.channel to head), { _, cursor, _ -> read(cursor) },
+            progress = { _, _ -> }, preview = preview)
+    }
+
+    private suspend fun store(session: Long, record: MonitorCommunicationRecord, valid: () -> Boolean,
+        heads: Map<MonitorCommunicationChannel, MonitorCommunicationDetailPage>,
+        read: suspend (String, Long, MonitorCommunicationChannel) -> MonitorCommunicationDetailPage,
+        progress: (Long, Long) -> Unit, preview: (suspend (MonitorCommunicationDetailPage) -> Unit)? = null): String {
         val token = UUID.randomUUID().toString()
         val directory = File(root, token).apply { check(mkdir()) }
         var committed = false
         try {
             fun checkCurrent() { check(valid()) { "抓包数据已重置" } }
             checkCurrent()
-            val initial = read(id, 0, MonitorCommunicationChannel.DETAIL)
-            val record = requireNotNull(initial.record) { "通信记录不存在" }
-            // 先冻结每个通道的长度，再逐块复制；录制继续增长不会延长本次预取。
-            val heads = MonitorCommunicationChannel.entries.associateWith { channel ->
-                currentCoroutineContext().ensureActive()
-                checkCurrent()
-                val sourceId = record.tcpStreamId.takeIf { it.isNotEmpty() && channel in STREAM_CHANNELS } ?: id
-                if (channel == MonitorCommunicationChannel.DETAIL) initial
-                else if (record.handshake != null) initial.copy(channel = channel, bytes = byteArrayOf(), totalBytes = 0, nextCursor = -1)
-                else read(sourceId, 0, channel)
-            }
             val total = heads.values.sumOf { it.totalBytes }
             var copied = 0L
             progress(0, total)
-            for ((channel, head) in heads) {
-                val sourceId = record.tcpStreamId.takeIf { it.isNotEmpty() && channel in STREAM_CHANNELS } ?: id
-                File(directory, channel.name).outputStream().buffered().use { output ->
-                    DataOutputStream(File(directory, channel.name + ".lines").outputStream().buffered()).use { lines ->
-                        var cursor = 0L
-                        var page = head
-                        while (cursor < head.totalBytes) {
-                            currentCoroutineContext().ensureActive()
-                            checkCurrent()
-                            val count = minOf(page.bytes.size.toLong(), head.totalBytes - cursor).toInt()
-                            check(count > 0 && page.cursor == cursor && page.sessionGeneration == session) { "通信详情预取未前进" }
-                            lines.writeLong(page.startLine)
-                            output.write(page.bytes, 0, count)
-                            cursor += count; copied += count
-                            progress(copied, total)
-                            if (cursor < head.totalBytes) page = read(sourceId, cursor, channel)
-                        }
-                    }
-                }
+            val active = File(directory, "0").apply { check(mkdir()) }
+            val channels = heads.mapValues { (channel, head) ->
+                val info = copyChannel(active, session, channel, head, ::checkCurrent,
+                    { cursor -> read(head.recordId, cursor, channel) }, { progress(copied + it, total) }, preview)
+                copied += head.totalBytes
+                info
             }
             checkCurrent()
             synchronized(snapshots) {
-                snapshots[token] = Snapshot(directory, session, record, heads.mapValues { Channel(it.value.totalBytes, it.value.complete) }, valid)
+                snapshots[token] = Snapshot(directory, session, record, channels, valid)
             }
             committed = true
             return token
@@ -101,51 +155,88 @@ class MonitorCommunicationDetailCache(private val context: Context, private val 
         }
     }
 
-    /** 服务通知后只追加各通道新增的字节；全部落盘后原子发布新长度和元数据。 */
+    // 服务游标沿用原有偏移。被滚动淘汰的数据不占本地文件空间，也不写入占位字节。
+    private suspend fun copyChannel(directory: File, session: Long, channel: MonitorCommunicationChannel,
+        head: MonitorCommunicationDetailPage, checkCurrent: () -> Unit,
+        read: suspend (Long) -> MonitorCommunicationDetailPage, progress: (Long) -> Unit = {},
+        firstPage: (suspend (MonitorCommunicationDetailPage) -> Unit)? = null): Channel {
+        var written = 0L
+        require(head.sessionGeneration == session && head.totalBytes >= 0)
+        val preview = if (channel in STREAM_CHANNELS && head.record?.type == MonitorCommunicationType.TCP) StreamPreview() else null
+        File(directory, channel.name).outputStream().buffered().use { output ->
+            DataOutputStream(File(directory, channel.name + ".lines").outputStream().buffered()).use { lines ->
+                var cursor = 0L
+                while (cursor < head.totalBytes) {
+                    currentCoroutineContext().ensureActive()
+                    checkCurrent()
+                    val page = if (cursor == 0L) head else read(cursor)
+                    check(page.sessionGeneration == session && page.channel == channel && page.recordId == head.recordId &&
+                        page.cursor >= cursor && page.bytes.size <= 65536) {
+                        "通信详情游标无效"
+                    }
+                    val next = if (page.nextCursor < 0) page.totalBytes else page.nextCursor
+                    check(next > cursor && next >= page.cursor + page.bytes.size) { "通信详情预取未前进" }
+                    val count = minOf(page.bytes.size.toLong(), (head.totalBytes - page.cursor).coerceAtLeast(0)).toInt()
+                    val boundary = ((65536 - written % 65536) % 65536).toInt()
+                    if (boundary < count) {
+                        var line = page.startLine
+                        for (i in 0 until boundary) if (page.bytes[i] == 10.toByte()) line++
+                        lines.writeLong(line)
+                    }
+                    preview?.append(page.bytes, count)
+                    output.write(page.bytes, 0, count)
+                    written += count
+                    cursor = minOf(next, head.totalBytes)
+                    progress(cursor)
+                    if (page === head && firstPage != null && written > 0 && cursor < head.totalBytes) {
+                        checkCurrent()
+                        // 首块只公布实际可读的本地字节，不能把已淘汰的服务游标当成本地偏移。
+                        firstPage(head.copy(cursor = 0, previousCursor = -1, nextCursor = -1, totalBytes = written,
+                            complete = false, binary = preview?.binary == true))
+                    }
+                }
+            }
+        }
+        return Channel(written, head.complete, preview?.finish() == true)
+    }
+
+    /** 滚动淘汰可能改变旧页。所有通道成功落盘后，再一起切换读取目录。 */
     suspend fun refresh(changedIds: Set<String>, onlyToken: String? = null, read: (String, String, String, Long, MonitorCommunicationChannel) -> MonitorCommunicationDetailPage) {
         val targets = synchronized(snapshots) { if (onlyToken == null) snapshots.values.toList() else listOfNotNull(snapshots[onlyToken]) }
-        for (snapshot in targets) {
+        for (snapshot in targets) snapshot.refreshLock.withLock {
             if (!snapshot.valid() || snapshot.released || (!snapshot.needsRefresh &&
-                snapshot.record.id !in changedIds && snapshot.record.tcpStreamId !in changedIds)) continue
+                snapshot.record.id !in changedIds && snapshot.record.tcpStreamId !in changedIds)) return@withLock
             snapshot.needsRefresh = true
             val refreshVersion = synchronized(snapshot) { snapshot.refreshVersion }
+            val stage = File(snapshot.directory, if (snapshot.active.name == "0") "1" else "0")
+            fun checkCurrent() { check(snapshot.valid() && !snapshot.released) { "详情快照已失效" } }
             try {
+                check(stage.isDirectory || stage.mkdir())
                 val record = snapshot.record
-                val channels = snapshot.channels.toMutableMap()
-                var metadata = record
-                for (channel in MonitorCommunicationChannel.entries) {
-                    if (record.handshake != null && channel != MonitorCommunicationChannel.DETAIL) continue
+                val head = read(record.bssid, record.deviceMac, record.id, 0, MonitorCommunicationChannel.DETAIL)
+                val metadata = requireNotNull(head.record)
+                val channels = MonitorCommunicationChannel.entries.associateWith { channel ->
                     currentCoroutineContext().ensureActive()
-                    check(snapshot.valid() && !snapshot.released) { "详情快照已失效" }
-                    val id = record.tcpStreamId.takeIf { it.isNotEmpty() && channel in STREAM_CHANNELS } ?: record.id
-                    val head = read(record.bssid, record.deviceMac, id, 0, channel)
-                    if (channel == MonitorCommunicationChannel.DETAIL) metadata = requireNotNull(head.record)
-                    val old = channels.getValue(channel)
-                    check(head.totalBytes >= old.size) { "通信通道长度发生回退" }
-                    RandomAccessFile(File(snapshot.directory, channel.name), "rw").use { output ->
-                        RandomAccessFile(File(snapshot.directory, channel.name + ".lines"), "rw").use { lines ->
-                            var cursor = old.size
-                            output.seek(cursor)
-                            while (cursor < head.totalBytes) {
-                                currentCoroutineContext().ensureActive()
-                                check(snapshot.valid() && !snapshot.released) { "详情快照已失效" }
-                                val offset = cursor / 65536 * 65536
-                                val page = if (offset == 0L) head else read(record.bssid, record.deviceMac, id, offset, channel)
-                                val skip = (cursor - offset).toInt()
-                                val count = minOf((page.bytes.size - skip).toLong(), head.totalBytes - cursor).toInt()
-                                check(count > 0) { "通信详情增量同步未前进" }
-                                lines.seek(offset / 65536 * 8); lines.writeLong(page.startLine)
-                                output.write(page.bytes, skip, count); cursor += count
-                            }
-                        }
+                    checkCurrent()
+                    val id = metadata.tcpStreamId.takeIf { it.isNotEmpty() && channel in STREAM_CHANNELS } ?: metadata.id
+                    fun page(cursor: Long) = read(metadata.bssid, metadata.deviceMac, id, cursor, channel)
+                    val first = when {
+                        channel == MonitorCommunicationChannel.DETAIL -> head
+                        metadata.handshake != null -> head.copy(channel = channel, bytes = byteArrayOf(), totalBytes = 0, nextCursor = -1)
+                        else -> page(0)
                     }
-                    channels[channel] = Channel(head.totalBytes, head.complete)
+                    copyChannel(stage, snapshot.session, channel, first, ::checkCurrent, { cursor -> page(cursor) })
                 }
-                check(snapshot.valid() && !snapshot.released) { "详情快照已失效" }
-                synchronized(snapshot) {
-                    snapshot.record = metadata; snapshot.channels = channels
+                checkCurrent()
+                val previous = synchronized(snapshot) {
+                    val previous = snapshot.active
+                    snapshot.active = stage
+                    snapshot.record = metadata
+                    snapshot.channels = channels
                     snapshot.needsRefresh = snapshot.refreshVersion != refreshVersion
+                    previous
                 }
+                previous.deleteRecursively()
             } catch (error: Throwable) {
                 currentCoroutineContext().ensureActive()
                 if (snapshot.valid() && !snapshot.released) throw error
@@ -155,23 +246,27 @@ class MonitorCommunicationDetailCache(private val context: Context, private val 
 
     fun read(token: String, cursor: Long, channel: MonitorCommunicationChannel): MonitorCommunicationDetailPage {
         val snapshot = snapshot(token)
-        val (info, record) = synchronized(snapshot) { snapshot.channels.getValue(channel) to snapshot.record }
-        require(cursor in 0..info.size && cursor % 65536 == 0L)
-        val bytes = ByteArray(minOf(65536L, info.size - cursor).toInt())
-        RandomAccessFile(File(snapshot.directory, channel.name), "r").use { it.seek(cursor); it.readFully(bytes) }
-        val line = if (bytes.isEmpty()) 1L else RandomAccessFile(File(snapshot.directory, channel.name + ".lines"), "r").use {
-            it.seek(cursor / 65536 * 8); it.readLong()
+        return synchronized(snapshot) {
+            val info = snapshot.channels.getValue(channel)
+            require(cursor in 0..info.size && cursor % 65536 == 0L)
+            val bytes = ByteArray(minOf(65536L, info.size - cursor).toInt())
+            RandomAccessFile(File(snapshot.active, channel.name), "r").use { it.seek(cursor); it.readFully(bytes) }
+            val line = if (bytes.isEmpty()) 1L else RandomAccessFile(File(snapshot.active, channel.name + ".lines"), "r").use {
+                it.seek(cursor / 65536 * 8); it.readLong()
+            }
+            check(snapshot.valid() && !snapshot.released) { "抓包数据已重置" }
+            MonitorCommunicationDetailPage(snapshot.session, snapshot.record.id, cursor,
+                if (cursor == 0L) -1 else cursor - 65536, if (cursor + bytes.size >= info.size) -1 else cursor + bytes.size,
+                bytes, info.size, info.complete, channel, snapshot.record, line, info.binary)
         }
-        check(snapshot.valid()) { "抓包数据已重置" }
-        return MonitorCommunicationDetailPage(snapshot.session, record.id, cursor,
-            if (cursor == 0L) -1 else cursor - 65536, if (cursor + bytes.size >= info.size) -1 else cursor + bytes.size,
-            bytes, info.size, info.complete, channel, record, line)
     }
 
     suspend fun save(token: String, channel: MonitorCommunicationChannel, destination: Uri) {
         val snapshot = snapshot(token)
-        val limit = snapshot.channels.getValue(channel).size
-        File(snapshot.directory, channel.name).inputStream().buffered().use { input ->
+        val (stream, limit) = synchronized(snapshot) {
+            File(snapshot.active, channel.name).inputStream() to snapshot.channels.getValue(channel).size
+        }
+        stream.buffered().use { input ->
             requireNotNull(context.contentResolver.openOutputStream(destination, "wt")).buffered().use { output ->
                 val buffer = ByteArray(65536)
                 var remaining = limit

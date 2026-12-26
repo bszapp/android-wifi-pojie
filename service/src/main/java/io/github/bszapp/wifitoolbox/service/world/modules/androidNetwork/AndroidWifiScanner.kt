@@ -108,11 +108,18 @@ internal class AndroidWifiScanner(
         }
 
         fun finishRequest() {
-            request?.let(scanner::stopScan)
+            val previous = request
             request = null
             acceptedAt = null
             synchronized(lock) { pending = null }
             requestId++
+            try {
+                previous?.let(scanner::stopScan)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (isCurrent()) onError("停止系统WiFi扫描", error)
+            }
         }
 
         fun refresh() {
@@ -190,7 +197,7 @@ internal class AndroidWifiScanner(
                                 finishRequest()
                             }
                         }
-                        is Event.Accepted -> if (event.id == requestId) {
+                        is Event.Accepted -> if (event.id == requestId && acceptedAt == null) {
                             val active = synchronized(lock) { pending }
                             if (active?.isDone != false) {
                                 finishRequest()
@@ -212,6 +219,25 @@ internal class AndroidWifiScanner(
                         }
                         Event.Tick -> {
                             val now = SystemClock.elapsedRealtime()
+                            val started = acceptedAt
+                            if (started != null) {
+                                val elapsed = now - started
+                                val complete = (resultsReceived && elapsed >= 3_000) || elapsed >= 10_000
+                                try {
+                                    readEnabled(!complete)
+                                } finally {
+                                    // 最后一次读取失败或系统漏发结果时，也要结束本次刷新。
+                                    if (complete) {
+                                        finishRequest()
+                                        (snapshot as? SystemScanData.Enabled)?.takeIf { it.isScanning }?.let {
+                                            publish(it.copy(isScanning = false))
+                                        }
+                                        if (!resultsReceived) onError("等待系统WiFi扫描结果", IOException("扫描结果回调超时"))
+                                    }
+                                }
+                            } else if (synchronized(lock) { pending }?.isCompletedExceptionally == true) {
+                                finishRequest()
+                            }
                             if (now >= nextSwitchRead) {
                                 nextSwitchRead = now + 1_000
                                 checkCurrent()
@@ -223,17 +249,6 @@ internal class AndroidWifiScanner(
                                         publish(it.copy(connection = readConnection(it.connection)))
                                     }
                                 }
-                            }
-                            if (acceptedAt != null) {
-                                readEnabled(true)
-                                if (resultsReceived && now - acceptedAt!! >= 3_000) {
-                                    finishRequest()
-                                    (snapshot as? SystemScanData.Enabled)?.let {
-                                        publish(it.copy(isScanning = false))
-                                    }
-                                }
-                            } else if (synchronized(lock) { pending }?.isCompletedExceptionally == true) {
-                                finishRequest()
                             }
                         }
                     }

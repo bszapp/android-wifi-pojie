@@ -15,12 +15,16 @@ internal interface ManagedFlowBackend {
 
 /** MONITOR提供端只实现标准化状态、调频和包体订阅。 */
 internal interface MonitorFlowBackend {
-    interface Sink {
-        fun frame(header: ByteArray, bytes: ByteArray, offset: Int, length: Int)
+    /** 读取进度属于本订阅。stop冻结末尾，剩余完整记录仍可读到finished。 */
+    interface Subscription : AutoCloseable {
+        val finished: Boolean
+        val unreadBytes: Long
+        fun read(): PcapRecord?
+        fun stop()
     }
 
     fun accepts(endpoint: Long): Boolean
-    fun subscribe(endpoint: Long, sink: Sink): AutoCloseable
+    fun subscribe(endpoint: Long): Subscription
     fun initialize(endpoint: Long)
     fun setFrequency(
         endpoint: Long,

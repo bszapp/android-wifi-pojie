@@ -1,6 +1,7 @@
 package io.github.bszapp.wifitoolbox.contract.world.modules.capture
 
 import android.os.Parcelable
+import kotlinx.parcelize.IgnoredOnParcel
 import kotlinx.parcelize.Parcelize
 
 /** 仅由该设备的认证、关联和 EAPOL 证据确定，不使用 AP 广播能力推断。 */
@@ -98,6 +99,8 @@ data class MonitorCommunicationDetailPage(
     val channel: MonitorCommunicationChannel = MonitorCommunicationChannel.DETAIL,
     val record: MonitorCommunicationRecord? = null,
     val startLine: Long = 1,
+    /** 由应用在写入整条原始通道时判断，不改变服务端传输格式。 */
+    @IgnoredOnParcel val binary: Boolean = false,
 ) : Parcelable
 
 /** App 本地镜像的查询参数与可见窗口；不通过 Binder 传送。 */
@@ -105,7 +108,8 @@ data class MonitorCommunicationQuery(val accessPoint: String = "", val device: S
     val protocols: Set<String> = emptySet(), val contentKinds: Set<String> = emptySet(), val statusGroups: Set<Int> = emptySet())
 data class MonitorCommunicationWindow(val session: Long?, val count: Int, val rows: Map<Int, MonitorCommunicationRecord>,
     val viewed: Set<String> = emptySet(),
-    val available: MonitorCommunicationAvailability = MonitorCommunicationAvailability())
+    val available: MonitorCommunicationAvailability = MonitorCommunicationAvailability(),
+    val pendingSync: Boolean = false)
 data class MonitorCommunicationAvailability(val accessPoints: Set<String> = emptySet(), val devices: Set<String> = emptySet(),
     val protocols: Set<String> = emptySet(), val contentKinds: Set<String> = emptySet(), val statusGroups: Set<Int> = emptySet(),
     val devicePairs: Set<String> = emptySet())

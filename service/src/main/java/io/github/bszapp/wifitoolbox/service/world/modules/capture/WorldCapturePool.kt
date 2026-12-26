@@ -8,9 +8,13 @@ import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.*
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
@@ -30,64 +34,88 @@ internal class WorldCapturePool(
     private val finalizers = Executors.newSingleThreadExecutor { task ->
         Thread(task, "world-capture-close").apply { isDaemon = true }
     }
-    private val recorders = mutableMapOf<Long, WorldCaptureRecorder>()
+    private val recorders = mutableMapOf<Long, CaptureRecorder>()
     private val scans = mutableSetOf<Long>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessions = mutableMapOf<Pair<Long, String>, InputSession>()
     private val fileErrors = mutableMapOf<Long, String>()
     private var available = true
     private val lock = Any()
+    private val diagnostics = CaptureLockDiagnostics()
+    private val recordingLock = Any()
+    private val frameLock = Any()
+    private val scanChanged = AtomicBoolean()
+    private var lastScanNotice = 0L
+    private class RecordingReader(val input: MonitorInput, val job: Deferred<Unit>) {
+        @Volatile var stopping = false
+    }
 
     private class InputSession(
         val module: Long,
         val inputSourceId: String,
+        val source: Long,
         val input: MonitorInput,
         val control: WorldMonitorCaptureControl,
     ) {
-        var collector: Job? = null
-        var scanReceiving = false
-        var active = false
+        var scanJob: Deferred<Unit>? = null
+        var reader: RecordingReader? = null
+        val active: Boolean get() = scanJob != null || reader != null
         var error: String? = null
+        var readerError: String? = null
     }
 
     fun activitySummary(): String? = synchronized(lock) {
         recorders.filterValues { it.recording }.keys.takeIf { it.isNotEmpty() }?.joinToString("，") { "监听模式（$it）录制中" }
     }
 
-    fun setContainerAvailable(value: Boolean) = synchronized(lock) {
-        available = value
-        if (!value) {
-            scans.clear()
-            pump()
-            sessions.keys.toList().forEach(::closeSession)
-            recorders.keys.toList().forEach { id ->
-                dispose(id)
+    fun setContainerAvailable(value: Boolean) = synchronized(recordingLock) {
+        if (!value) runCatching { stopRecording() }.onFailure { reportError("结束监听录制", it) }
+        synchronized(lock) {
+            available = value
+            if (!value) {
+                scans.clear()
+                sessions.keys.toList().forEach(::closeSession)
+                recorders.keys.toList().forEach(::dispose)
             }
-            finalizers.submit {}.get()
         }
+        if (!value) finalizers.submit {}.get()
+        Unit
     }
     private val executor = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "world-monitor-capture").apply { isDaemon = true }
     }
 
     fun start() {
+        diagnostics.start(module, scope)
         executor.scheduleWithFixedDelay({
-            try { synchronized(lock) { if (available) pump() } } catch (error: Exception) { reportError("刷新监听流", error) }
+            try {
+                val notify = diagnostics.pump.measure(lock) {
+                    if (!available) return@measure false
+                    pump()
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if ((module !in scans || now - lastScanNotice >= 250L) && scanChanged.getAndSet(false)) {
+                        lastScanNotice = now
+                        true
+                    } else false
+                }
+                if (notify) onChanged()
+            } catch (error: Exception) { reportError("刷新监听流", error) }
         }, 0, 60, TimeUnit.MILLISECONDS)
+        scope.launch {
+            while (isActive) {
+                delay(60)
+                val recorder = synchronized(lock) { recorders[module] } ?: continue
+                try { recorder.flush() } catch (error: Exception) { failRecording(recorder, error) }
+            }
+        }
     }
 
-    fun refresh() = synchronized(lock) {
-        if (!available) return@synchronized
-        if (recorders.isEmpty() && sessions.isEmpty() && scans.isEmpty()) return@synchronized
-        for ((id, recorder) in recorders) {
-            try { recorder.settleClear() } catch (error: Exception) { writeFailed(id, error) }
-        }
+    fun refresh() = synchronized(recordingLock) { synchronized(lock) { refreshLocked() } }
+
+    private fun refreshLocked() {
+        if (!available) return
+        if (recorders.isEmpty() && sessions.isEmpty() && scans.isEmpty()) return
         val inputs = inputSourceIds()
-        if (module in scans && inputs.none {
-                runCatching { session(it).control.state().scanning }.getOrDefault(false)
-            }) {
-            scans.remove(module)
-        }
         // 录制文件和解析状态属于监听模块自身。MONITOR输出可能在网卡切换模式或
         // 管理会话重建期间瞬时消失，此时只撤下输入会话，保留模块的录制器和数据。
         pump()
@@ -95,7 +123,7 @@ internal class WorldCapturePool(
         (sessions.keys - valid).forEach(::closeSession)
         valid.forEach { (_, inputSourceId) ->
             val input = session(inputSourceId)
-            updateReceiving(input)
+            recorders[module]?.takeIf { it.recording }?.let { startReader(input, it) }
         }
     }
 
@@ -108,60 +136,113 @@ internal class WorldCapturePool(
         return "输入${index + 1}"
     }
 
+    private fun inputSourceNumber(inputSourceId: String): Long =
+        (inputSourceIds().indexOf(inputSourceId).takeIf { it >= 0 } ?: 0).toLong() + 1L
+
     private fun session(inputSourceId: String): InputSession {
         val key = module to inputSourceId
         sessions[key]?.let { return it }
         val input = flows.monitorFlow(CaptureInputPort.id, inputSourceId).open()
         lateinit var created: InputSession
         val control = WorldMonitorCaptureControl(input) { enabled ->
-            synchronized(lock) {
-                created.scanReceiving = enabled
-                updateReceiving(created)
-            }
-        }
-        created = InputSession(module, inputSourceId, input, control)
-        created.collector = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            input.packets.collect { record ->
-                synchronized(lock) {
-                    if (sessions[key] !== created) return@synchronized
-                    created.control.accept(record)
-                    val recorder = recorders[module]?.takeIf { it.recording } ?: return@synchronized
+            if (enabled) {
+                val result = runBlocking { input.setReceiving(true) }
+                check(result.success) { result.message ?: "监听收包控制失败" }
+                created.scanJob = scope.async {
+                    input.packets.collect { record ->
+                        if (created.control.accept(record)) scanChanged.set(true)
+                    }
+                }
+            } else {
+                val job = created.scanJob
+                created.scanJob = null
+                scanChanged.set(true)
+                if (job != null) {
                     try {
-                        recorder.acceptFrame(record.header, record.bytes, 0, record.bytes.size)
-                    } catch (error: Exception) {
-                        writeFailed(module, error)
+                        val result = runBlocking { input.setReceiving(false) }
+                        runBlocking { job.await() }
+                        check(result.success) { result.message ?: "停止扫描收包失败" }
+                    } finally {
+                        job.cancel()
                     }
                 }
             }
         }
+        created = InputSession(module, inputSourceId, inputSourceNumber(inputSourceId), input, control)
         sessions[key] = created
         return created
     }
 
-    private fun updateReceiving(input: InputSession) {
-        val enabled = available && (input.scanReceiving || recorders[input.module]?.recording == true)
-        if (input.active == enabled) return
-        val result = runBlocking { input.input.setReceiving(enabled) }
-        if (result.success) {
-            input.active = enabled
-            input.error = null
-        } else {
-            input.error = result.message ?: "监听收包控制失败"
-            if (enabled) throw IllegalStateException(input.error)
+    private fun startReader(session: InputSession, recorder: CaptureRecorder) {
+        if (session.reader != null) return
+        val input = flows.monitorFlow(CaptureInputPort.id, session.inputSourceId).open()
+        try {
+            val result = runBlocking { input.setReceiving(true) }
+            check(result.success) { result.message ?: "监听收包控制失败" }
+        } catch (failure: Throwable) {
+            input.close()
+            throw failure
         }
+        val job = scope.async {
+            input.packets.collect { record ->
+                diagnostics.frame.measure(frameLock) {
+                    recorder.acceptFrame(session.source, record.header, record.bytes, 0, record.bytes.size)
+                }
+            }
+        }
+        val reader = RecordingReader(input, job)
+        session.reader = reader
+        session.readerError = null
+        job.invokeOnCompletion { cause ->
+            if (!reader.stopping && cause !is CancellationException) scope.launch {
+                if (cause != null && runCatching { input.state.value }.isSuccess) {
+                    failRecording(recorder, cause, reader)
+                } else {
+                    readerEnded(session, reader, recorder)
+                }
+            }
+        }
+    }
+
+    // 网卡管理器重建包源时，旧文件也会读到末尾。只替换当前订阅，不能复活已停止的录制。
+    private fun readerEnded(session: InputSession, reader: RecordingReader, recorder: CaptureRecorder) {
+        val failure = synchronized(recordingLock) {
+            synchronized(lock) {
+                if (!available || session.reader !== reader || !recorder.recording || recorders[module] !== recorder) return
+                session.reader = null
+                reader.input.close()
+                runCatching {
+                    if (session.inputSourceId in inputSourceIds()) startReader(session, recorder)
+                }.exceptionOrNull()?.also { session.readerError = it.message ?: "重新接入监听输入失败" }
+            }
+        }
+        if (failure != null) reportError("重新接入监听输入", failure)
+        onChanged()
     }
 
     private fun closeSession(key: Pair<Long, String>) {
         val input = sessions.remove(key) ?: return
-        input.collector?.cancel()
+        input.reader?.let { reader ->
+            input.reader = null
+            reader.stopping = true
+            reader.job.cancel()
+            reader.input.close()
+        }
         runCatching { input.control.close() }
         runCatching { input.input.close() }
     }
 
-    private fun writeFailed(module: Long, error: Exception) {
-        fileErrors[module] = error.message ?: "录制写入失败"
-        runCatching { recorders[module]?.stop() }
+    private fun failRecording(recorder: CaptureRecorder, error: Throwable, reader: RecordingReader? = null) {
+        synchronized(recordingLock) {
+            synchronized(lock) {
+                if (recorders[module] !== recorder || !recorder.recording) return
+                if (reader != null && sessions.values.none { it.reader === reader }) return
+                fileErrors[module] = error.message ?: "录制写入失败"
+            }
+            runCatching { stopRecording() }
+        }
         reportError("录制写入失败", error)
+        onChanged()
     }
 
     private fun pump() {
@@ -175,35 +256,84 @@ internal class WorldCapturePool(
                 }
             }
         }
-        for ((module, recorder) in recorders) {
-            try { recorder.flush() } catch (error: Exception) { writeFailed(module, error) }
+        if (module in scans && sessions.values.none { it.scanJob != null }) {
+            scans.remove(module)
+            scanChanged.set(true)
         }
     }
 
-    fun setRecording(enabled: Boolean) = synchronized(lock) {
-        val inputs = inputSourceIds()
-        if (enabled) {
-            check(available) { "容器维护中" }
-            val recorder = recorders.getOrPut(module) {
-                WorldCaptureRecorder(module, terminalManager, savedNetworks, reportError, onChanged)
+    fun setRecording(enabled: Boolean) = synchronized(recordingLock) {
+        if (!enabled) {
+            stopRecording()
+            return@synchronized
+        }
+        try {
+            synchronized(lock) {
+                check(available) { "容器维护中" }
+                val recorder = recorders.getOrPut(module) {
+                    val library = terminalManager.resolveTerminalBinaryForContainerManager().resolveSibling("libpcapparser.so")
+                    val cacheRoot = if (android.os.Process.myUid() == 0) {
+                        java.io.File(terminalManager.rootfsPathForFifo(), "tmp")
+                    } else java.io.File("/data/local/tmp")
+                    try {
+                        NativeWorldCaptureRecorder(module, library, cacheRoot, savedNetworks, reportError, onChanged)
+                    } catch (error: LinkageError) {
+                        throw IllegalStateException("加载原生监听解析器失败", error)
+                    }
+                }
+                recorder.start()
+                fileErrors.remove(module)
+                inputSourceIds().forEach {
+                    val input = session(it)
+                    startReader(input, recorder)
+                    input.control.recordingStarted()
+                }
+                refreshLocked()
             }
-            recorder.start()
-            fileErrors.remove(module)
-        } else {
-            pump()
-            recorders[module]?.stop()
+        } catch (error: Exception) {
+            runCatching { stopRecording() }.onFailure { error.addSuppressed(it) }
+            throw error
         }
-        inputs.forEach {
-            val input = session(it)
-            updateReceiving(input)
-            if (enabled) input.control.recordingStarted()
-        }
-        refresh()
     }
 
-    fun clear(action: WorldAction, argument: String) = synchronized(lock) {
+    // 先固定全部输入的截止位置，再等待消费。等待期间扫描调度和状态查询仍能使用会话锁。
+    private fun stopRecording() {
+        val recorder = synchronized(lock) { recorders[module] } ?: return
+        val readers = synchronized(lock) {
+            sessions.values.mapNotNull { it.reader }.onEach { it.stopping = true }
+        }
+        var failure: Throwable? = null
+        fun failed(error: Throwable) {
+            val previous = failure
+            if (previous == null) failure = error else if (previous !== error) previous.addSuppressed(error)
+        }
+        for (reader in readers) {
+            try {
+                val result = runBlocking { reader.input.setReceiving(false) }
+                // 后端在停止命令失败时也会固定文件边界，仍要读完再报告异常。
+                if (!result.success) failed(IllegalStateException(result.message ?: "停止监听收包失败"))
+            } catch (error: Exception) {
+                failed(error)
+                runCatching { reader.input.close() }.onFailure(::failed)
+            }
+        }
+        for (reader in readers) {
+            runCatching { runBlocking { reader.job.await() } }.onFailure(::failed)
+            runCatching { reader.input.close() }.onFailure(::failed)
+        }
+        runCatching { recorder.stop() }.onFailure(::failed)
+        synchronized(lock) {
+            sessions.values.forEach {
+                it.reader = null
+                it.readerError = null
+            }
+            failure?.let { fileErrors[module] = it.message ?: "录制写入失败" }
+        }
+        failure?.let { throw it }
+    }
+
+    fun clear(action: WorldAction, argument: String) = synchronized(recordingLock) {
         val recorder = requireRecorder()
-        pump()
         when (action) {
             io.github.bszapp.wifitoolbox.contract.world.modules.capture.ClearCaptureAction, io.github.bszapp.wifitoolbox.contract.world.modules.capture.ClearNonHandshakeAction -> recorder.clear(action == io.github.bszapp.wifitoolbox.contract.world.modules.capture.ClearNonHandshakeAction)
             io.github.bszapp.wifitoolbox.contract.world.modules.capture.InterruptClearAction -> recorder.interruptClear(argument.toLong())
@@ -247,44 +377,45 @@ internal class WorldCapturePool(
 
     fun scanning(module: Long): Boolean = synchronized(lock) { module in scans }
 
-    fun state(): WorldCaptureState = synchronized(lock) {
-        val inputs = inputSourceIds()
-        val names = inputs.map(::inputLabel)
-        val recorder = recorders[module]
+    fun state(): WorldCaptureState {
+        val recorder = synchronized(lock) { recorders[module] }
         val range = recorder?.range()
         val entityCounts = recorder?.entityCounts()
-        WorldCaptureState(
-            recording = recorder?.recording == true,
-            clearProgress = recorder?.clearProgress(),
-            bytes = recorder?.bytes() ?: 0L,
-            sources = names,
-            activeSources = inputs.filter { sessions[module to it]?.active == true }.map(::inputLabel),
-            errors = buildMap {
-                fileErrors[module]?.let { put("录制", it) }
-                recorder?.analysisError?.let { put("解析", it) }
-                for (inputSourceId in inputs) {
-                    val input = session(inputSourceId)
-                    (input.error ?: runCatching { input.control.state().error }.getOrNull())
-                        ?.let { put(inputLabel(inputSourceId), it) }
-                }
-            },
-            communicationSession = range?.sessionGeneration ?: 0L,
-            latestCommunicationId = range?.latestId ?: 0L,
-            accessPointCount = entityCounts?.first ?: 0,
-            disconnectionCount = entityCounts?.second ?: 0,
-            metadataRevision = entityCounts?.third ?: 0L,
-            channels = inputs.associate { inputSourceId -> inputLabel(inputSourceId) to
-                runCatching { session(inputSourceId).control.state().channels }.getOrDefault(emptyList()) },
-            frequencies = inputs.mapNotNull { inputSourceId ->
-                runCatching { session(inputSourceId).control.state().frequency }.getOrNull()
-                    ?.let { inputLabel(inputSourceId) to it }
-            }.toMap(),
-            hopping = inputs.filter { runCatching { session(it).control.state().hopping }.getOrDefault(false) }
-                .map(::inputLabel),
-            scanning = inputs.any { runCatching { session(it).control.state().scanning }.getOrDefault(false) },
-            networks = inputs.flatMap { runCatching { session(it).control.state().networks }.getOrDefault(emptyList()) }
-                .groupBy { it.bssid to it.frequency }.values.map { rows -> rows.maxBy { it.level } },
-        )
+        val bytes = recorder?.bytes() ?: 0L
+        return diagnostics.state.measure(lock) {
+            val inputs = inputSourceIds()
+            val names = inputs.map(::inputLabel)
+            val states = inputs.associateWith { runCatching { session(it).control.state() }.getOrNull() }
+            WorldCaptureState(
+                recording = recorder?.recording == true,
+                clearProgress = recorder?.clearProgress(),
+                bytes = bytes,
+                sources = names,
+                activeSources = inputs.filter { sessions[module to it]?.active == true }.map(::inputLabel),
+                errors = buildMap {
+                    fileErrors[module]?.let { put("录制", it) }
+                    recorder?.analysisError?.let { put("解析", it) }
+                    for (inputSourceId in inputs) {
+                        val input = sessions[module to inputSourceId]
+                        (input?.readerError ?: input?.error ?: states[inputSourceId]?.error)
+                            ?.let { put(inputLabel(inputSourceId), it) }
+                    }
+                },
+                communicationSession = range?.sessionGeneration ?: 0L,
+                latestCommunicationId = range?.latestId ?: 0L,
+                accessPointCount = entityCounts?.first ?: 0,
+                disconnectionCount = entityCounts?.second ?: 0,
+                metadataRevision = entityCounts?.third ?: 0L,
+                channels = inputs.associate { inputLabel(it) to states[it]?.channels.orEmpty() },
+                frequencies = inputs.mapNotNull { source ->
+                    states[source]?.frequency?.let { inputLabel(source) to it }
+                }.toMap(),
+                hopping = inputs.filter { states[it]?.hopping == true }.map(::inputLabel),
+                scanning = states.values.any { it?.scanning == true },
+                networks = states.values.flatMap { it?.networks.orEmpty() }
+                    .groupBy { it.bssid to it.frequency }.values.map { rows -> rows.maxBy { it.level } },
+            )
+        }
     }
 
     fun changes(session: Long, revision: Long) = requireRecorder().changes(session, revision)
@@ -306,14 +437,14 @@ internal class WorldCapturePool(
     fun detail(session: Long, bssid: String, mac: String, record: String, cursor: Long, channel: String) =
         requireRecorder().detail(session, bssid, mac, record, cursor, channel)
 
-    private fun requireRecorder() = synchronized(lock) {
+    private fun requireRecorder() = diagnostics.lookup.measure(lock) {
         requireNotNull(recorders[module]) { "该模块尚未录制" }
     }
 
     fun exportRecord(bssid: String, device: String, handshake: String, disconnection: String, subtypes: Array<String>) =
         requireRecorder().exportRecord(bssid, device, handshake, disconnection, subtypes)
 
-    fun export(): ParcelFileDescriptor = synchronized(lock) { requireRecorder().export() }
+    fun export(): ParcelFileDescriptor = requireRecorder().export()
 
     private fun dispose(id: Long) {
         fileErrors.remove(id)
@@ -324,14 +455,10 @@ internal class WorldCapturePool(
     }
 
     override fun close() {
-        executor.shutdownNow()
-        synchronized(lock) {
-            available = false
-            pump()
-            sessions.keys.toList().forEach(::closeSession)
-            recorders.keys.toList().forEach(::dispose)
-        }
-        try { finalizers.submit {}.get() } finally {
+        try {
+            setContainerAvailable(false)
+        } finally {
+            executor.shutdownNow()
             finalizers.shutdown()
             scope.cancel()
         }

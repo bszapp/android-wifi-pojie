@@ -29,10 +29,10 @@ internal class WorldMonitorCaptureControl(
 
     private val networks = linkedMapOf<Pair<String, Int>, WorldNetwork>()
     private var channels: List<MonitorChannel> = emptyList()
-    private var frequency: Int? = null
+    @Volatile private var frequency: Int? = null
     private var hopping = false
     private var fixedFrequency: Int? = null
-    private var scanning = false
+    @Volatile private var scanning = false
     private var scanDeadline = 0L
     private var nextChannelAt = 0L
     private var channelIndex = 0
@@ -53,7 +53,7 @@ internal class WorldMonitorCaptureControl(
         initialize()
         if (scanning) return
         check(channels.isNotEmpty()) { "没有可扫描的监听信道" }
-        networks.clear()
+        synchronized(networks) { networks.clear() }
         scanning = true
         error = null
         channelIndex = 0
@@ -137,13 +137,17 @@ internal class WorldMonitorCaptureControl(
         }
     }
 
-    @Synchronized
-    fun accept(record: PcapRecord) {
-        if (!scanning) return
-        val result = WorldMonitorFrameParser.decode(record.bytes, 0, record.bytes.size, frequency ?: 0) ?: return
+    // 收尾时调度线程等待扫描流排空，交付记录只需访问结果表。
+    fun accept(record: PcapRecord): Boolean {
+        if (!scanning) return false
+        val result = WorldMonitorFrameParser.decode(record.bytes, 0, record.bytes.size, frequency ?: 0) ?: return false
         val key = result.bssid.lowercase() to result.frequency
-        val previous = networks[key]
-        if (previous == null || result.level >= previous.level) networks[key] = result
+        synchronized(networks) {
+            val previous = networks[key]
+            if (previous == result || previous != null && result.level < previous.level) return false
+            networks[key] = result
+            return true
+        }
     }
 
     @Synchronized
@@ -151,12 +155,15 @@ internal class WorldMonitorCaptureControl(
         val source = input.state.value
         if (source.channels.isNotEmpty()) channels = source.channels
         source.channel?.primaryMhz?.let { frequency = it }
-        return State(channels, frequency, hopping, scanning, networks.values.toList(), error)
+        return State(channels, frequency, hopping, scanning, synchronized(networks) { networks.values.toList() }, error)
     }
 
     private fun finishScan(now: Long, restore: Boolean = true) {
-        setReceiving(false)
-        scanning = false
+        try {
+            setReceiving(false)
+        } finally {
+            scanning = false
+        }
         if (!restore) return
         fixedFrequency?.let {
             applyFrequency(it)
@@ -166,7 +173,7 @@ internal class WorldMonitorCaptureControl(
     }
 
     private fun applyFrequency(value: Int) {
-        val layout = networks.values.asSequence()
+        val layout = synchronized(networks) { networks.values.toList() }.asSequence()
             .filter { it.frequency == value }
             .maxWithOrNull(compareBy<WorldNetwork> { it.channelWidth ?: 0 }.thenBy { it.level })
             ?.let { ChannelLayout(value, it.channelWidth ?: 0, it.center0 ?: value, it.center1 ?: 0) }

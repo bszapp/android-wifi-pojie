@@ -1,7 +1,10 @@
 package io.github.bszapp.wifitoolbox.service.world.modules.cardManager
 
 import io.github.bszapp.wifitoolbox.service.MonitorChannelSetting
+import io.github.bszapp.wifitoolbox.service.MonitorFlowBackend
+import io.github.bszapp.wifitoolbox.service.PcapRecord
 import io.github.bszapp.wifitoolbox.service.TerminalManager
+import java.util.concurrent.atomic.AtomicLong
 
 import android.system.Os
 import android.system.OsConstants
@@ -46,7 +49,7 @@ internal class WorldMonitorSource(
         val writer: BufferedWriter,
         val ready: CompletableFuture<Unit> = CompletableFuture(),
         val requests: MutableMap<Long, CompletableFuture<JSONObject>> = linkedMapOf(),
-        val tail: WorldMonitorPcapTail = WorldMonitorPcapTail(pcap),
+        val boundary: AtomicLong = AtomicLong(24L),
         @Volatile var stopping: Boolean = false,
         @Volatile var terminalId: Long? = null,
         @Volatile var readerThread: Thread? = null,
@@ -93,9 +96,9 @@ internal class WorldMonitorSource(
             !current.stopping && current.readerThread?.isAlive == true
     }
 
-    fun drain(accept: (ByteArray, ByteArray, Int, Int) -> Unit) {
-        val current = synchronized(lock) { session } ?: return
-        current.tail.drain(accept)
+    fun openPackets(detach: (WorldMonitorPcapTail) -> Unit): WorldMonitorPcapTail {
+        val current = synchronized(lock) { checkNotNull(session) { "监听源尚未启动" } }
+        return WorldMonitorPcapTail(current.pcap, current.boundary, detach)
     }
 
     private fun ensureStarted(): Session = synchronized(startLock) start@{
@@ -149,7 +152,6 @@ internal class WorldMonitorSource(
             created?.readerThread?.join(1000)
             runCatching { created?.writer?.close() }
             runCatching { created?.input?.close() }
-            runCatching { created?.tail?.close() }
             directory.deleteRecursively()
             throw failure
         }
@@ -288,7 +290,6 @@ internal class WorldMonitorSource(
         current.readerThread?.join(1000)
         runCatching { current.writer.close() }
         runCatching { current.input.close() }
-        runCatching { current.tail.close() }
         current.directory.deleteRecursively()
     }
 
@@ -306,24 +307,37 @@ internal class WorldMonitorSource(
     }
 }
 
-/** 读取由tcpdump持续追加的普通PCAP文件，只交付已经完整落盘的记录。 */
-private class WorldMonitorPcapTail(private val file: File) : AutoCloseable {
-    private var input: RandomAccessFile? = null
+/** 订阅独立跟读同一个文件。慢读者只保留偏移量，新订阅从加入时最后一条完整记录之后开始。 */
+internal class WorldMonitorPcapTail(
+    file: File,
+    private val boundary: AtomicLong,
+    private val detach: (WorldMonitorPcapTail) -> Unit,
+) : MonitorFlowBackend.Subscription {
+    private val source = RandomAccessFile(file, "r")
+    private var position = boundary.get()
+    private val joinedAt = source.length()
     private var order: ByteOrder? = null
-    private var position = 0L
+    private var until = Long.MAX_VALUE
     private var closed = false
+    @Volatile override var finished = false
+        private set
+
+    override val unreadBytes: Long
+        @Synchronized get() = if (closed || finished) 0L else (minOf(until, source.length()) - position).coerceAtLeast(0L)
+
+    // 不在持有读锁时回调管理器。最后一个读者先停止写入，再固定结束位置。
+    override fun stop() = detach(this)
 
     @Synchronized
-    fun drain(accept: (ByteArray, ByteArray, Int, Int) -> Unit) {
-        if (closed || !file.isFile) return
-        val source = input ?: RandomAccessFile(file, "r").also { input = it }
-        if (source.length() < position) {
-            source.seek(0)
-            position = 0
-            order = null
-        }
-        if (order == null) {
-            if (source.length() < 24) return
+    fun freeze() {
+        if (!closed && until == Long.MAX_VALUE) until = source.length()
+    }
+
+    @Synchronized
+    override fun read(): PcapRecord? {
+        if (closed || finished) return null
+        val end = minOf(source.length(), until)
+        if (order == null && end >= 24) {
             source.seek(0)
             val header = ByteArray(24)
             source.readFully(header)
@@ -336,36 +350,44 @@ private class WorldMonitorPcapTail(private val file: File) : AutoCloseable {
             }
             check(ByteBuffer.wrap(header).order(byteOrder).getInt(20) == 127) { "监听源PCAP链路类型无效" }
             order = byteOrder
-            position = 24
         }
-        repeat(64) {
-            if (source.length() - position < 16) return
+        val header = ByteArray(16)
+        while (end - position >= 16) {
             source.seek(position)
-            val header = ByteArray(16)
             source.readFully(header)
-            val sourceHeader = ByteBuffer.wrap(header).order(requireNotNull(order))
-            val seconds = sourceHeader.getInt(0)
-            val micros = sourceHeader.getInt(4)
-            val length = sourceHeader.getInt(8)
-            val originalLength = sourceHeader.getInt(12)
+            val fields = ByteBuffer.wrap(header).order(checkNotNull(order))
+            val length = fields.getInt(8)
             check(length in 0..(16 * 1024 * 1024)) { "监听源帧长度无效" }
-            if (source.length() - position - 16 < length) return
+            val next = position + 16L + length
+            if (next > end) break
+            position = next
+            var previous = boundary.get()
+            while (next > previous && !boundary.compareAndSet(previous, next)) previous = boundary.get()
+            if (next <= joinedAt) continue
             val payload = ByteArray(length)
             source.readFully(payload)
-            position += 16 + length
-            val normalizedHeader = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(seconds)
-                .putInt(micros)
-                .putInt(length)
-                .putInt(originalLength)
-                .array()
-            accept(normalizedHeader, payload, 0, payload.size)
+            if (order == ByteOrder.BIG_ENDIAN) {
+                val normalized = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+                repeat(4) { normalized.putInt(fields.int) }
+            }
+            return PcapRecord(header, payload)
         }
+        // 活动写入时保留半条记录的位置，停止时只交付边界以内的完整记录。
+        if (until != Long.MAX_VALUE) finished = true
+        return null
     }
 
     override fun close() {
-        closed = true
-        input?.close()
-        input = null
+        try {
+            stop()
+        } finally {
+            synchronized(this) {
+                if (!closed) {
+                    closed = true
+                    finished = true
+                    source.close()
+                }
+            }
+        }
     }
 }

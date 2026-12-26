@@ -133,19 +133,20 @@ internal class CaptureClient(
         last: Int,
     ): MonitorCommunicationWindow = repository.window(module, query, first, last)
 
-    suspend fun prepareDetail(
-        session: Long,
-        record: MonitorCommunicationRecord,
-        progress: (Long, Long) -> Unit,
-    ): String = repository.prepare(module, session, record, progress)
+    fun prepareDetail(session: Long, record: MonitorCommunicationRecord): String =
+        repository.prepare(module, session, record)
+
+    fun detailRecord(token: String): MonitorCommunicationRecord? = repository.record(module, token)
+
+    suspend fun markViewed(session: Long, id: String) = repository.markViewed(module, session, id)
 
     suspend fun refreshDetail(token: String): Boolean = repository.refresh(token)
 
     suspend fun readDetail(
         token: String,
-        cursor: Long,
         channel: MonitorCommunicationChannel,
-    ): MonitorCommunicationDetailPage = repository.read(token, cursor, channel)
+        preview: suspend (MonitorCommunicationDetailPage) -> Unit,
+    ): CaptureDetailPages = repository.read(token, channel, preview)
 
     suspend fun saveDetail(token: String, channel: MonitorCommunicationChannel, destination: Uri) {
         repository.save(token, channel, destination)

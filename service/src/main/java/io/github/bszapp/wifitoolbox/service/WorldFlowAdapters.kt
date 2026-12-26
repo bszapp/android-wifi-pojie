@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.receiveAsFlow
 
 internal val WorldFlow.protocolType: FlowType
@@ -140,7 +141,9 @@ internal class WorldFlowAdapters(private val backends: WorldFlowBackends) : Auto
                         emit(record)
                     }
                 }
-                override suspend fun setReceiving(enabled: Boolean) = current().setReceiving(enabled)
+                // 停止的是open时取得的订阅。上游发生切换也必须让旧订阅固定结束位置。
+                override suspend fun setReceiving(enabled: Boolean) =
+                    if (enabled) current().setReceiving(true) else subscription.setReceiving(false)
                 override suspend fun setChannel(value: MonitorChannelSetting) = current().setChannel(value)
                 // 释放本次open取得的本地订阅，即使输入源已经失效也须释放原句柄。
                 override fun close() = subscription.close()
@@ -153,6 +156,7 @@ internal class WorldFlowAdapters(private val backends: WorldFlowBackends) : Auto
 
 /** 标准协议的提供端适配，只持有模块提供的后端。 */
 internal class WorldFlowBackends : AutoCloseable {
+    private val diagnosticScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val executor = Executors.newCachedThreadPool { task ->
         Thread(task, "world-flow-operation").apply { isDaemon = true }
     }
@@ -225,25 +229,50 @@ internal class WorldFlowBackends : AutoCloseable {
         override fun open(): MonitorInput = object : MonitorInput {
             private val closed = AtomicBoolean()
             private val mutableState = MutableStateFlow(readState())
-            private val packetChannel = Channel<PcapRecord>(Channel.UNLIMITED)
-            private var subscription: AutoCloseable? = null
+            @Volatile private var subscription: MonitorFlowBackend.Subscription? = null
+            private val diagnostics = CaptureQueueDiagnostics(endpoint, diagnosticScope) { subscription?.unreadBytes ?: 0L }
             override val state: StateFlow<MonitorState> = mutableState.asStateFlow()
-            override val packets: Flow<PcapRecord> = packetChannel.receiveAsFlow()
+            override val packets: Flow<PcapRecord> = flow {
+                val reader = checkNotNull(subscription) { "监听输入尚未开始接收" }
+                try {
+                    while (!closed.get()) {
+                        val record = reader.read()
+                        if (record == null) {
+                            if (reader.finished) break
+                            delay(16)
+                            continue
+                        }
+                        // emit返回前不读下一条。落后时只有读取位置滞后，包体留在原文件中。
+                        val bytes = record.header.size.toLong() + record.bytes.size
+                        diagnostics.offering(bytes)
+                        var delivered = false
+                        try {
+                            emit(record)
+                            delivered = true
+                        } finally {
+                            diagnostics.completed(bytes, delivered)
+                        }
+                    }
+                    diagnostics.sample("drained")
+                } finally {
+                    reader.close()
+                }
+            }
 
             override suspend fun setReceiving(enabled: Boolean): FlowCommandResult = runCatching {
-                ensureValid()
-                if (enabled && subscription == null) {
-                    backend.initialize(endpoint)
-                    subscription = backend.subscribe(endpoint, object : MonitorFlowBackend.Sink {
-                        override fun frame(header: ByteArray, bytes: ByteArray, offset: Int, length: Int) {
-                            if (!closed.get()) packetChannel.trySend(
-                                PcapRecord(header.copyOf(), bytes.copyOfRange(offset, offset + length)),
-                            )
-                        }
-                    })
-                } else if (!enabled) {
-                    subscription?.close()
-                    subscription = null
+                if (enabled) {
+                    ensureValid()
+                    if (subscription == null || subscription?.finished == true) {
+                        backend.initialize(endpoint)
+                        subscription = backend.subscribe(endpoint)
+                        diagnostics.sample("start")
+                    }
+                } else {
+                    try {
+                        subscription?.stop()
+                    } finally {
+                        diagnostics.sample("stop")
+                    }
                 }
                 mutableState.value = readState()
             }.fold({ FlowCommandResult(true, null) }, { FlowCommandResult(false, it.message) })
@@ -266,12 +295,13 @@ internal class WorldFlowBackends : AutoCloseable {
                 if (!closed.compareAndSet(false, true)) return
                 runCatching { subscription?.close() }
                 subscription = null
-                packetChannel.close()
+                diagnostics.close()
             }
         }
     }
 
     override fun close() {
+        diagnosticScope.cancel()
         executor.shutdownNow()
     }
 }

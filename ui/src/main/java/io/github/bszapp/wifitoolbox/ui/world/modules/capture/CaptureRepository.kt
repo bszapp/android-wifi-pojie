@@ -13,25 +13,40 @@ import io.github.bszapp.wifitoolbox.contract.world.IWorldController
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.CaptureReadDetail
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.CaptureReadRecords
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationDetailCache
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+internal class CaptureSessionReset : IllegalStateException("抓包数据已重置")
+
+/** 同一窗口只能拼接同一份磁盘文件。文件已被新版本替换时，旧窗口停止提交。 */
+internal class CaptureDetailPages(
+    val head: MonitorCommunicationDetailPage,
+    val read: suspend (Long) -> MonitorCommunicationDetailPage?,
+)
 
 /** 抓包模块内部共享的数据仓库；世界控制层只负责转发通用模块事务。 */
 internal class CaptureRepository(
     context: Context,
     private val controller: IWorldController,
 ) {
-    private data class DetailOwner(
+    private class DetailOwner(
         val module: Long,
         val session: Long,
-        val record: MonitorCommunicationRecord,
-        var versions: Map<String, Long> = emptyMap(),
-    )
+        @Volatile var record: MonitorCommunicationRecord,
+    ) {
+        val lock = Mutex()
+        val versions = mutableMapOf(record.id to record.revision)
+        val channels = mutableMapOf<MonitorCommunicationChannel, CachedChannel>()
+    }
+
+    private data class CachedChannel(val token: String, val source: String, val revision: Long)
 
     private val applicationContext = context.applicationContext
     private val indexes = ConcurrentHashMap<Long, CaptureCommunicationIndex>()
@@ -51,32 +66,28 @@ internal class CaptureRepository(
         }.window(query, first, last)
     }
 
-    suspend fun prepare(
-        module: Long,
-        session: Long,
-        record: MonitorCommunicationRecord,
-        progress: (Long, Long) -> Unit,
-    ): String = withContext(Dispatchers.IO) {
-        details.prepare(
-            session,
-            record.id,
-            valid = { owns(module) },
-            read = { id, cursor, channel ->
-                runBlocking {
-                    readDetail(module, session, record.bssid, record.deviceMac, id, cursor, channel)
-                }
-            },
-            progress = progress,
-        ).also { token ->
-            owners[token] = DetailOwner(module, session, record)
-            indexes[module]?.markViewed(session, record.id)
-        }
+    // 导航只登记列表里已有的元数据，不等待索引同步、磁盘写入或服务调用。
+    fun prepare(module: Long, session: Long, record: MonitorCommunicationRecord): String {
+        val token = UUID.randomUUID().toString()
+        owners[token] = DetailOwner(module, session, record)
+        return token
+    }
+
+    fun record(module: Long, token: String): MonitorCommunicationRecord? =
+        owners[token]?.takeIf { it.module == module }?.record
+
+    suspend fun markViewed(module: Long, session: Long, id: String) = withContext(Dispatchers.IO) {
+        indexes[module]?.markViewed(session, id)
     }
 
     suspend fun refresh(token: String): Boolean = withContext(Dispatchers.IO) {
         val owner = owners[token] ?: return@withContext false
-        if (!owns(owner.module)) return@withContext false
-        val ids = listOfNotNull(owner.record.id.toLongOrNull(), owner.record.tcpStreamId.toLongOrNull()).distinct()
+        if (!owns(owner.module)) {
+            release(token)
+            throw CaptureSessionReset()
+        }
+        val record = owner.record
+        val ids = listOfNotNull(record.id.toLongOrNull(), record.tcpStreamId.toLongOrNull()).distinct()
         if (ids.isEmpty()) return@withContext false
         val ranges = LongArray(ids.size * 2) { ids[it / 2] }
         val page = PagedDataTransport.decode(
@@ -86,32 +97,92 @@ internal class CaptureRepository(
             ),
             MonitorCommunicationPage::class.java,
         )
-        if (page.range.sessionGeneration != owner.session || page.processedIds.isEmpty()) return@withContext false
-        val versions = page.records.associate { it.id to it.revision }
-        if (versions == owner.versions || versions.isEmpty()) return@withContext false
-        details.refresh(setOf(owner.record.id), token) { bssid, mac, id, offset, channel ->
-            runBlocking {
-                readDetail(owner.module, owner.session, bssid, mac, id, offset, channel)
-            }
+        // 仅当服务明确处理过本条编号时，空结果才代表它已经被滚动淘汰。
+        val current = page.records.firstOrNull { it.id == record.id }
+        if (page.range.sessionGeneration != owner.session || (current == null && record.id.toLong() in page.processedIds)) {
+            release(token)
+            throw CaptureSessionReset()
         }
-        owner.versions = versions
-        true
+        if (current == null) return@withContext false
+        owner.lock.withLock {
+            if (owners[token] !== owner || current.revision < owner.record.revision) return@withLock false
+            var changed = current.revision != owner.record.revision || current.tcpStreamId != owner.record.tcpStreamId
+            owner.record = current
+            owner.versions[current.id] = current.revision
+            val linked = current.tcpStreamId
+            val linkedId = linked.toLongOrNull()
+            if (linkedId != null && linked != current.id && linkedId in page.processedIds) {
+                val previous = owner.versions[linked]
+                val next = page.records.firstOrNull { it.id == linked }?.revision
+                if (next == null) owner.versions.remove(linked)
+                else if (previous == null || next > previous) owner.versions[linked] = next
+                if (previous != null && previous != owner.versions[linked]) changed = true
+            }
+            changed
+        }
     }
 
     suspend fun read(
         token: String,
-        cursor: Long,
         channel: MonitorCommunicationChannel,
-    ): MonitorCommunicationDetailPage = withContext(Dispatchers.IO) {
-        details.read(token, cursor, channel)
+        preview: suspend (MonitorCommunicationDetailPage) -> Unit,
+    ): CaptureDetailPages = withChannel(token, channel, preview) { local, owner ->
+        val record = owner.record
+        val head = details.read(local, 0, channel).copy(record = record, recordId = record.id)
+        CaptureDetailPages(head) { cursor ->
+            withContext(Dispatchers.IO) {
+                owner.lock.withLock {
+                    if (owners[token] !== owner) throw CaptureSessionReset()
+                    if (owner.channels[channel]?.token != local) return@withLock null
+                    details.read(local, cursor, channel)
+                }
+            }
+        }
     }
 
     suspend fun save(token: String, channel: MonitorCommunicationChannel, destination: Uri) =
-        withContext(Dispatchers.IO) { details.save(token, channel, destination) }
+        withChannel(token, channel, {}) { local, _ -> details.save(local, channel, destination) }
+
+    private suspend fun <T> withChannel(
+        token: String,
+        channel: MonitorCommunicationChannel,
+        preview: suspend (MonitorCommunicationDetailPage) -> Unit,
+        use: suspend (String, DetailOwner) -> T,
+    ): T = withContext(Dispatchers.IO) {
+        val owner = owners[token] ?: throw CaptureSessionReset()
+        owner.lock.withLock {
+            fun valid() = owners[token] === owner && owns(owner.module)
+            if (!valid()) throw CaptureSessionReset()
+            val record = owner.record
+            val cached = owner.channels[channel]
+            val linked = channel == MonitorCommunicationChannel.RAW_UPLOAD || channel == MonitorCommunicationChannel.RAW_DOWNLOAD
+            val source = record.tcpStreamId.takeIf { linked && it.isNotEmpty() } ?: record.id
+            if (cached != null && cached.source == source && cached.revision == owner.versions[source]) {
+                return@withLock use(cached.token, owner)
+            }
+            // 同一页面的读取和导出共用完整文件。替换成功后才释放这个通道的上个版本。
+            suspend fun fetch(cursor: Long) = readDetail(owner.module, owner.session, record.bssid, record.deviceMac,
+                source, cursor, channel)
+            val head = fetch(0)
+            check(head.recordId == source && head.channel == channel) { "通信详情已变更" }
+            val metadata = requireNotNull(head.record) { "通信记录不存在" }
+            val local = details.prepareChannel(owner.session, head, ::valid, ::fetch) { page ->
+                val primary = if (source == record.id) page.record else record
+                preview(page.copy(record = primary, recordId = record.id))
+            }
+            if (source == record.id) owner.record = metadata
+            owner.versions[source] = metadata.revision
+            owner.channels[channel] = CachedChannel(local, source, metadata.revision)
+            cached?.let { details.release(it.token) }
+            use(local, owner)
+        }
+    }
 
     fun release(token: String) {
-        owners.remove(token)
-        cleanupScope.launch { details.release(token) }
+        val owner = owners.remove(token) ?: return
+        cleanupScope.launch {
+            owner.lock.withLock { owner.channels.values.forEach { details.release(it.token) } }
+        }
     }
 
     private fun owns(module: Long): Boolean {

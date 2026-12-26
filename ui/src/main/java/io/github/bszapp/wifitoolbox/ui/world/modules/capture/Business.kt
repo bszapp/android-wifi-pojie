@@ -77,6 +77,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card
@@ -116,7 +118,11 @@ internal fun WorldCapturePanel(
     val client = remember(controller, module.id, context.applicationContext) {
         CaptureClient(controller, module.id, context.applicationContext)
     }
-    var capture by remember { mutableStateOf<WorldCaptureState?>(null) }
+    var capture by remember(client) { mutableStateOf<WorldCaptureState?>(null) }
+    val stateMutex = remember(client) { Mutex() }
+    suspend fun refreshState(): WorldCaptureState = stateMutex.withLock {
+        client.state().also { capture = it }
+    }
     var accessPoints by remember(module.id) { mutableStateOf(emptyList<io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorAccessPointSummary>()) }
     var nonHandshakeBytes by remember(module.id) { mutableStateOf(0L) }
     var savedConfigurations by remember(module.id) {
@@ -147,10 +153,9 @@ internal fun WorldCapturePanel(
             .conflate()
             .collect {
             try {
-                val state = client.state()
-                capture = state
+                val state = refreshState()
                 accessPoints = client.accessPoints(state.communicationSession)
-                nonHandshakeBytes = runCatching {
+                nonHandshakeBytes = if (state.communicationSession == 0L) 0L else runCatching {
                     client.nonHandshakeBytes()
                 }.getOrDefault(0L)
                 error = null
@@ -158,6 +163,20 @@ internal fun WorldCapturePanel(
                 throw cancelled
             } catch (failure: Exception) {
                 error = failure.message ?: "读取录制状态失败"
+            }
+        }
+    }
+    // 只在扫描尚未结束时补读状态。即使结束通知与页面切换重叠，也能退出刷新状态。
+    LaunchedEffect(client, active, capture?.scanning) {
+        if (!active) return@LaunchedEffect
+        while (capture?.scanning == true) {
+            delay(850)
+            try {
+                refreshState()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error = failure.message ?: "读取监听扫描状态失败"
             }
         }
     }
@@ -189,14 +208,14 @@ internal fun WorldCapturePanel(
     var selectSource by remember { mutableStateOf(false) }
     fun channels(source: String) = commands.run {
         controller.action(module.id, io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorChannelsAction, value = source)
-        capture = client.state()
+        refreshState()
         frequencySource = source
     }
     val sources = current?.sources.orEmpty()
     val refresh: () -> Unit = {
         if (sources.isNotEmpty() && current?.scanning != true) commands.run {
             controller.action(module.id, io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorScanAction)
-            capture = client.state()
+            refreshState()
         }
     }
     val overviewPoints = remember(accessPoints) { accessPoints.map { it.asAccessPoint() } }
@@ -290,12 +309,12 @@ internal fun WorldCapturePanel(
             ListPageMenuOption("all", "清空抓取数据（${formatMonitorByteCount(current?.bytes ?: 0L)}）",
                 enabled = (current?.bytes ?: 0) > 0) { commands.run {
                     controller.action(module.id, io.github.bszapp.wifitoolbox.contract.world.modules.capture.ClearCaptureAction)
-                    capture = client.state()
+                    refreshState()
                 } },
             ListPageMenuOption("keep", "仅清空非握手数据（${formatMonitorByteCount(nonHandshakeBytes)}）",
                 enabled = (current?.bytes ?: 0) > 0) { commands.run {
                     controller.action(module.id, io.github.bszapp.wifitoolbox.contract.world.modules.capture.ClearNonHandshakeAction)
-                    capture = client.state()
+                    refreshState()
                 } },
         ))
         WorldToolbarButton(ListToolbarAction.REFRESH, sources.isNotEmpty() && !commands.busy, refresh)
@@ -304,7 +323,7 @@ internal fun WorldCapturePanel(
             FloatingActionButton(onClick = {
                 if (current != null) commands.run {
                     controller.action(module.id, if (current.recording) io.github.bszapp.wifitoolbox.contract.world.modules.capture.StopRecordingAction else io.github.bszapp.wifitoolbox.contract.world.modules.capture.RecordAction)
-                    capture = client.state()
+                    refreshState()
                 }
             }) {
                 Icon(if (current?.recording == true) Icons.Outlined.StopCircle else Icons.Rounded.RocketLaunch,
@@ -405,7 +424,7 @@ internal fun WorldCapturePanel(
             onChange = { mhz, hop -> commands.run {
                 val action = if (hop || mhz == 0) io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorHopAction else io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorFrequencyAction
                 controller.action(module.id, action, if (action == io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorHopAction) hop.toString() else mhz.toString(), source)
-                capture = client.state()
+                refreshState()
             } },
         )
     }

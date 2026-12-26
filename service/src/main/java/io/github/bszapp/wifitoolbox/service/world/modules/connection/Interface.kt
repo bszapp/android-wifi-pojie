@@ -2,6 +2,7 @@ package io.github.bszapp.wifitoolbox.service.world.modules.connection
 
 import android.os.Parcelable
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
@@ -69,6 +70,7 @@ private class ConnectionRuntime(
     }
 
     override fun scanState(): WorldScan {
+        val started = SystemClock.elapsedRealtime()
         val states = scanInputIds().map {
             host.flows.scanFlow(ConnectionInputPort.id, it).state.value
         }
@@ -78,16 +80,28 @@ private class ConnectionRuntime(
                 .values
                 .map { rows -> rows.maxBy { it.level } },
             scanning = states.any { it.scanning },
-        )
+        ).also { snapshot ->
+            val inputs = states.mapIndexed { index, state ->
+                "input=${index + 1} scanning=${state.scanning} rows=${state.results.size}"
+            }
+            Log.i("ConnectionRefresh", "module=$module service.snapshot inputs=$inputs " +
+                "scanning=${snapshot.scanning} rows=${snapshot.results.size} " +
+                "data=${snapshot.results.hashCode()} ms=${SystemClock.elapsedRealtime() - started}")
+        }
     }
 
     override fun scan(): FlowCommandResult {
         val inputs = scanInputIds()
+        Log.i("ConnectionRefresh", "module=$module service.request inputs=${inputs.size}")
         if (inputs.isEmpty()) return FlowCommandResult(false, "模块的SCAN输入为空")
         val failures = inputs.mapIndexedNotNull { index, inputSourceId ->
+            val started = SystemClock.elapsedRealtime()
+            Log.i("ConnectionRefresh", "module=$module service.begin input=${index + 1}")
             val result = runBlocking {
                 host.flows.scanFlow(ConnectionInputPort.id, inputSourceId).scan()
             }
+            Log.i("ConnectionRefresh", "module=$module service.return input=${index + 1} " +
+                "ok=${result.success} ms=${SystemClock.elapsedRealtime() - started}")
             result.message?.takeUnless { result.success }?.let { "扫描输入${index + 1}:$it" }
                 ?: if (result.success) null else "扫描输入${index + 1}:扫描失败"
         }

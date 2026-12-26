@@ -18,10 +18,6 @@ internal class CardManagerController(
     private val deviceName: () -> String,
 ) : AutoCloseable {
     private data class ManagerInput(val name: String, val mode: Int)
-    internal interface MonitorFrameSink {
-        fun frame(header: ByteArray, bytes: ByteArray, offset: Int, length: Int)
-    }
-
     internal data class MonitorState(
         val channels: List<io.github.bszapp.wifitoolbox.contract.world.flow.MonitorChannel>,
         val channel: MonitorChannelSetting?,
@@ -36,7 +32,7 @@ internal class CardManagerController(
     private data class MonitorSession(
         val input: ManagerInput,
         val source: WorldMonitorSource,
-        val observers: LinkedHashSet<MonitorFrameSink> = linkedSetOf(),
+        val observers: LinkedHashSet<WorldMonitorPcapTail> = linkedSetOf(),
     )
 
     private val lock = Any()
@@ -46,9 +42,6 @@ internal class CardManagerController(
     private var available = true
     private val executor = Executors.newSingleThreadScheduledExecutor { job ->
         Thread(job, "world-card-managers").apply { isDaemon = true }
-    }
-    private val monitorExecutor = Executors.newSingleThreadScheduledExecutor { job ->
-        Thread(job, "world-monitor-managers").apply { isDaemon = true }
     }
     private val silentSink = object : ManagedEventSink {
         override fun ensureRunning() = Unit
@@ -60,10 +53,6 @@ internal class CardManagerController(
             try { dispatch(::synchronize) }
             catch (error: Throwable) { Log.e("CardManagerController", "更新网卡管理器状态失败", error) }
         }, 0, 750, TimeUnit.MILLISECONDS)
-        monitorExecutor.scheduleWithFixedDelay({
-            try { pumpMonitor() }
-            catch (error: Throwable) { Log.e("CardManagerController", "读取monitor数据失败", error) }
-        }, 0, 60, TimeUnit.MILLISECONDS)
     }
 
     fun setContainerAvailable(value: Boolean) = synchronized(lock) {
@@ -273,38 +262,22 @@ internal class CardManagerController(
     private fun disposeMonitor(id: Long) {
         val session = monitorSessions.remove(id) ?: return
         runCatching { session.source.close() }
+        session.observers.forEach { it.freeze() }
+        session.observers.clear()
     }
 
-    private fun pumpMonitor() {
-        val snapshot = synchronized(lock) {
-            monitorSessions.map { (id, session) -> Triple(id, session.source, session.observers.toList()) }
-        }
-        for ((id, source, observers) in snapshot) {
-            try {
-                source.drain { header, bytes, offset, length ->
-                    observers.forEach { it.frame(header, bytes, offset, length) }
-                }
-            } catch (error: Throwable) {
-                synchronized(lock) {
-                    val session = monitorSessions[id]
-                    if (session?.source === source) {
-                        disposeMonitor(id)
-                        recordTakeoverFailure(id, error)
-                    }
-                }
-            }
-        }
-    }
-
-    fun observeMonitor(id: Long, sink: MonitorFrameSink): AutoCloseable = synchronized(lock) {
+    fun observeMonitor(id: Long): MonitorFlowBackend.Subscription = synchronized(lock) {
         val session = requireNotNull(monitorSessions[id]) { "网卡控制器尚未进入monitor配方" }
-        session.observers.add(sink)
+        // 必须在开启包源前取得读取位置，避免漏掉启动命令返回前已经写入的记录。
+        val reader = session.source.openPackets { detachMonitor(id, session, it) }
+        session.observers.add(reader)
         if (session.observers.size == 1) {
             try {
                 session.source.setReceiving(true)
                 errors.remove(id)
             } catch (failure: Throwable) {
-                session.observers.remove(sink)
+                session.observers.remove(reader)
+                reader.close()
                 if (!session.source.isRunning() || invalidatesControllerSession(failure)) {
                     disposeMonitor(id)
                     errors.remove(id)
@@ -312,25 +285,24 @@ internal class CardManagerController(
                 throw failure
             }
         }
-        AutoCloseable {
-            synchronized(lock) {
-                val current = monitorSessions[id] ?: return@synchronized
-                try {
-                    if (current.observers.size == 1 && sink in current.observers) {
-                        current.source.setReceiving(false)
-                        current.source.drain { header, bytes, offset, length ->
-                            current.observers.forEach { it.frame(header, bytes, offset, length) }
-                        }
-                    }
-                } catch (failure: Throwable) {
-                    if (!current.source.isRunning() || invalidatesControllerSession(failure)) {
-                        disposeMonitor(id)
-                        errors.remove(id)
-                    }
-                    throw failure
-                } finally {
-                    current.observers.remove(sink)
+        reader
+    }
+
+    private fun detachMonitor(id: Long, session: MonitorSession, reader: WorldMonitorPcapTail) {
+        synchronized(lock) {
+            if (!session.observers.remove(reader)) return
+            try {
+                if (monitorSessions[id] === session && session.observers.isEmpty()) {
+                    session.source.setReceiving(false)
                 }
+            } catch (failure: Throwable) {
+                if (!session.source.isRunning() || invalidatesControllerSession(failure)) {
+                    disposeMonitor(id)
+                    errors.remove(id)
+                }
+                throw failure
+            } finally {
+                reader.freeze()
             }
         }
     }
@@ -415,7 +387,6 @@ internal class CardManagerController(
 
     override fun close() {
         executor.shutdownNow()
-        monitorExecutor.shutdownNow()
         synchronized(lock) {
             available = false
             managedSessions.keys.toList().forEach(::disposeManaged)

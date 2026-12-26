@@ -19,12 +19,12 @@ internal class WorldCaptureRecorder(
     savedNetworks: () -> List<android.net.wifi.WifiConfiguration>,
     reportError: (String, Throwable) -> Unit,
     onChanged: () -> Unit,
-) : AutoCloseable {
+) : CaptureRecorder {
     private val stem = "wc-$id-" + UUID.randomUUID()
     private val relative = "tmp/$stem.pcap"
     private val root = android.os.Process.myUid() == 0
     private val output = if (root) File(terminals.rootfsPathForFifo(), relative) else File("/data/local/tmp", "$stem.pcap")
-    @Volatile var analysisError: String? = null
+    @Volatile override var analysisError: String? = null
         private set
     private val staged = File(output.parentFile, "$stem.pending")
     private var staging = false
@@ -57,7 +57,7 @@ internal class WorldCaptureRecorder(
         communicationDirectory = "$stem-analysis",
     )
     private var analyzerStarted = false
-    var recording = false
+    override var recording = false
         private set
 
     private fun ensureHeader() {
@@ -70,7 +70,7 @@ internal class WorldCaptureRecorder(
         Os.chmod(output.absolutePath, 384)
     }
 
-    fun start() {
+    override fun start() {
         if (recording) return
         if (!staging) ensureHeader()
         if (root && terminals.isContainerSystemInstalled()) {
@@ -85,7 +85,7 @@ internal class WorldCaptureRecorder(
         recording = true
     }
 
-    fun clear(keep: Boolean) {
+    override fun clear(keep: Boolean) {
         settleClear()
         if (!analyzerStarted && output.length() == 24L) return
         check(analyzerStarted && !staging) { "解析器尚未就绪" }
@@ -104,9 +104,9 @@ internal class WorldCaptureRecorder(
         }
     }
 
-    fun clearProgress() = analyzer.captureClearProgress()
+    override fun clearProgress() = analyzer.captureClearProgress()
 
-    fun interruptClear(operation: Long) {
+    override fun interruptClear(operation: Long) {
         if (analyzer.interruptClear(operation)) {
             settleClear()
             analyzer.ensureRunning()
@@ -114,7 +114,7 @@ internal class WorldCaptureRecorder(
     }
 
     // 解析器切换文件时保留新帧。接回真实尾文件后，后续帧仍属同一录制。
-    fun settleClear() {
+    override fun settleClear() {
         if (!staging || analyzer.isClearing()) return
         writer?.close()
         writer = null
@@ -133,26 +133,26 @@ internal class WorldCaptureRecorder(
         if (recording) writer = java.io.FileOutputStream(output, true).buffered()
     }
 
-    fun acceptFrame(header: ByteArray, data: ByteArray, offset: Int, length: Int) {
+    override fun acceptFrame(source: Long, header: ByteArray, data: ByteArray, offset: Int, length: Int) {
         val target = checkNotNull(writer)
         target.write(header)
         target.write(data, offset, length)
     }
 
-    fun flush() = writer?.flush()
+    override fun flush() { writer?.flush() }
 
-    fun stop() {
+    override fun stop() {
         recording = false
         val target = writer
         writer = null
         target?.close()
     }
 
-    fun changes(session: Long, revision: Long) = analyzer.changesPage(session, revision)
-    fun range() = analyzer.communicationRange()
-    fun records(session: Long, ranges: LongArray, filter: String) = analyzer.communicationRecords(session, ranges, filter)
-    fun search(session: Long, keyword: String, after: Long, through: Long) = analyzer.searchCommunications(session, keyword, after, through)
-    fun updates(after: Long): io.github.bszapp.wifitoolbox.contract.world.modules.capture.WorldRecordUpdates {
+    override fun changes(session: Long, revision: Long) = analyzer.changesPage(session, revision)
+    override fun range() = analyzer.communicationRange()
+    override fun records(session: Long, ranges: LongArray, filter: String) = analyzer.communicationRecords(session, ranges, filter)
+    override fun search(session: Long, keyword: String, after: Long, through: Long) = analyzer.searchCommunications(session, keyword, after, through)
+    override fun updates(after: Long): io.github.bszapp.wifitoolbox.contract.world.modules.capture.WorldRecordUpdates {
         val range = analyzer.communicationRange()
         synchronized(changedIds) {
             val reset = after < (changedIds.firstOrNull()?.first ?: 1L) - 1L
@@ -161,25 +161,25 @@ internal class WorldCaptureRecorder(
                 reset, page.map { it.second }.toLongArray())
         }
     }
-    fun detail(session: Long, bssid: String, mac: String, record: String, cursor: Long, channel: String) =
+    override fun detail(session: Long, bssid: String, mac: String, record: String, cursor: Long, channel: String) =
         analyzer.communicationDetail(session, bssid, mac, record, cursor, channel)
 
-    fun accessPoints() = analyzer.worldAccessPoints()
-    fun entityCounts() = analyzer.worldEntityCounts()
-    fun accessPoints(session: Long, after: String?) = analyzer.accessPointPage(session, after)
-    fun devices(session: Long, bssid: String, after: String?) = analyzer.devicePage(session, bssid, after)
-    fun handshakes(session: Long, bssid: String, mac: String, after: String?) =
+    override fun accessPoints() = analyzer.worldAccessPoints()
+    override fun entityCounts() = analyzer.worldEntityCounts()
+    override fun accessPoints(session: Long, after: String?) = analyzer.accessPointPage(session, after)
+    override fun devices(session: Long, bssid: String, after: String?) = analyzer.devicePage(session, bssid, after)
+    override fun handshakes(session: Long, bssid: String, mac: String, after: String?) =
         analyzer.handshakePage(session, bssid, mac, after)
-    fun disconnections(session: Long, after: String?) = analyzer.disconnectionPage(session, after)
-    fun nonHandshakeBytes() = analyzer.statisticsHeader().nonHandshakeBytes
+    override fun disconnections(session: Long, after: String?) = analyzer.disconnectionPage(session, after)
+    override fun nonHandshakeBytes() = analyzer.statisticsHeader().nonHandshakeBytes
     private fun parts(): List<File> {
         val tail = output.canonicalFile
         return analyzer.worldCaptureFiles().map { it.canonicalFile }.distinct().filter { it != tail } + tail
     }
-    fun bytes(): Long = parts().sumOf { (it.length() - 24L).coerceAtLeast(0L) } +
+    override fun bytes(): Long = parts().sumOf { (it.length() - 24L).coerceAtLeast(0L) } +
         if (staging) staged.length() else 0L
 
-    fun export(): ParcelFileDescriptor {
+    override fun export(): ParcelFileDescriptor {
         settleClear()
         flush()
         val sources = mutableListOf<Pair<java.io.FileInputStream, Long>>()
@@ -212,7 +212,7 @@ internal class WorldCaptureRecorder(
         }
     }
 
-    fun exportRecord(bssid: String, device: String, handshake: String, disconnection: String, subtypes: Array<String>): ParcelFileDescriptor {
+    override fun exportRecord(bssid: String, device: String, handshake: String, disconnection: String, subtypes: Array<String>): ParcelFileDescriptor {
         val request = UUID.randomUUID().toString()
         val result = CompletableFuture<String>()
         pendingExports[request] = result

@@ -2,7 +2,6 @@ package io.github.bszapp.wifitoolbox.ui.world.modules.capture
 
 import android.app.Application
 import android.net.Uri
-import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
@@ -19,8 +18,6 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
     data class Display(val session: Long? = null, val count: Int = 0, val rows: Map<Int, MonitorCommunicationRecord> = emptyMap(),
         val error: String? = null, val viewed: Set<String> = emptySet(),
         val available: MonitorCommunicationAvailability = MonitorCommunicationAvailability())
-    data class Opening(val operationId: Long, val session: Long, val recordId: String, val bytes: Long = 0,
-        val total: Long = 0, val snapshotId: String? = null)
 
     private val worldController = AppControllerProvider.get().world
     private var module: Long = 0
@@ -36,9 +33,6 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
     val filters = mutableFilters.asStateFlow()
     private val mutable = MutableStateFlow(Display())
     val state = mutable.asStateFlow()
-    private val mutableOpening = MutableStateFlow<Opening?>(null)
-    val opening = mutableOpening.asStateFlow()
-    private var openingJob: Job? = null
     private val window = MutableStateFlow(0 to 32)
 
     private fun startUpdates() {
@@ -49,21 +43,25 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
                 window.map { Unit },
             ).onStart { emit(Unit) }.conflate().collect {
                 try {
-                    refreshWindow(filters.value, window.value)
-                    val state = requireNotNull(worldClient).state()
-                    capture.value = state
-                    pointSummaries.value = requireNotNull(worldClient).accessPoints(state.communicationSession)
+                    do {
+                        val pending = refreshWindow(filters.value, window.value)
+                        val state = requireNotNull(worldClient).state()
+                        capture.value = state
+                        pointSummaries.value = requireNotNull(worldClient).accessPoints(state.communicationSession)
+                        if (pending) yield()
+                    } while (pending)
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "读取失败") } }
             }
         }
     }
 
-    private suspend fun refreshWindow(filter: Filters = filters.value, visible: Pair<Int, Int> = window.value) {
+    private suspend fun refreshWindow(filter: Filters = filters.value, visible: Pair<Int, Int> = window.value): Boolean {
         val query = MonitorCommunicationQuery(filter.accessPoint, filter.device, filter.keyword,
             filter.protocols, filter.contentKinds, filter.statusGroups)
         val value = requireNotNull(worldClient).window(query, visible.first, visible.second)
         mutable.value = Display(value.session, value.count, value.rows, viewed = value.viewed, available = value.available)
+        return value.pendingSync
     }
 
     fun open(bssid: String, deviceMac: String, instance: Long) {
@@ -86,51 +84,24 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
     fun visibleWindow(first: Int, last: Int) {
         window.value = first.coerceAtLeast(0) to last.coerceAtLeast(first.coerceAtLeast(0))
     }
-    fun prepareDetail(record: MonitorCommunicationRecord) {
-        val session = state.value.session ?: return
-        cancelOpening()
-        val operationId = SystemClock.elapsedRealtimeNanos()
-        mutableOpening.value = Opening(operationId, session, record.id)
-        openingJob = viewModelScope.launch {
-            var token: String? = null
+    fun prepareDetail(record: MonitorCommunicationRecord): String? {
+        val session = state.value.session ?: return null
+        val client = worldClient ?: return null
+        val token = client.prepareDetail(session, record)
+        viewModelScope.launch {
             try {
-                val progress: (Long, Long) -> Unit = { bytes, total ->
-                    mutableOpening.update { current ->
-                        if (current?.operationId == operationId) current.copy(bytes = bytes, total = total) else current
-                    }
-                }
-                token = requireNotNull(worldClient).prepareDetail(session, record, progress)
-                ensureActive()
-                mutableOpening.update { current ->
-                    if (current?.operationId == operationId) current.copy(snapshotId = token) else current
+                client.markViewed(session, record.id)
+                mutable.update { current ->
+                    if (worldClient === client && current.session == session && current.rows.values.any { it.id == record.id })
+                        current.copy(viewed = current.viewed + record.id) else current
                 }
             } catch (error: CancellationException) {
-                token?.let(::releaseToken)
                 throw error
-            } catch (error: Throwable) {
-                token?.let(::releaseToken)
-                ensureActive()
-                if (mutableOpening.value?.operationId == operationId) {
-                    mutableOpening.value = null
-                    mutable.update { it.copy(error = error.message ?: "获取完整详情失败") }
-                }
+            } catch (error: Exception) {
+                mutable.update { it.copy(error = error.message ?: "保存已读状态失败") }
             }
         }
-    }
-    fun takePreparedDetail(): String? {
-        val value = opening.value ?: return null
-        val token = value.snapshotId ?: return null
-        mutableOpening.value = null
-        viewModelScope.launch { refreshWindow() }
         return token
-    }
-    fun cancelOpening() {
-        openingJob?.cancel(); openingJob = null
-        mutableOpening.value?.snapshotId?.let(::releaseToken)
-        mutableOpening.value = null
-    }
-    private fun releaseToken(token: String) {
-        requireNotNull(worldClient).releaseDetail(token)
     }
     private fun command(action: io.github.bszapp.wifitoolbox.contract.world.WorldAction, argument: String = "") {
         viewModelScope.launch {
@@ -145,14 +116,13 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
     fun interruptClear(operationId: Long) {
         command(io.github.bszapp.wifitoolbox.contract.world.modules.capture.InterruptClearAction, operationId.toString())
     }
-    override fun onCleared() { cancelOpening(); super.onCleared() }
 }
 
-/** 页面只读已完整预取的 App 磁盘快照；正文显示仍使用有界本地窗口。 */
+/** 先展示列表元数据，正文只加载当前通道，滚动只读有界的本地窗口。 */
 class CaptureDetailViewModel(app: Application, private val saved: SavedStateHandle) : AndroidViewModel(app) {
     data class Display(val record: MonitorCommunicationRecord? = null, val totalBytes: Long = 0,
         val chunks: Map<Int, ByteArray> = emptyMap(), val error: String? = null, val exporting: Boolean = false,
-        val lines: Map<Int, Long> = emptyMap())
+        val lines: Map<Int, Long> = emptyMap(), val binary: Boolean = false)
     private val world = AppControllerProvider.get().world
     private var moduleId = 0L
     private fun worldClient() = CaptureClient(world, moduleId, getApplication())
@@ -205,8 +175,7 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
     }
     private val mutable = MutableStateFlow(Display())
     val state = mutable.asStateFlow()
-    private val mutableChannel = MutableStateFlow(saved.get<String>("channel")?.let(MonitorCommunicationChannel::valueOf) ?: MonitorCommunicationChannel.DETAIL)
-    val channel = mutableChannel.asStateFlow()
+    private val channel = MutableStateFlow<MonitorCommunicationChannel?>(null)
     private var target: String? = null
     private var worker: Job? = null
     private val window = MutableStateFlow(0 to 0)
@@ -230,54 +199,91 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
         }
     }
 
-    private suspend fun read(value: String, offset: Long, channel: MonitorCommunicationChannel) =
-        worldClient().readDetail(value, offset, channel)
+    fun initialRecord(value: String, module: Long) = CaptureClient(world, module, getApplication()).detailRecord(value)
 
     fun open(value: String, moduleId: Long) {
-        this.moduleId = moduleId
         if (target == value) return
-        worker?.cancel(); target = value
+        worker?.cancel()
+        target?.let { worldClient().releaseDetail(it) }
+        this.moduleId = moduleId
+        target = value
+        val client = worldClient()
+        val record = client.detailRecord(value)
+        if (record == null) {
+            mutable.value = Display(error = "抓包数据已重置")
+            return
+        }
+        mutable.value = Display(record = record)
         worker = viewModelScope.launch {
             val updates = world.moduleChanges
                 .filter { it.moduleId == moduleId }
-                .map { Unit }
-                .onStart { emit(Unit) }
                 .conflate()
                 .transform {
                     try {
-                        if (worldClient().refreshDetail(value)) emit(Unit)
+                        if (client.refreshDetail(value)) emit(true)
+                    } catch (error: CaptureSessionReset) {
+                        emit(false)
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
                         mutable.update { it.copy(error = error.message ?: "读取更新失败") }
                     }
                 }
-            combine(channel, window, updates) { selected, visible, _ -> selected to visible }
-                .collectLatest { (currentChannel, visible) ->
+                .onStart { emit(true) }
+            combine(channel, updates) { selected, valid -> selected to valid }.collectLatest { (selected, valid) ->
+                val current = client.detailRecord(value)
+                if (!valid || current == null) {
+                    mutable.value = Display(error = "抓包数据已重置")
+                    return@collectLatest
+                }
+                if (selected == null) {
+                    mutable.update { it.copy(record = current, error = null) }
+                    return@collectLatest
+                }
                 try {
-                    val head = read(value, 0, currentChannel)
-                    val chunks = mutableMapOf(0 to head.bytes)
-                    val lines = mutableMapOf(0 to head.startLine)
-                    val firstPage = (visible.first / 16 - 1).coerceAtLeast(0)
-                    val lastPage = (visible.second / 16 + 1).coerceAtMost(firstPage + 6)
-                    for (page in firstPage..lastPage) {
-                        val offset = page * 65536L
-                        if (page > 0 && offset < head.totalBytes) {
-                            val part = read(value, offset, currentChannel)
-                            chunks[page] = part.bytes; lines[page] = part.startLine
+                    fun publish(head: MonitorCommunicationDetailPage, chunks: Map<Int, ByteArray>, lines: Map<Int, Long>) {
+                        if (target == value && selected == channel.value) mutable.update {
+                            it.copy(record = head.record, totalBytes = head.totalBytes, chunks = chunks,
+                                lines = lines, binary = head.binary, error = null)
                         }
                     }
-                    if (currentChannel == channel.value) mutable.update { it.copy(record = head.record, totalBytes = head.totalBytes, chunks = chunks, lines = lines, error = null) }
+                    val snapshot = client.readDetail(value, selected) { first ->
+                        withContext(Dispatchers.Main.immediate) {
+                            if (mutable.value.chunks.isEmpty()) {
+                                publish(first, mapOf(0 to first.bytes), mapOf(0 to first.startLine))
+                            }
+                        }
+                    }
+                    val head = snapshot.head
+                    // 窗口变化只切换本地页，不能打断正在落盘的通道或重新请求首块。
+                    window.map { visible ->
+                        val first = (visible.first / 16 - 1).coerceAtLeast(0)
+                        first..(visible.second / 16 + 1).coerceAtMost(first + 6)
+                    }.distinctUntilChanged().collectLatest windowRead@ { pages ->
+                        val chunks = mutableMapOf(0 to head.bytes)
+                        val lines = mutableMapOf(0 to head.startLine)
+                        for (page in pages) {
+                            val offset = page * 65536L
+                            if (page > 0 && offset < head.totalBytes) {
+                                val part = snapshot.read(offset) ?: return@windowRead
+                                chunks[page] = part.bytes
+                                lines[page] = part.startLine
+                            }
+                        }
+                        publish(head, chunks, lines)
+                    }
                 } catch (error: CancellationException) { throw error }
-                catch (error: Throwable) { mutable.update { it.copy(error = error.message ?: "读取失败") } }
+                catch (error: CaptureSessionReset) { mutable.value = Display(error = error.message) }
+                catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "读取失败") } }
             }
         }
     }
 
-    fun selectChannel(value: MonitorCommunicationChannel) {
+    fun selectChannel(value: MonitorCommunicationChannel?) {
         if (value == channel.value) return
-        saved["channel"] = value.name; mutableChannel.value = value
-        mutable.update { it.copy(chunks = emptyMap(), lines = emptyMap(), totalBytes = 0) }
+        channel.value = value
+        mutable.update { it.copy(chunks = emptyMap(), lines = emptyMap(), totalBytes = 0, binary = false,
+            error = if (it.record == null) it.error else null) }
         window.value = 0 to 0
     }
     fun visibleWindow(first: Int, last: Int) { window.value = first.coerceAtLeast(0) to last.coerceAtLeast(first.coerceAtLeast(0)) }

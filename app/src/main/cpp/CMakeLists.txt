@@ -84,3 +84,4 @@ add_custom_command(
 add_custom_target(terminal ALL DEPENDS "${TERMINAL_OUTPUT}")
 
 add_subdirectory(hashcat)
+add_subdirectory(pcapparser)

@@ -1,5 +1,7 @@
 package io.github.bszapp.wifitoolbox.ui.world.modules.connection
 
+import android.os.SystemClock
+import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.wifilist.createScanResultCompat
 import io.github.bszapp.wifitoolbox.contract.wifilist.supportsWps
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.ConnectWifiTaskSheet
@@ -70,6 +72,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -78,6 +81,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.Dp
@@ -98,6 +102,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card
@@ -128,6 +134,37 @@ import io.github.bszapp.wifitoolbox.ui.world.rememberModuleTasks
 import io.github.bszapp.wifitoolbox.ui.world.rememberWorldCommands
 import io.github.bszapp.wifitoolbox.ui.world.title
 
+// 普通字段不触发重组。每次列表提交只记录随后的首次绘制。
+private class ConnectionRefreshTrace(private val module: Long) {
+    private val panel = System.identityHashCode(this)
+    private var requestId = 0L
+    private var committed = 0L
+    private var drawn = 0L
+
+    fun nextId() = ++requestId
+
+    fun log(event: String) {
+        Log.i("ConnectionRefresh", "module=$module panel=$panel $event")
+    }
+
+    fun listCommitted(groups: List<MergedWifiGroup>) {
+        committed++
+        val summary = groups.fold(1) { value, group ->
+            31 * (31 * value + group.ssid.hashCode()) + (group.signalDbm ?: 0)
+        }
+        log("list.commit version=$committed groups=${groups.size} summary=$summary " +
+            "firstDbm=${groups.firstOrNull()?.signalDbm}")
+    }
+
+    val drawProbe = Modifier.drawWithContent {
+        drawContent()
+        if (drawn != committed) {
+            drawn = committed
+            log("list.draw version=$drawn")
+        }
+    }
+}
+
 @Composable
 internal fun WorldFunctionPanel(
     controller: IWorldController,
@@ -144,6 +181,7 @@ internal fun WorldFunctionPanel(
     val client = remember(controller, module.id) {
         ConnectionClient(controller, module.id)
     }
+    val trace = remember(module.id) { ConnectionRefreshTrace(module.id) }
     val inputs = world.connections.filter { connection ->
         connection.ports.any { port ->
             port.moduleId == module.id && port.side == WorldPortSide.LEFT
@@ -151,11 +189,14 @@ internal fun WorldFunctionPanel(
     }
     val hasScan = module.recipe != null
     val canConnect = hasScan && module.recipe == io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionConnectRecipe
-    var scan by remember { mutableStateOf<WorldScan?>(null) }
-    var managedInputs by remember { mutableStateOf(emptyList<WorldManagedInputState>()) }
-    var systemWifiEnabled by remember { mutableStateOf<Boolean?>(null) }
-    var scanError by remember { mutableStateOf<String?>(null) }
-    var scanRequested by remember { mutableStateOf(false) }
+    val scanMutex = remember(client) { Mutex() }
+    val managedMutex = remember(client) { Mutex() }
+    var scan by remember(client) { mutableStateOf<WorldScan?>(null) }
+    var managedInputs by remember(client) { mutableStateOf(emptyList<WorldManagedInputState>()) }
+    var systemWifiEnabled by remember(client) { mutableStateOf<Boolean?>(null) }
+    var scanError by remember(client) { mutableStateOf<String?>(null) }
+    var managedError by remember(client) { mutableStateOf<String?>(null) }
+    var scanRequested by remember(client) { mutableStateOf(false) }
     val taskPanel = rememberModuleTasks(client, active)
     var form by remember { mutableStateOf<ConnectWifiSheetContent?>(null) }
     var localMac by remember(form) { mutableStateOf("") }
@@ -212,26 +253,82 @@ internal fun WorldFunctionPanel(
             catch (failure: Exception) { savedError = failure.message ?: "读取系统网络配置失败" }
         }
     }
+    suspend fun readScan(source: String, id: Long) = scanMutex.withLock {
+        val started = SystemClock.elapsedRealtime()
+        trace.log("read.begin id=$id source=$source")
+        try {
+            val next = withContext(Dispatchers.IO) { client.scan() }
+            val received = SystemClock.elapsedRealtime()
+            scan = next
+            scanError = null
+            trace.log("scan.write id=$id ms=${received - started} scanning=${next.scanning} " +
+                "rows=${next.results.size} data=${next.results.hashCode()} retained=${scan !== next}")
+        } catch (error: Exception) {
+            trace.log("read.failed id=$id ms=${SystemClock.elapsedRealtime() - started} error=${error.javaClass.simpleName}")
+            throw error
+        }
+    }
+    suspend fun readManaged(id: Long) = managedMutex.withLock {
+        val started = SystemClock.elapsedRealtime()
+        try {
+            val links = withContext(Dispatchers.IO) { client.managedInputs() }
+            managedInputs = links
+            managedError = null
+            trace.log("managed.write id=$id ms=${SystemClock.elapsedRealtime() - started} " +
+                "inputs=${links.size} connected=${links.count { !it.link?.ssid.isNullOrBlank() }}")
+        } catch (error: Exception) {
+            trace.log("managed.failed id=$id ms=${SystemClock.elapsedRealtime() - started} error=${error.javaClass.simpleName}")
+            throw error
+        }
+    }
     suspend fun readRoutedState() {
-        scan = client.scan()
-        managedInputs = client.managedInputs()
+        val id = trace.nextId()
+        readScan("action", id)
+        readManaged(id)
     }
 
-    LaunchedEffect(module.id, inputs, active) {
+    LaunchedEffect(client, inputs, active) {
         scanError = null
+        trace.log("poll.enter active=$active inputs=${inputs.size}")
+        if (!active) return@LaunchedEffect
+        try {
+            while (true) {
+                val id = trace.nextId()
+                val started = SystemClock.elapsedRealtime()
+                try {
+                    readScan("poll", id)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    scanError = failure.message ?: "读取模块状态失败"
+                }
+                trace.log("poll.end id=$id ms=${SystemClock.elapsedRealtime() - started}")
+                delay(850)
+            }
+        } finally {
+            trace.log("poll.stop")
+        }
+    }
+    LaunchedEffect(client, inputs, active) {
+        managedError = null
         if (!active) return@LaunchedEffect
         while (true) {
+            val id = trace.nextId()
             try {
-                readRoutedState()
-                scanError = null
+                readManaged(id)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                scanError = failure.message ?: "读取模块状态失败"
+                managedError = failure.message ?: "读取连接状态失败"
             }
             if (module.kind == io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionKind) {
-                runCatching { client.isSystemWifiEnabled() }
-                    .onSuccess { systemWifiEnabled = it }
+                try {
+                    systemWifiEnabled = withContext(Dispatchers.IO) { client.isSystemWifiEnabled() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    trace.log("wifi.failed id=$id error=${failure.javaClass.simpleName}")
+                }
             }
             delay(850)
         }
@@ -321,7 +418,8 @@ internal fun WorldFunctionPanel(
             form = ConnectWifiSheetContent.Configuration(id, it.name)
         }
     }
-    val results = scan?.results.orEmpty().takeIf { hasScan }.orEmpty()
+    val currentScan = scan
+    val results = currentScan?.results.orEmpty().takeIf { hasScan }.orEmpty()
     val connectedInputs = managedInputs.filter { !it.link?.ssid.isNullOrBlank() }.takeIf { canConnect }.orEmpty()
     val connectedNames = connectedInputs.map { it.link?.ssid.orEmpty().removeSurrounding("\"") }.toSet()
     val groups = remember(results, saved, connectedInputs) {
@@ -348,18 +446,33 @@ internal fun WorldFunctionPanel(
     var detailConnectionInfo by remember { mutableStateOf(false) }
     var connectionDetails by remember { mutableStateOf(false) }
     val refresh: () -> Unit = {
+        val id = trace.nextId()
+        trace.log("refresh.trigger id=$id active=$active hasScan=$hasScan busy=${commands.busy} scanning=${scan?.scanning}")
         if (hasScan && !commands.busy) {
             commands.runScan {
                 scanRequested = true
+                val started = SystemClock.elapsedRealtime()
+                trace.log("refresh.begin id=$id requested=true")
                 try {
-                    val failure = client.requestScan()
-                    readRoutedState()
+                    val failure = withContext(Dispatchers.IO) { client.requestScan() }
+                    trace.log("refresh.return id=$id ok=${failure == null} ms=${SystemClock.elapsedRealtime() - started}")
+                    readScan("refresh", id)
                     failure
+                } catch (error: Exception) {
+                    trace.log("refresh.failed id=$id error=${error.javaClass.simpleName}")
+                    throw error
                 } finally {
                     scanRequested = false
+                    trace.log("refresh.end id=$id requested=false ms=${SystemClock.elapsedRealtime() - started}")
                 }
             }
         }
+    }
+    val requested = scanRequested
+    val refreshing = requested || currentScan?.scanning == true
+    SideEffect {
+        trace.log("panel.commit active=$active requested=$requested scanning=${currentScan?.scanning} " +
+            "refreshing=$refreshing rows=${results.size} data=${currentScan?.results?.hashCode()} groups=${groups.size}")
     }
     WorldFeatureLayout(module.title(), bottom, navigation, actions = {
         if (module.kind == io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionKind) {
@@ -367,7 +480,10 @@ internal fun WorldFunctionPanel(
             val options = buildList {
                 if (canConnect) {
                     add(ListPageMenuOption("manual", "手动连接网络") { manual = true })
-                    add(ListPageMenuOption("state", "连接状态") { connectionDetails = true })
+                    add(ListPageMenuOption("state", "连接状态") {
+                        trace.log("detail.open source=state")
+                        connectionDetails = true
+                    })
                     val enabled = systemWifiEnabled == true
                     add(ListPageMenuOption("wifi", if (enabled) "关闭WiFi" else "开启WiFi") {
                         changeSystemWifi(!enabled)
@@ -384,9 +500,10 @@ internal fun WorldFunctionPanel(
             }
         }
         WorldToolbarButton(ListToolbarAction.REFRESH, hasScan && !commands.busy && scan?.scanning != true, refresh)
-    }, refreshing = scanRequested || scan?.scanning == true, refresh = refresh,
+    }, refreshing = refreshing, refresh = refresh,
         snackbarHostState = commands.snackbarHostState) { modifier, padding ->
-        LazyColumn(modifier, contentPadding = padding, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        SideEffect { trace.listCommitted(groups) }
+        LazyColumn(modifier.then(trace.drawProbe), contentPadding = padding, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             moduleTaskItems(taskPanel)
             if (canConnect && systemWifiEnabled == false && connectionInputs.isEmpty()) {
                 item { io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiDisabledContent { changeSystemWifi(true) } }
@@ -396,7 +513,7 @@ internal fun WorldFunctionPanel(
                 BasicComponent(title = module.status.label, summary = world.errors[module.id])
             }
             savedError?.let { item { BasicComponent(title = "读取配置失败", summary = it) } }
-            scanError?.let { reason -> item { BasicComponent(title = "读取失败", summary = reason) } }
+            (scanError ?: managedError)?.let { reason -> item { BasicComponent(title = "读取失败", summary = reason) } }
             if (groups.isEmpty()) item { WorldEmptyContent(Modifier.fillParentMaxSize()) }
             items(groups, key = { it.ssid }) { group ->
                 val groupConnections = connectedInputs.filter {
@@ -410,6 +527,7 @@ internal fun WorldFunctionPanel(
                         if (groupConnections.size == 1) {
                             action(io.github.bszapp.wifitoolbox.contract.world.modules.connection.DisconnectAction, value = groupConnections.single().inputId)
                         } else {
+                            trace.log("detail.open source=connections")
                             detail = group
                             detailConnectionInfo = true
                             detailOpen = true
@@ -432,6 +550,7 @@ internal fun WorldFunctionPanel(
                         pinTarget = results.filter { row -> row.ssid == group.ssid && row.acceptsPin() }.maxByOrNull { it.level }
                     },
                     onClick = {
+                        trace.log("detail.open source=group dbm=${group.signalDbm}")
                         detail = group
                         detailConnectionInfo = false
                         detailOpen = true
