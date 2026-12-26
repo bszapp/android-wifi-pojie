@@ -19,6 +19,8 @@ enum class MonitorCommunicationTransport { TCP, UDP, OTHER }
 enum class MonitorCommunicationChannel {
     DETAIL, REQUEST, RESPONSE, REQUEST_HEADERS, RESPONSE_HEADERS, REQUEST_BODY, RESPONSE_BODY,
     RAW_REQUEST, RAW_RESPONSE, RAW_REQUEST_BODY, RAW_RESPONSE_BODY, RAW_UPLOAD, RAW_DOWNLOAD, RAW_DNS,
+    /** 按需读取。PACKETS使用组内序号，PACKET_BYTES使用明细编号。 */
+    PACKETS, PACKET_BYTES,
 }
 
 /** 全局通信索引中的一条记录，不放入网卡状态广播。正文在服务端追加存储。 */
@@ -53,6 +55,8 @@ data class MonitorCommunicationRecord(
     val streamContainer: Boolean = false,
     /** 与解密通信共用列表与分页；PCAP 仍只在用户确认导出后传输。 */
     val handshake: MonitorHandshakeRecord? = null,
+    val messageCount: Long = 0,
+    val firstUnixMillis: Long = timestampUnixMillis,
 ) : Parcelable
 
 /** 服务分配的记录 ID 范围；空范围使用 oldestAvailableId > latestId。 */
@@ -85,7 +89,7 @@ data class MonitorCommunicationSearchPage(
     val hits: List<MonitorCommunicationSearchHit>,
 ) : Parcelable
 
-/** cursor 为本通道的字节偏移；单页正文最多 64 KiB，App 预取后供 UI 从本地读取。 */
+/** 正文通道的cursor为字节偏移；单页正文最多 64 KiB，App 预取后供 UI 从本地读取。 */
 @Parcelize
 data class MonitorCommunicationDetailPage(
     val sessionGeneration: Long,

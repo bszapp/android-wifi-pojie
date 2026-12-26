@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.util.Log
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
@@ -36,6 +38,11 @@ import io.github.bszapp.wifitoolbox.ui.model.rememberMainScreenState
 import io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator
 import io.github.bszapp.wifitoolbox.ui.navigation.Route
 import io.github.bszapp.wifitoolbox.ui.navigation.rememberNavigator
+import io.github.bszapp.wifitoolbox.ui.world.modules.capture.CaptureDetailScreen
+import io.github.bszapp.wifitoolbox.ui.world.modules.capture.CaptureScreen
+import io.github.bszapp.wifitoolbox.ui.world.modules.capture.PcapToolScreen
+import io.github.bszapp.wifitoolbox.ui.world.modules.capture.PcapToolWindow
+import io.github.bszapp.wifitoolbox.ui.world.modules.capture.PcapPasswordScreen
 import io.github.bszapp.wifitoolbox.ui.world.modules.securityAudit.PskSecurityAuditHistoryScreen
 import io.github.bszapp.wifitoolbox.ui.screen.HomeScreen
 import io.github.bszapp.wifitoolbox.ui.world.WorldFunctionsScreen
@@ -73,6 +80,13 @@ fun DefaultUI(
     viewModel: DefaultViewModel = viewModel(),
 ) {
     val navigator = rememberNavigator(Route.Main)
+    val pcapWindow: PcapToolWindow = viewModel(viewModelStoreOwner = LocalActivity.current as ViewModelStoreOwner)
+    // NavDisplay只在预测式返回提交时调用onBack。预览、取消和进入子页均不结束会话。
+    fun popPage() {
+        val leaving = navigator.current()
+        navigator.pop()
+        if (leaving is Route.PcapParser) pcapWindow.finishPage()
+    }
     val dictionaryState = dictionaryViewModel.state
     val sheetPresentation = remember { io.github.bszapp.wifitoolbox.ui.component.SheetPresentationManager() }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -126,7 +140,7 @@ fun DefaultUI(
                             rememberSaveableStateHolderNavEntryDecorator(),
                             rememberViewModelStoreNavEntryDecorator(),
                         ),
-                        onBack = { navigator.pop() },
+                        onBack = ::popPage,
                         entryProvider = entryProvider {
                             entry<Route.Main> {
                                 MainPager(
@@ -156,8 +170,20 @@ fun DefaultUI(
                                 )
                             }
                             entry<Route.WifiMode> { WifiModeScreen(viewModel) }
-                            entry<Route.Capture> { route -> io.github.bszapp.wifitoolbox.ui.world.modules.capture.CaptureScreen(route.bssid, route.deviceMac, route.module) }
-                            entry<Route.CaptureDetail> { route -> io.github.bszapp.wifitoolbox.ui.world.modules.capture.CaptureDetailScreen(route) }
+                            entry<Route.PcapParser> { route ->
+                                // 已出栈的页面在退出动画期间仍会重组，继续持有其原来的显示快照。
+                                val tool = remember(route, pcapWindow) { pcapWindow.tool() }
+                                PcapToolScreen(tool, onBack = { if (navigator.current() == route) popPage() })
+                            }
+                            entry<Route.PcapPasswords> { PcapPasswordScreen() }
+                            entry<Route.Capture> { route ->
+                                val local = if (route.module == null) remember(route, pcapWindow) { pcapWindow.tool() } else null
+                                CaptureScreen(route.bssid, route.deviceMac, route.module, local = local)
+                            }
+                            entry<Route.CaptureDetail> { route ->
+                                val local = if (route.moduleId == null) remember(route, pcapWindow) { pcapWindow.tool() } else null
+                                CaptureDetailScreen(route, local = local)
+                            }
                             entry<Route.WpaHashcat> { io.github.bszapp.wifitoolbox.ui.hashcat.HashcatScreen(snackbarHostState = snackbarHostState) }
                             entry<Route.PskSecurityAuditHistory> { route ->
                                 PskSecurityAuditHistoryScreen(route, viewModel.world) { title, content, confirmed ->

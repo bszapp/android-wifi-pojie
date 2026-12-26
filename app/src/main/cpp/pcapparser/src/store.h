@@ -67,11 +67,15 @@ public:
     void refresh_records(const std::string &bssid, const std::string &mac = "");
     bool record_refresh_pending();
     void refresh_record_batch();
+    void use_session_credentials();
+    void clear_credentials();
     Json state(const std::string &key);
     void state(const std::string &key, const Json &value, int64_t packet = 0);
     int64_t record(int64_t packet, const Json &metadata, Priority priority);
     void update_record(int64_t id, Json metadata);
     Json record(int64_t id);
+    int64_t udp_record(const std::string &key);
+    void touch_udp(const std::string &key, int64_t record, int64_t packet);
     void append(int64_t id, const std::string &channel, View value, int64_t packet);
     struct Content { Bytes bytes; uint64_t cursor = 0, next = 0, total = 0; int64_t packet = 0; };
     Content content(int64_t id, const std::string &channel, uint64_t cursor, size_t limit);
@@ -89,8 +93,10 @@ private:
     QuotaVfs quota_;
     sqlite3 *db_ = nullptr;
     Statement::Cache statements_;
+    bool session_credentials_ = false;
+    uint64_t page_bytes_ = 4096;
     uint64_t memory_cap_, memory_budget_ = 0, journal_reserve_ = 0, max_pages_ = 0, maintenance_pages_ = 0;
-    void resize_disk();
+    uint64_t resize_disk();
     void clear_statements();
     void record_identity(Json &metadata);
 };

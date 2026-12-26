@@ -31,11 +31,15 @@ bool available_space(const std::string &directory, uint64_t &bytes) {
     return true;
 }
 constexpr size_t alignment = alignof(std::max_align_t);
+constexpr int journal_buffer_size = 64 * 1024;
 struct QuotaFile {
     sqlite3_file base;
     sqlite3_file *real;
     QuotaVfs::Impl *owner;
     char *path;
+    unsigned char *journal;
+    sqlite3_int64 journal_size, pending_offset;
+    int pending;
 };
 constexpr size_t file_offset = (sizeof(QuotaFile) + alignment - 1) / alignment * alignment;
 QuotaFile *qf(sqlite3_file *file) { return reinterpret_cast<QuotaFile *>(file); }
@@ -88,25 +92,52 @@ struct QuotaVfs::Impl {
 };
 
 namespace {
+// SQLite writes rollback page numbers, data and checksums separately. Combine only
+// contiguous overwrites inside an existing journal. Its header and all extensions
+// stay synchronous with xWrite, and SQLite's sync barriers are never deferred.
+int drain_journal(QuotaFile *f) {
+    if (!f->pending) return SQLITE_OK;
+    int count = f->pending;
+    f->pending = 0;
+    return f->real->pMethods->xWrite(f->real, f->journal, count, f->pending_offset);
+}
 int close_file(sqlite3_file *file) {
     auto *f = qf(file);
+    int flushed = drain_journal(f);
     int result = f->real->pMethods->xClose(f->real);
+    sqlite3_free(f->journal);
     sqlite3_free(f->path);
     f->base.pMethods = nullptr;
-    return result;
+    return flushed == SQLITE_OK ? result : flushed;
 }
 int read_file(sqlite3_file *file, void *data, int count, sqlite3_int64 offset) {
-    auto *f = qf(file); return f->real->pMethods->xRead(f->real, data, count, offset);
+    auto *f = qf(file);
+    int result = drain_journal(f);
+    return result == SQLITE_OK ? f->real->pMethods->xRead(f->real, data, count, offset) : result;
 }
 int write_file(sqlite3_file *file, const void *data, int count, sqlite3_int64 offset) {
     auto *f = qf(file);
-    if (count < 0 || offset < 0 || uint64_t(offset) > UINT64_MAX - uint64_t(count)) return SQLITE_IOERR_WRITE;
+    if (count < 0 || offset < 0 || offset > INT64_MAX - count) return SQLITE_IOERR_WRITE;
+    if (f->journal) {
+        const bool overwrite = offset > 0 && count > 0 && count <= journal_buffer_size && offset + count <= f->journal_size;
+        if (f->pending && (!overwrite || offset != f->pending_offset + f->pending || count > journal_buffer_size - f->pending)) {
+            int result = drain_journal(f);
+            if (result != SQLITE_OK) return result;
+        }
+        if (overwrite) {
+            if (!f->pending) f->pending_offset = offset;
+            std::memcpy(f->journal + f->pending, data, size_t(count));
+            f->pending += count;
+            return SQLITE_OK;
+        }
+    }
     std::lock_guard<std::mutex> lock(f->owner->mutex);
     auto it = f->owner->sizes.find(f->path);
     if (it == f->owner->sizes.end()) return SQLITE_IOERR_WRITE;
     int resized = f->owner->resize(f->path, std::max(it->second, uint64_t(offset) + uint64_t(count)));
     if (resized != SQLITE_OK) return resized;
     int result = f->real->pMethods->xWrite(f->real, data, count, offset);
+    if (result == SQLITE_OK && f->journal) f->journal_size = std::max(f->journal_size, offset + count);
     if (result != SQLITE_OK) {
         sqlite3_int64 size = 0;
         if (f->real->pMethods->xFileSize(f->real, &size) == SQLITE_OK) f->owner->account(f->path, uint64_t(size));
@@ -116,6 +147,8 @@ int write_file(sqlite3_file *file, const void *data, int count, sqlite3_int64 of
 int truncate_file(sqlite3_file *file, sqlite3_int64 size) {
     if (size < 0) return SQLITE_IOERR_TRUNCATE;
     auto *f = qf(file);
+    int flushed = drain_journal(f);
+    if (flushed != SQLITE_OK) return flushed;
     std::lock_guard<std::mutex> lock(f->owner->mutex);
     auto it = f->owner->sizes.find(f->path);
     if (it == f->owner->sizes.end()) return SQLITE_IOERR_TRUNCATE;
@@ -124,9 +157,14 @@ int truncate_file(sqlite3_file *file, sqlite3_int64 size) {
     if (resized != SQLITE_OK) return resized;
     int result = f->real->pMethods->xTruncate(f->real, size);
     if (result != SQLITE_OK) f->owner->account(f->path, previous);
+    else if (f->journal) f->journal_size = size;
     return result;
 }
-int sync_file(sqlite3_file *file, int flags) { auto *f = qf(file); return f->real->pMethods->xSync(f->real, flags); }
+int sync_file(sqlite3_file *file, int flags) {
+    auto *f = qf(file);
+    int result = drain_journal(f);
+    return result == SQLITE_OK ? f->real->pMethods->xSync(f->real, flags) : result;
+}
 int size_file(sqlite3_file *file, sqlite3_int64 *size) { auto *f = qf(file); return f->real->pMethods->xFileSize(f->real, size); }
 int lock_file(sqlite3_file *file, int level) { auto *f = qf(file); return f->real->pMethods->xLock(f->real, level); }
 int unlock_file(sqlite3_file *file, int level) { auto *f = qf(file); return f->real->pMethods->xUnlock(f->real, level); }
@@ -168,6 +206,11 @@ int open_file(sqlite3_vfs *vfs, const char *path, sqlite3_file *file, int flags,
         }
     } catch (...) { result = SQLITE_NOMEM; }
     if (result != SQLITE_OK) { f->real->pMethods->xClose(f->real); sqlite3_free(f->path); return result; }
+    if (state->dynamic && (flags & SQLITE_OPEN_MAIN_JOURNAL)) {
+        // A failed optional allocation falls back to the unbuffered VFS.
+        f->journal = static_cast<unsigned char *>(sqlite3_malloc(journal_buffer_size));
+        f->journal_size = size;
+    }
     f->base.pMethods = &methods;
     return SQLITE_OK;
 }

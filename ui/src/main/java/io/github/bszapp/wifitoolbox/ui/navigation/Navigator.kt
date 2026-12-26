@@ -9,6 +9,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.navigation3.runtime.NavKey
+import java.util.UUID
 import kotlinx.parcelize.Parcelize
 
 sealed interface Route : NavKey, Parcelable {
@@ -28,19 +29,26 @@ sealed interface Route : NavKey, Parcelable {
     data object WifiMode : Route
 
     @Parcelize
+    data class PcapParser(val pageId: String = UUID.randomUUID().toString()) : Route
+
+    @Parcelize
+    data object PcapPasswords : Route
+
+    @Parcelize
     data object WifiQrScanner : Route
 
     @Parcelize
     data class Capture(
         val bssid: String = "",
         val deviceMac: String = "",
-        val module: Long,
+        // 本地PCAP工具不绑定世界模块。
+        val module: Long?,
     ) : Route
 
     @Parcelize
     data class CaptureDetail(
         val snapshotId: String,
-        val moduleId: Long,
+        val moduleId: Long?,
     ) : Route
 
     @Parcelize

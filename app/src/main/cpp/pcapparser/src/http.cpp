@@ -378,7 +378,7 @@ void Http::consume(Json &connection, Json &stream, Json &container, const Protoc
                 host = container.value("destinationAddress", "");
                 auto port = host.rfind(':');
                 if (port != std::string::npos) host.resize(port);
-                if (host.find(':') != std::string::npos) host = "[" + host + "]";
+                if (host.find(':') != std::string::npos && host.front() != '[') host = "[" + host + "]";
             }
             std::string url = target.find("://") != std::string::npos ? target : "http://" + host + target;
             record["url"] = utf8(view(url.substr(0, 2048))); record["domain"] = utf8(view(lower(domain(url)).substr(0, 253)));
@@ -402,6 +402,12 @@ void Http::consume(Json &connection, Json &stream, Json &container, const Protoc
             if (start != std::string::npos) record[channel + "Charset"] = utf8(view(value.substr(start, std::min<size_t>(64, value.find_first_of(" ;\"'", start) - start))));
         }
         std::string counter = context.direction == 2 ? "downloadBytes" : "uploadBytes";
+        // A single segment can contain the end of one message and the start of the next.
+        // Count the buffered prefix too. A 1xx response belongs to the same response range.
+        if (!record.contains(channel + "StreamStart")) {
+            record[channel + "StreamStart"] = container.value(counter, int64_t(0)) - int64_t(buffer.size() - offset);
+            record[channel + "Direction"] = context.direction;
+        }
         record[counter] = record.value(counter, uint64_t(0)) + uint64_t(size);
         store_.update_record(id, record);
         std::string header = latin1(data.sub(0, size));

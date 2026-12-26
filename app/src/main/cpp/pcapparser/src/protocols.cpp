@@ -1,4 +1,6 @@
 #include "protocols.h"
+#include "conversation.h"
+#include <arpa/inet.h>
 #include "quic_initial.h"
 
 #include <tins/arp.h>
@@ -70,6 +72,11 @@ void inspect_tls(Json &stream, Json &record, View data, const ProtocolContext &c
     probe.insert(probe.end(), data.data, data.data + append);
     if (probe.empty()) return;
     if (probe[0] < 20 || probe[0] > 23 || (probe.size() >= 2 && probe[1] != 3)) { stream.erase("probe"); return; }
+    if (probe.size() < 5) {
+        stream["probe"] = Json::binary(std::move(probe));
+        return;
+    }
+    if (probe[2] > 4 || be16(View(probe),3) > 18432) { stream.erase("probe"); return; }
     record["kind"] = "https"; record["protocol"] = "TLS";
     if (context.direction == 2) { stream["inspected"] = true; stream.erase("probe"); return; }
     Bytes handshake;
@@ -141,10 +148,13 @@ void Protocols::consume(const ProtocolContext &input, uint16_t type, View bytes)
     ProtocolContext c = input;
     auto save = [&](Json value, View raw, Priority retention = Priority::other) {
         Json summary = value; summary.erase("queries"); summary.erase("answers");
+        summary["grouped"] = true;
         int64_t id = store_.record(c.packet, summary, retention);
         std::string text = value.dump(2, ' ', false, Json::error_handler_t::replace) + "\n";
         store_.append(id, "detail", View(text.data(), text.size()), c.packet);
         store_.append(id, c.direction == 2 ? "rawDownload" : "rawUpload", raw, c.packet);
+        if (value.value("kind", "") != "other")
+            observe_message(store_, c, id, value, {raw}, value.at("sourceAddress"), value.at("destinationAddress"));
         return id;
     };
     if (type == 0x0806) {
@@ -170,9 +180,16 @@ void Protocols::consume(const ProtocolContext &input, uint16_t type, View bytes)
         auto ip = std::make_unique<Tins::IPv6>(bytes.data, uint32_t(bytes.size));
         source = ip->src_addr().to_string(); destination = ip->dst_addr().to_string(); packet = std::move(ip);
     } else { save(metadata(c, "other", "", "", "EtherType " + std::to_string(type), bytes.size), bytes); return; }
-    if (const auto *udp = packet->find_pdu<Tins::UDP>()) {
+    // Do not promote the quoted transport header inside an ICMP error to a new connection.
+    auto *inner = packet->inner_pdu();
+    auto segment = bytes.sub(std::min<size_t>(packet->header_size(),bytes.size));
+    auto endpoint = [&](const std::string &ip, unsigned port) {
+        return (type == 0x86dd ? "[" + ip + "]" : ip) + ":" + std::to_string(port);
+    };
+    if (inner && inner->pdu_type() == Tins::PDU::UDP) {
+        const auto *udp = static_cast<const Tins::UDP *>(inner);
         View raw = payload(*udp);
-        source += ":" + std::to_string(udp->sport()); destination += ":" + std::to_string(udp->dport());
+        source = endpoint(source, udp->sport()); destination = endpoint(destination, udp->dport());
         if (dhcp_datagram(udp->sport(), udp->dport(), raw)) {
             Tins::DHCP dhcp(raw.data, uint32_t(raw.size));
             if (dhcp.htype() != 1 || dhcp.hlen() != 6) return;
@@ -226,15 +243,15 @@ void Protocols::consume(const ProtocolContext &input, uint16_t type, View bytes)
             related.bind(1, c.bssid).bind(2, c.device).bind(3, int64_t(dhcp.xid())).bind(4, saved).step();
             return;
         }
-        if (udp->sport() == 53 || udp->dport() == 53 || udp->sport() == 5353 || udp->dport() == 5353) {
-            this->dns(c, raw, source, destination, "udp"); return;
+        if (raw.size >= 12 && (udp->sport() == 53 || udp->dport() == 53 || udp->sport() == 5353 || udp->dport() == 5353)) {
+            try { this->dns(c, raw, source, destination, "udp"); return; }
+            catch (const Tins::exception_base &) { store_.add_meta("malformedPayloads", 1); }
         }
         std::string local = c.direction == 2 ? destination : source, remote = c.direction == 2 ? source : destination;
         std::string key = "udp:" + c.bssid + "/" + c.device + "/" + local + "/" + remote;
-        Json state = store_.state(key), value = state.empty() ? Json::object() : store_.record(state.value("record", int64_t(0)));
-        int64_t id;
+        int64_t id = store_.udp_record(key);
+        Json value = id ? store_.record(id) : Json::object();
         if (value.empty()) { value = metadata(c, "udp", source, destination, "UDP", 0); value["transport"] = "udp"; id = store_.record(c.packet, value, Priority::other); }
-        else id = state.at("record");
         std::string counter = c.direction == 2 ? "downloadBytes" : "uploadBytes";
         value[counter] = value.value(counter, uint64_t(0)) + raw.size;
         store_.append(id, c.direction == 2 ? "rawDownload" : "rawUpload", raw, c.packet);
@@ -257,11 +274,14 @@ void Protocols::consume(const ProtocolContext &input, uint16_t type, View bytes)
             std::string text = (c.direction == 2 ? "download " : "upload ") + source + " -> " + destination + "\n" + utf8(raw) + "\n";
             store_.append(id, "detail", View(text.data(), text.size()), c.packet);
         }
+        value["grouped"] = value.value("kind", "") == "udp";
+        observe_message(store_, c, id, value, {segment.sub(0, 8 + raw.size), std::min<size_t>(8,segment.size)}, source, destination);
         store_.update_record(id, value);
-        store_.state(key, Json{{"record", id}}, c.packet); return;
+        store_.touch_udp(key, id, c.packet); return;
     }
-    if (const auto *tcp = packet->find_pdu<Tins::TCP>()) {
-        this->tcp(c, *tcp, source, destination); return;
+    if (inner && inner->pdu_type() == Tins::PDU::TCP) {
+        const auto &tcp = static_cast<const Tins::TCP &>(*inner);
+        this->tcp(c, tcp, endpoint(source,tcp.sport()), endpoint(destination,tcp.dport()), segment); return;
     }
     // Use the captured IP payload like the Python reader. Link padding must not shift the ICMP header.
     size_t header = type == 0x0800 ? size_t(bytes[0] & 15) * 4 : 40;
@@ -277,6 +297,23 @@ void Protocols::consume(const ProtocolContext &input, uint16_t type, View bytes)
         Json value = metadata(c, "icmp", source, destination, "ICMPv6", raw.size); value["icmpType"] = int(icmp->type()); value["icmpCode"] = icmp->code();
         value["ipVersion"] = 6;
         if ((icmp->type() == 128 || icmp->type() == 129) && message.size >= 8) { value["identifier"] = be16(message, 4); value["sequence"] = be16(message, 6); }
+        auto ipv6 = [&](size_t offset) {
+            char text[INET6_ADDRSTRLEN]{};
+            inet_ntop(AF_INET6, message.data + offset, text, sizeof(text));
+            return std::string(text);
+        };
+        if ((icmp->type() == 135 || icmp->type() == 136) && message.size >= 24) value["targetAddress"] = ipv6(8);
+        if (icmp->type() == 143 && message.size >= 8) {
+            value["multicastGroups"] = Json::array();
+            value["groupCount"] = be16(message,6);
+            size_t offset = 8;
+            for (unsigned i = 0; i < std::min<unsigned>(be16(message,6),32) && offset+20 <= message.size; ++i) {
+                size_t size = 20 + 16u*be16(message,offset+2) + 4u*message[offset+1];
+                if (size > message.size-offset) break;
+                value["multicastGroups"].push_back(Json{{"address",ipv6(offset+4)}, {"mode",message[offset]}, {"sources",be16(message,offset+2)}});
+                offset += size;
+            }
+        }
         save(value, raw); return;
     }
     Json value = metadata(c, "other", source, destination, "Raw", raw.size);
@@ -284,7 +321,8 @@ void Protocols::consume(const ProtocolContext &input, uint16_t type, View bytes)
     value["ipProtocol"] = bytes[type == 0x0800 ? 9 : 6];
     save(value, raw);
 }
-void Protocols::dns(const ProtocolContext &c, View raw, const std::string &source, const std::string &destination, const std::string &transport) {
+void Protocols::dns(const ProtocolContext &c, View raw, const std::string &source, const std::string &destination, const std::string &transport, int64_t stream_id) {
+    if (raw.size < 12 || !(be16(raw,4) || be16(raw,6) || be16(raw,8) || be16(raw,10))) throw Tins::malformed_packet();
     Tins::DNS dns(raw.data, uint32_t(raw.size));
     if (c.direction == 1 && transport == "udp" && ((source.size() >= 5 && source.compare(source.size() - 5, 5, ":5353") == 0) || (destination.size() >= 5 && destination.compare(destination.size() - 5, 5, ":5353") == 0))) {
         auto identify = [&](const auto &records) {
@@ -303,6 +341,7 @@ void Protocols::dns(const ProtocolContext &c, View raw, const std::string &sourc
     Json value = metadata(c, "dns", source, destination, "DNS", raw.size);
     value["transport"] = transport; value["transactionId"] = dns.id(); value["response"] = dns.type() == Tins::DNS::RESPONSE;
     value["responseCode"] = dns.rcode();
+    if (stream_id) value["tcpStreamId"] = std::to_string(stream_id);
     Json detail = value;
     detail["authoritative"] = bool(dns.authoritative_answer()); detail["truncated"] = bool(dns.truncated());
     detail["recursionDesired"] = bool(dns.recursion_desired()); detail["recursionAvailable"] = bool(dns.recursion_available());
@@ -326,19 +365,22 @@ void Protocols::dns(const ProtocolContext &c, View raw, const std::string &sourc
         detail[field] = std::move(items);
     };
     resources("answers", dns.answers()); resources("authority", dns.authority()); resources("additional", dns.additional());
+    value["grouped"] = true;
     int64_t id = store_.record(c.packet, value, Priority::other);
+    observe_message(store_, c, id, detail, {raw}, source, destination);
     std::string text = detail.dump(2, ' ', false, Json::error_handler_t::replace) + "\n";
     store_.append(id, "detail", View(text.data(), text.size()), c.packet); store_.append(id, "rawDns", raw, c.packet);
 }
-void Protocols::tcp(const ProtocolContext &c, const Tins::TCP &tcp, const std::string &source_ip, const std::string &destination_ip) {
-    std::string source = source_ip + ":" + std::to_string(tcp.sport()), destination = destination_ip + ":" + std::to_string(tcp.dport());
+void Protocols::tcp(const ProtocolContext &c, const Tins::TCP &tcp, const std::string &source, const std::string &destination, View segment) {
     const std::string &local = c.direction == 2 ? destination : source, &remote = c.direction == 2 ? source : destination;
     std::string key = "tcp:" + c.bssid + "/" + c.device + "/" + local + "/" + remote;
     Json state = store_.state(key), record;
     unsigned flags = tcp.flags();
     bool new_syn = (flags & 2) && !(flags & 16);
     if (!state.empty()) record = store_.record(state.value("record", int64_t(0)));
-    if (!state.empty() && (c.timestamp - state.value("lastSeen", c.timestamp) > 60000 || state.value("ended", false) ||
+    const auto elapsed = c.timestamp - state.value("lastSeen", c.timestamp);
+    const bool closing_ack = flags == 16 && payload(tcp).empty() && elapsed >= 0 && elapsed < 8000;
+    if (!state.empty() && (elapsed > 60000 || (state.value("ended", false) && !closing_ack) ||
         (new_syn && (!state.contains("syn") || state["syn"] != tcp.seq())))) {
         if (!record.empty() && !state.value("ended", false)) {
             for (auto direction : {"upload", "download"}) http_.consume(state, state[direction], record, c, View(), false, true);
@@ -353,10 +395,14 @@ void Protocols::tcp(const ProtocolContext &c, const Tins::TCP &tcp, const std::s
         if (new_syn) state["syn"] = tcp.seq();
     }
     int64_t id = state.at("record");
+    record.erase("grouped");
     state["lastSeen"] = c.timestamp;
     Json &stream = state[c.direction == 2 ? "download" : "upload"];
     uint32_t sequence = tcp.seq() + ((flags & 2) ? 1u : 0u);
-    Tins::TCPIP::DataTracker tracker(stream.value("sequence", sequence));
+    const uint32_t expected = stream.value("sequence", sequence);
+    const int64_t position = record.value(c.direction == 2 ? "downloadBytes" : "uploadBytes", int64_t(0)) +
+        int64_t(int32_t(sequence - expected));
+    Tins::TCPIP::DataTracker tracker(expected);
     if (stream.contains("pending")) for (const auto &part : stream["pending"]) tracker.process_payload(part[0].get<uint32_t>(), get_binary(part[1]));
     View raw = payload(tcp);
     tracker.process_payload(sequence, raw.copy());
@@ -373,7 +419,10 @@ void Protocols::tcp(const ProtocolContext &c, const Tins::TCP &tcp, const std::s
             while (offset + 2 <= buffer.size()) {
                 size_t length = be16(View(buffer), offset);
                 if (length > buffer.size() - offset - 2) break;
-                try { dns(c, View(buffer).sub(offset + 2, length), source, destination, "tcp"); }
+                try {
+                    dns(c, View(buffer).sub(offset + 2, length), source, destination, "tcp", id);
+                    record["streamContainer"] = true;
+                }
                 catch (const Tins::exception_base &) { store_.add_meta("malformedPayloads", 1); }
                 offset += 2 + length;
             }
@@ -394,6 +443,9 @@ void Protocols::tcp(const ProtocolContext &c, const Tins::TCP &tcp, const std::s
         state["ended"] = true;
         record["complete"] = !state.value("partial", false) && state["upload"].value("pending", Json::array()).empty() && state["download"].value("pending", Json::array()).empty();
     }
+    record["grouped"] = record.value("kind", "") == "tcp";
+    const size_t header = std::min<size_t>(size_t(tcp.data_offset())*4, segment.size);
+    observe_message(store_, c, id, record, {segment.sub(0,header+raw.size), header, int(flags), tcp.seq(), tcp.ack_seq(), position}, source, destination);
     store_.update_record(id, record);
     store_.state(key, state, c.packet);
 }

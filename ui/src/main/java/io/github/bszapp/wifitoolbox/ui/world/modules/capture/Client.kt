@@ -8,23 +8,64 @@ import io.github.bszapp.wifitoolbox.contract.world.WorldTransport
 import io.github.bszapp.wifitoolbox.contract.wifilist.*
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+
+internal abstract class CaptureReader(private val repository: CaptureRepository, private val module: Long) {
+    abstract val changes: Flow<Unit>
+    abstract suspend fun state(): WorldCaptureState?
+    abstract suspend fun accessPoints(session: Long): List<MonitorAccessPointSummary>
+
+    suspend fun window(
+        query: MonitorCommunicationQuery,
+        first: Int,
+        last: Int,
+    ): MonitorCommunicationWindow = repository.window(module, query, first, last)
+
+    fun prepareDetail(session: Long, record: MonitorCommunicationRecord): String =
+        repository.prepare(module, session, record)
+
+    fun detailRecord(token: String): MonitorCommunicationRecord? = repository.record(module, token)
+
+    suspend fun markViewed(session: Long, id: String) = repository.markViewed(module, session, id)
+
+    suspend fun refreshDetail(token: String): Boolean = repository.refresh(token)
+
+    suspend fun packetPage(token: String, cursor: Long, bytes: Boolean, stream: Boolean) =
+        repository.packetPage(token, cursor, bytes, stream)
+
+    suspend fun readDetail(
+        token: String,
+        channel: MonitorCommunicationChannel,
+        preview: suspend (MonitorCommunicationDetailPage) -> Unit,
+    ): CaptureDetailPages = repository.read(token, channel, preview)
+
+    suspend fun saveDetail(token: String, channel: MonitorCommunicationChannel, destination: Uri) {
+        repository.save(token, channel, destination)
+    }
+
+    fun releaseDetail(token: String) {
+        repository.release(token)
+    }
+}
 
 internal class CaptureClient(
     private val controller: IWorldController,
     private val module: Long,
     private val context: Context,
-) {
-    private val repository = CaptureRepositories.get(context, controller)
+) : CaptureReader(CaptureRepositories.get(context, controller), module) {
+    override val changes = controller.moduleChanges.filter { it.moduleId == module }.map { Unit }
 
-    suspend fun state(): WorldCaptureState = withContext(Dispatchers.IO) {
+    override suspend fun state(): WorldCaptureState = withContext(Dispatchers.IO) {
         PagedDataTransport.decode(
             controller.transact(module, CaptureReadState()),
             WorldCaptureState::class.java,
         )
     }
 
-    suspend fun accessPoints(session: Long): List<MonitorAccessPointSummary> = withContext(Dispatchers.IO) {
+    override suspend fun accessPoints(session: Long): List<MonitorAccessPointSummary> = withContext(Dispatchers.IO) {
         if (session == 0L) return@withContext emptyList()
         var expected = session
         var after: String? = null
@@ -125,35 +166,6 @@ internal class CaptureClient(
             controller.transact(module, CaptureReadSavedNetworks()),
             SavedWifiList::class.java,
         ).networks
-    }
-
-    suspend fun window(
-        query: MonitorCommunicationQuery,
-        first: Int,
-        last: Int,
-    ): MonitorCommunicationWindow = repository.window(module, query, first, last)
-
-    fun prepareDetail(session: Long, record: MonitorCommunicationRecord): String =
-        repository.prepare(module, session, record)
-
-    fun detailRecord(token: String): MonitorCommunicationRecord? = repository.record(module, token)
-
-    suspend fun markViewed(session: Long, id: String) = repository.markViewed(module, session, id)
-
-    suspend fun refreshDetail(token: String): Boolean = repository.refresh(token)
-
-    suspend fun readDetail(
-        token: String,
-        channel: MonitorCommunicationChannel,
-        preview: suspend (MonitorCommunicationDetailPage) -> Unit,
-    ): CaptureDetailPages = repository.read(token, channel, preview)
-
-    suspend fun saveDetail(token: String, channel: MonitorCommunicationChannel, destination: Uri) {
-        repository.save(token, channel, destination)
-    }
-
-    fun releaseDetail(token: String) {
-        repository.release(token)
     }
 
     suspend fun export(destination: Uri) = withContext(Dispatchers.IO) {

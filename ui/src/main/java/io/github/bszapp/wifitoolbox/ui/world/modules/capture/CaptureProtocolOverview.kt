@@ -17,7 +17,8 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-internal fun captureRecordSummary(record: MonitorCommunicationRecord): String = when (record.type) {
+internal fun captureRecordSummary(record: MonitorCommunicationRecord): String =
+    if (record.messageCount > 0) record.summary else when (record.type) {
     MonitorCommunicationType.DHCP -> if (record.summary.startsWith("DHCP")) "设备协商网络地址" else record.summary
     MonitorCommunicationType.DNS -> {
         val question = record.summary.startsWith("Query ")
@@ -29,7 +30,7 @@ internal fun captureRecordSummary(record: MonitorCommunicationRecord): String = 
         record.summary.startsWith("ARP is-at ") -> record.source + "对应" + record.summary.removePrefix("ARP is-at ")
         else -> "局域网地址解析"
     }
-    MonitorCommunicationType.ICMP -> if (record.summary.startsWith("ICMP")) "网络控制消息" else record.summary
+    MonitorCommunicationType.ICMP -> record.summary
     MonitorCommunicationType.TCP -> if (record.complete) "TCP连接已结束" else "TCP数据流，未确认完整结束"
     MonitorCommunicationType.UDP -> "UDP数据报，按通信端点汇总"
     MonitorCommunicationType.HTTP -> if (record.method.isBlank()) "仅捕获到HTTP响应" else record.method + " " + record.url
@@ -109,7 +110,7 @@ private fun DhcpOverview(data: JSONObject) {
                     Text(name, style = MiuixTheme.textStyles.subtitle, color = foreground)
                     Text(if (captured) stages.getValue(number).toString() + "条" else "未捕获",
                         style = MiuixTheme.textStyles.footnote1, color = foreground)
-                    if (selected) Text("本条", style = MiuixTheme.textStyles.footnote2, color = foreground)
+                    if (selected) Text("主要阶段", style = MiuixTheme.textStyles.footnote2, color = foreground)
                 }
             }
             repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
@@ -161,6 +162,17 @@ private fun DnsOverview(data: JSONObject) {
         else -> "服务器返回错误码" + data.optInt("responseCode")
     }
     Text(title, style = MiuixTheme.textStyles.headline2, fontWeight = FontWeight.Medium)
+    val exchange = data.optJSONArray("exchange")
+    if (exchange != null) {
+        var questions = 0L
+        var replies = 0L
+        for (index in 0 until exchange.length()) {
+            val stage = exchange.getJSONObject(index)
+            if (stage.optInt("type") == 0) questions += stage.optLong("count") else replies += stage.optLong("count")
+        }
+        Note(listOf(if (questions == 0L) "未捕获查询" else "查询" + questions + "次",
+            if (replies == 0L) "未捕获回复" else "回复" + replies + "次").joinToString("，"))
+    }
     for (index in 0 until minOf(queries?.length() ?: 0, 8)) {
         val question = queries?.optJSONObject(index) ?: continue
         CaptureKeyValue(dnsType(question.optInt("type")), question.field("name").ifBlank { "根域名" })
@@ -177,7 +189,7 @@ private fun DnsOverview(data: JSONObject) {
     if (data.optBoolean("truncated")) Note("服务器标记此响应已截断。")
 }
 
-private fun icmpTitle(data: JSONObject): String {
+internal fun icmpTitle(data: JSONObject): String {
     val kind = data.optInt("icmpType")
     return if (data.optInt("ipVersion") == 6) when (kind) {
         1 -> "目标不可达"
@@ -185,18 +197,21 @@ private fun icmpTitle(data: JSONObject): String {
         3 -> "转发超时"
         128 -> "请求回显，检查连通性"
         129 -> "收到回显应答"
+        130 -> "查询组播成员"
+        131, 143 -> "报告IPv6组播成员"
+        132 -> "离开IPv6组播组"
         133 -> "查找路由器"
         134 -> "路由器通告网络配置"
-        135 -> "查询邻居地址"
+        135 -> if (data.optString("sourceAddress") == "::") "检测IPv6地址冲突" else "查询邻居地址"
         136 -> "通告邻居地址"
-        else -> "IPv6控制消息"
+        else -> "ICMPv6类型" + kind
     } else when (kind) {
         0 -> "回显应答"
         3 -> "目标不可达"
         5 -> "路由重定向"
         8 -> "回显请求，检查连通性"
         11 -> "转发超时"
-        else -> "IPv4控制消息"
+        else -> "ICMP类型" + kind
     }
 }
 
@@ -223,6 +238,25 @@ internal fun CaptureProtocolOverview(record: MonitorCommunicationRecord, head: B
             }
             record.type == MonitorCommunicationType.ICMP && details != null -> {
                 Text(icmpTitle(details), style = MiuixTheme.textStyles.headline2)
+                if (details.has("targetAddress")) CaptureKeyValue("查询的地址", details.field("targetAddress"))
+                when (details.optInt("icmpType")) {
+                    133 -> Note("设备正在查找能提供IPv6网络配置的路由器。")
+                    143 -> {
+                        Note("设备告诉路由器要收听哪些组播地址，以下为本次报告中的组播组。")
+                        val groups = details.optJSONArray("multicastGroups")
+                        for (index in 0 until (groups?.length() ?: 0)) {
+                            val group = groups?.optJSONObject(index) ?: continue
+                            val mode = when (group.optInt("mode")) {
+                                1, 3 -> if (group.optInt("sources") == 0) "停止收听" else "仅收听指定来源"
+                                2, 4 -> if (group.optInt("sources") == 0) "收听全部来源" else "排除指定来源"
+                                5 -> "新增来源"
+                                6 -> "屏蔽来源"
+                                else -> "组播地址"
+                            }
+                            CaptureKeyValue(mode, group.field("address"))
+                        }
+                    }
+                }
                 CaptureKeyValue("类型和代码", details.field("icmpType") + " / " + details.field("icmpCode"))
                 if (details.has("sequence")) CaptureKeyValue("序号", details.field("sequence"))
             }
@@ -235,15 +269,18 @@ internal fun CaptureProtocolOverview(record: MonitorCommunicationRecord, head: B
                     in 500..599 -> "服务器处理失败"
                     else -> "HTTP响应"
                 }, style = MiuixTheme.textStyles.headline2)
+                if (record.method.isBlank()) Note("只捕获到响应，无法确定请求方法和路径。")
                 Note("请求头" + record.requestHeaderCount + "项，响应头" + record.responseHeaderCount + "项。")
             }
             else -> {
                 Text(captureRecordSummary(record), style = MiuixTheme.textStyles.headline2)
                 when (record.type) {
-                    MonitorCommunicationType.TCP -> Note(if (binary) "当前方向含二进制数据，原始页默认使用十六进制。导出保留原始字节。"
+                    MonitorCommunicationType.TCP, MonitorCommunicationType.UDP -> if (record.messageCount > 0) {
+                        Note("同一设备相邻包间隔小于8秒时连续合并，可包含多个端点。展开后可逐包查看。")
+                        Note("原始页按方向和抓包时间排列载荷，保留重复数据。" + if (binary) "当前方向含二进制数据。" else "")
+                    } else if (record.type == MonitorCommunicationType.TCP) Note(if (binary) "当前方向含二进制数据，原始页默认使用十六进制。导出保留原始字节。"
                         else "按方向重组连续数据，重传的字节只计一次。完整抓包保留每次重传。")
                     MonitorCommunicationType.HTTPS -> Note("应用正文保持加密，仅显示可见的连接信息。")
-                    MonitorCommunicationType.UDP -> Note("同一对端点的多次收发会列在同一条记录中。")
                     MonitorCommunicationType.OTHER -> if (details?.has("ipProtocol") == true)
                         CaptureKeyValue("IP协议号", details.field("ipProtocol"))
                     else -> Unit

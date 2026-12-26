@@ -1,4 +1,5 @@
 #include "store.h"
+#include "conversation.h"
 
 #include <algorithm>
 #include <atomic>
@@ -12,6 +13,11 @@ namespace {
 std::atomic<uint64_t> sessions{0};
 std::mutex budget_mutex;
 std::map<const Store *, uint64_t> budgets;
+uint64_t memory_allowance(uint64_t cap) {
+    uint64_t fair = std::min<uint64_t>(64 * 1024 * 1024, available_memory() / (8 * std::max<uint64_t>(1, sessions.load())));
+    if (cap) fair = std::min(fair, cap);
+    return std::max<uint64_t>(1024 * 1024, fair);
+}
 std::string search_document(const Json &metadata) {
     std::string result;
     for (const char *key : {"kind", "bssid", "deviceMac", "ssid", "deviceName", "sourceAddress", "destinationAddress", "summary", "domain", "url", "method", "protocol", "contentType", "statusCode"}) {
@@ -68,8 +74,15 @@ Store::Store(const std::string &directory, uint64_t disk, uint64_t memory, Quota
     try {
         sqlite3_extended_result_codes(db_, 1);
         sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, int(quota_.dynamic() ? max_packet_size + 65536 : std::min<uint64_t>(max_packet_size + 65536, disk / 8)));
-        exec(std::string("PRAGMA page_size=4096; PRAGMA journal_mode=") + (quota_.dynamic() ? "PERSIST" : "TRUNCATE") + "; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON;");
+        // The session directory already has a single owner. Retain the journal handle across commits.
+        if (quota_.dynamic()) exec("PRAGMA locking_mode=EXCLUSIVE");
+        // Larger leaves reduce page writes and keep typical detail blocks on-page.
+        // Set this before auto_vacuum creates the first page. Existing files keep their size.
+        const bool large = quota_.dynamic() && memory_allowance(memory_cap_) >= 16 * 1024 * 1024 && quota_.limit() >= 128 * 1024 * 1024;
+        exec(large ? "PRAGMA page_size=16384" : "PRAGMA page_size=4096");
+        exec(std::string("PRAGMA journal_mode=") + (quota_.dynamic() ? "PERSIST" : "TRUNCATE") + "; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON;");
         resize_memory();
+        page_bytes_ = uint64_t(scalar("PRAGMA page_size"));
         // Create the schema atomically, without syncing the journal after every table and index.
         begin();
         exec(R"SQL(
@@ -132,6 +145,14 @@ CREATE INDEX IF NOT EXISTS record_ap ON records(bssid,id);
 CREATE INDEX IF NOT EXISTS record_kind ON records(kind,id);
 CREATE INDEX IF NOT EXISTS record_ap_kind ON records(bssid,kind,id);
 CREATE INDEX IF NOT EXISTS record_device_kind ON records(bssid,mac,kind,id);
+-- Processing order can differ from packet IDs and timestamps. Only the active mapping expires.
+CREATE TABLE IF NOT EXISTS udp_flows(touch INTEGER PRIMARY KEY,key TEXT NOT NULL UNIQUE,
+ record INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,packet INTEGER NOT NULL REFERENCES packets(id) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS udp_flow_record ON udp_flows(record);
+CREATE INDEX IF NOT EXISTS udp_flow_packet ON udp_flows(packet);
+CREATE TRIGGER IF NOT EXISTS limit_udp_flows AFTER INSERT ON udp_flows WHEN (SELECT count(*) FROM udp_flows)>4096 BEGIN
+ DELETE FROM udp_flows WHERE touch=(SELECT min(touch) FROM udp_flows);
+END;
 CREATE TABLE IF NOT EXISTS record_refresh_jobs(bssid TEXT NOT NULL REFERENCES aps(bssid) ON DELETE CASCADE,mac TEXT NOT NULL,after_id INTEGER NOT NULL,through_id INTEGER NOT NULL,PRIMARY KEY(bssid,mac)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS record_refresh_pending(record INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS channel_totals(record INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,channel TEXT NOT NULL,bytes INTEGER NOT NULL,lines INTEGER NOT NULL,PRIMARY KEY(record,channel)) WITHOUT ROWID;
@@ -151,11 +172,19 @@ CREATE TABLE IF NOT EXISTS text_parts(id INTEGER PRIMARY KEY,record INTEGER NOT 
 CREATE INDEX IF NOT EXISTS text_record ON text_parts(record);
 CREATE INDEX IF NOT EXISTS text_chunk ON text_parts(record,channel,start);
 CREATE VIRTUAL TABLE IF NOT EXISTS body_search USING fts5(content,content='text_parts',content_rowid='id',tokenize='unicode61');
+-- Queue IDs only. One top-level statement feeds FTS5 for the whole input batch,
+-- avoiding a flush of pending terms at every following statement savepoint.
+CREATE TABLE IF NOT EXISTS pending_text(id INTEGER PRIMARY KEY);
 CREATE TRIGGER IF NOT EXISTS index_text_part AFTER INSERT ON text_parts BEGIN
- INSERT INTO body_search(rowid,content) VALUES(NEW.id,NEW.content);
+ INSERT INTO pending_text VALUES(NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS publish_text_part AFTER DELETE ON pending_text BEGIN
+ INSERT INTO body_search(rowid,content) SELECT id,content FROM text_parts WHERE id=OLD.id;
 END;
 CREATE TRIGGER IF NOT EXISTS unindex_text_part AFTER DELETE ON text_parts BEGIN
- INSERT INTO body_search(body_search,rowid,content) VALUES('delete',OLD.id,OLD.content);
+ INSERT INTO body_search(body_search,rowid,content) SELECT 'delete',OLD.id,OLD.content
+  WHERE NOT EXISTS(SELECT 1 FROM pending_text WHERE id=OLD.id);
+ DELETE FROM pending_text WHERE id=OLD.id;
 END;
 CREATE TABLE IF NOT EXISTS http_bodies(record INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,channel TEXT NOT NULL,encoding TEXT NOT NULL,charset TEXT NOT NULL,closed INTEGER NOT NULL DEFAULT 0,requested INTEGER NOT NULL DEFAULT 0,produced INTEGER NOT NULL DEFAULT 0,touched INTEGER NOT NULL DEFAULT 0,carry BLOB NOT NULL DEFAULT X'',error TEXT NOT NULL DEFAULT '',done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(record,channel)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS http_body_pending ON http_bodies(requested,done,touched);
@@ -166,8 +195,11 @@ CREATE TRIGGER IF NOT EXISTS remove_record_search AFTER DELETE ON records BEGIN
 END;
 CREATE TRIGGER IF NOT EXISTS delete_packet_content BEFORE DELETE ON packets BEGIN
  DELETE FROM chunks WHERE packet=OLD.id;
- DELETE FROM records WHERE packet=OLD.id AND NOT EXISTS(SELECT 1 FROM chunks WHERE record=records.id);
- UPDATE records SET packet=(SELECT min(packet) FROM chunks WHERE record=records.id),revision=revision+1 WHERE packet=OLD.id;
+ DELETE FROM conversation_events WHERE packet=OLD.id;
+ DELETE FROM records WHERE packet=OLD.id AND NOT EXISTS(SELECT 1 FROM chunks WHERE record=records.id)
+     AND NOT EXISTS(SELECT 1 FROM conversation_events WHERE owner=records.id);
+ UPDATE records SET packet=COALESCE((SELECT min(packet) FROM chunks WHERE record=records.id),
+     (SELECT packet FROM conversation_events WHERE owner=records.id ORDER BY ts LIMIT 1)),revision=revision+1 WHERE packet=OLD.id;
  DELETE FROM state WHERE packet=OLD.id;
 END;
 -- Keep the UI byte counters in the same transaction as admission, promotion and removal.
@@ -186,11 +218,25 @@ CREATE TRIGGER IF NOT EXISTS count_packet_reclassification AFTER UPDATE OF prior
  WHEN NEW.clearable!=OLD.clearable BEGIN
  UPDATE meta SET value=value+(NEW.clearable-OLD.clearable)*(16+length(NEW.payload)) WHERE key='nonHandshakeBytes';
 END;
-CREATE TRIGGER IF NOT EXISTS count_record_insert AFTER INSERT ON records BEGIN
+CREATE TRIGGER IF NOT EXISTS count_record_insert AFTER INSERT ON records WHEN NEW.kind!='group' BEGIN
  INSERT INTO meta VALUES('recordCount',1) ON CONFLICT(key) DO UPDATE SET value=value+1;
 END;
-CREATE TRIGGER IF NOT EXISTS count_record_delete AFTER DELETE ON records BEGIN
+CREATE TRIGGER IF NOT EXISTS count_record_delete AFTER DELETE ON records WHEN OLD.kind!='group' BEGIN
  UPDATE meta SET value=value-1 WHERE key='recordCount';
+END;
+CREATE TRIGGER IF NOT EXISTS visible_record_insert AFTER INSERT ON records BEGIN
+ INSERT INTO meta VALUES('visibleRecordCount',1) ON CONFLICT(key) DO UPDATE SET value=value+1;
+END;
+CREATE TRIGGER IF NOT EXISTS visible_record_delete AFTER DELETE ON records
+ WHEN NOT (COALESCE(json_extract(OLD.metadata,'$.streamContainer'),0) OR COALESCE(json_extract(OLD.metadata,'$.grouped'),0)) BEGIN
+ UPDATE meta SET value=value-1 WHERE key='visibleRecordCount';
+END;
+CREATE TRIGGER IF NOT EXISTS visible_record_update AFTER UPDATE OF metadata ON records
+ WHEN OLD.kind IN ('other','dhcp','dns','arp','icmp','tcp','udp','https') BEGIN
+ UPDATE meta SET value=value
+  +(COALESCE(json_extract(OLD.metadata,'$.streamContainer'),0) OR COALESCE(json_extract(OLD.metadata,'$.grouped'),0))
+  -(COALESCE(json_extract(NEW.metadata,'$.streamContainer'),0) OR COALESCE(json_extract(NEW.metadata,'$.grouped'),0))
+ WHERE key='visibleRecordCount';
 END;
 CREATE TRIGGER IF NOT EXISTS count_ap_insert AFTER INSERT ON aps BEGIN
  INSERT INTO meta VALUES('accessPointCount',1) ON CONFLICT(key) DO UPDATE SET value=value+1;
@@ -199,6 +245,7 @@ CREATE TRIGGER IF NOT EXISTS count_ap_delete AFTER DELETE ON aps BEGIN
  UPDATE meta SET value=value-1 WHERE key='accessPointCount';
 END;
 )SQL");
+        create_conversation_schema(*this);
         exec("UPDATE credential_requests SET next_request=0");
         if (!meta("session")) { int64_t generation; sqlite3_randomness(sizeof(generation), &generation); meta("session", generation & INT64_MAX); }
         commit();
@@ -209,7 +256,10 @@ Store::~Store() { clear_statements(); if (db_) sqlite3_close(db_); budget(this, 
 void Store::exec(const std::string &query) { int result = sqlite3_exec(db_, query.c_str(), nullptr, nullptr, nullptr); if (result != SQLITE_OK) throw DbError(db_, result, query + ((result & 255) == SQLITE_FULL ? " [" + quota_.last_full() + "]" : "")); }
 int64_t Store::scalar(const std::string &query) { auto s = sql(query); return s.step() ? s.integer(0) : 0; }
 void Store::begin() { resize_disk(); exec("BEGIN IMMEDIATE"); }
-void Store::commit() { exec("COMMIT"); }
+void Store::commit() {
+    sql("DELETE FROM pending_text").step();
+    exec("COMMIT");
+}
 void Store::rollback() { if (!sqlite3_get_autocommit(db_)) exec("ROLLBACK"); }
 int64_t Store::meta(const std::string &key) { auto s = sql("SELECT value FROM meta WHERE key=?"); s.bind(1, key); return s.step() ? s.integer(0) : 0; }
 void Store::meta(const std::string &key, int64_t value) { sql("INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(1, key).bind(2, value).step(); }
@@ -277,16 +327,36 @@ void Store::refresh_record_batch() {
     }
     if (!ids.empty()) add_meta("revision", 1);
 }
-Json Store::state(const std::string &key) { auto s = sql("SELECT value FROM state WHERE key=?"); s.bind(1, key); return s.step() ? Json::from_cbor(s.blob(0)) : Json::object(); }
+void Store::use_session_credentials() {
+    if (session_credentials_) return;
+    if (scalar("SELECT EXISTS(SELECT 1 FROM state WHERE key LIKE 'credential:%')"))
+        throw std::logic_error("session credentials require a fresh store");
+    // temp_store=MEMORY keeps the manual input off disk and participates in rollback.
+    exec("CREATE TEMP TABLE session_credentials(key TEXT PRIMARY KEY,value BLOB NOT NULL) WITHOUT ROWID");
+    session_credentials_ = true;
+}
+void Store::clear_credentials() {
+    exec(session_credentials_ ? "DELETE FROM temp.session_credentials" : "DELETE FROM state WHERE key LIKE 'credential:%'");
+}
+Json Store::state(const std::string &key) {
+    auto s = sql(session_credentials_ && key.rfind("credential:", 0) == 0
+        ? "SELECT value FROM temp.session_credentials WHERE key=?" : "SELECT value FROM state WHERE key=?");
+    s.bind(1, key);
+    return s.step() ? Json::from_cbor(s.blob(0)) : Json::object();
+}
 void Store::state(const std::string &key, const Json &value, int64_t packet) {
     Bytes data = Json::to_cbor(value);
+    if (session_credentials_ && key.rfind("credential:", 0) == 0) {
+        sql("INSERT OR REPLACE INTO temp.session_credentials VALUES(?,?)").bind(1, key).bind(2, View(data)).step();
+        return;
+    }
     sql("INSERT INTO state VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET packet=excluded.packet,value=excluded.value").bind(1, key).bind(2, packet).bind(3, View(data)).step();
 }
 int64_t Store::record(int64_t packet, const Json &metadata, Priority priority) {
     auto value = metadata;
     record_identity(value);
     value["revision"] = 1;
-    sql("INSERT INTO records(packet,bssid,mac,kind,ts,revision,metadata,priority) VALUES(?,?,?,?,?,1,'{}',?)")
+    sql("INSERT INTO records(packet,bssid,mac,kind,ts,revision,metadata,priority) VALUES(NULLIF(?,0),?,?,?,?,1,'{}',?)")
         .bind(1, packet).bind(2, value.value("bssid", "")).bind(3, value.value("deviceMac", ""))
         .bind(4, value.value("kind", "other")).bind(5, value.value("timestampUnixMillis", int64_t(0))).bind(6, int(priority)).step();
     int64_t id = sqlite3_last_insert_rowid(db_);
@@ -337,6 +407,16 @@ Json Store::record(int64_t id) {
     }
     return result;
 }
+int64_t Store::udp_record(const std::string &key) {
+    auto s = sql("SELECT record FROM udp_flows WHERE key=?");
+    s.bind(1, key);
+    return s.step() ? s.integer(0) : 0;
+}
+void Store::touch_udp(const std::string &key, int64_t record, int64_t packet) {
+    sql("INSERT INTO udp_flows(key,record,packet) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET "
+        "touch=excluded.touch,record=excluded.record,packet=excluded.packet")
+        .bind(1, key).bind(2, record).bind(3, packet).step();
+}
 void Store::append(int64_t id, const std::string &channel, View value, int64_t packet) {
     if (!value.size) return;
     sql("INSERT OR IGNORE INTO channel_totals VALUES(?,?,0,0)").bind(1, id).bind(2, channel).step();
@@ -362,6 +442,7 @@ void Store::append(int64_t id, const std::string &channel, View value, int64_t p
         offset += int64_t(part.size); value = value.sub(part.size);
     }
     sql("UPDATE channel_totals SET bytes=?,lines=lines+? WHERE record=? AND channel=?").bind(1, offset).bind(2, line - initial_line).bind(3, id).bind(4, channel).step();
+    if (searchable && sqlite3_get_autocommit(db_)) sql("DELETE FROM pending_text").step();
     if (offset < start) throw std::overflow_error("channel length overflow");
 }
 Json Store::detail(int64_t id, const std::string &channel, uint64_t cursor, size_t limit) {
@@ -371,6 +452,8 @@ Json Store::detail(int64_t id, const std::string &channel, uint64_t cursor, size
     const int64_t session = generation.step() ? generation.integer(0) : 0;
     Json metadata = record(id);
     if (metadata.empty()) throw std::invalid_argument("record is no longer retained");
+    if (metadata.value("kind", "") == "group" || channel == "packets" || channel == "packetBytes")
+        return conversation_page(*this, session, id, channel, cursor, limit);
     if (channel == "detail" && metadata.value("kind", "") == "dhcp" && metadata.contains("transactionId")) {
         // Count only messages still present in this device's public list. Retries share a stage.
         Json detail = metadata;
@@ -460,6 +543,7 @@ bool Store::evict(Priority maximum, int64_t protected_packet) {
     if (own_transaction) begin();
     try {
         sql("DELETE FROM packets WHERE id=?").bind(1, id).step();
+        repair_conversations(*this);
         sql("DELETE FROM samples WHERE id=?").bind(1, id).step();
         sql("UPDATE counters SET packets=packets-1,bytes=bytes-? WHERE bssid=? AND mac=? AND subtype=?").bind(1, bytes).bind(2, bssid).bind(3, device).bind(4, subtype).step();
         sql("DELETE FROM counters WHERE packets<=0").step();
@@ -479,17 +563,23 @@ bool Store::evict(Priority maximum, int64_t protected_packet) {
     return true;
 }
 bool Store::low_space(uint64_t incoming) {
-    if (quota_.dynamic()) resize_disk();
-    return int64_t(max_pages_) - scalar("PRAGMA page_count") + scalar("PRAGMA freelist_count") < int64_t(maintenance_pages_ + (incoming + 4095) / 4096);
+    // begin() samples the filesystem. The VFS still checks every file growth.
+    // Recheck near the reserve so an external release can stop eviction immediately.
+    const int64_t used = scalar("PRAGMA page_count") - scalar("PRAGMA freelist_count");
+    const int64_t pages = int64_t(incoming / page_bytes_ + (incoming % page_bytes_ != 0));
+    if (quota_.dynamic() && (sqlite3_get_autocommit(db_) ||
+        int64_t(max_pages_) - used < pages + int64_t(maintenance_pages_ + journal_reserve_ / page_bytes_))) resize_disk();
+    return int64_t(max_pages_) - used < int64_t(maintenance_pages_) + pages;
 }
-void Store::resize_disk() {
+uint64_t Store::resize_disk() {
     uint64_t limit = quota_.limit();
     uint64_t reserve = std::min<uint64_t>(32 * 1024 * 1024, limit / 4);
-    uint64_t pages = std::clamp<uint64_t>((limit - reserve) / 4096, 1, 4294967294ULL);
+    uint64_t pages = std::clamp<uint64_t>((limit - reserve) / page_bytes_, 1, 4294967294ULL);
     if (pages != max_pages_) exec("PRAGMA max_page_count=" + std::to_string(pages));
     journal_reserve_ = reserve;
     max_pages_ = pages;
-    maintenance_pages_ = std::min<uint64_t>(4096, pages / 4);
+    maintenance_pages_ = std::min<uint64_t>(16 * 1024 * 1024 / page_bytes_, pages / 4);
+    return limit;
 }
 void Store::changed(const std::string &entity, const std::string &key, bool removed) {
     sql("INSERT INTO changes(entity,key,removed) VALUES(?,?,?)").bind(1, entity).bind(2, key).bind(3, removed ? 1 : 0).step();
@@ -500,9 +590,7 @@ void Store::packet_priority(int64_t packet, Priority priority) {
     sql("UPDATE packets SET priority=max(priority,?) WHERE id=?").bind(1, int(priority)).bind(2, packet).step();
 }
 void Store::resize_memory(bool release_cache) {
-    uint64_t fair = std::min<uint64_t>(64 * 1024 * 1024, available_memory() / (8 * std::max<uint64_t>(1, sessions.load())));
-    if (memory_cap_) fair = std::min(fair, memory_cap_);
-    const uint64_t next_budget = std::max<uint64_t>(1024 * 1024, fair);
+    const uint64_t next_budget = memory_allowance(memory_cap_);
     // Periodic memory checks should not flush a working set that still fits the same budget.
     if (!release_cache && next_budget == memory_budget_) return;
     memory_budget_ = next_budget;
@@ -512,21 +600,21 @@ void Store::resize_memory(bool release_cache) {
     sqlite3_db_release_memory(db_);
 }
 Json Store::health() {
-    if (quota_.dynamic()) resize_disk();
+    const uint64_t limit = quota_.dynamic() ? resize_disk() : quota_.limit();
     int current = 0, high = 0;
     sqlite3_db_status(db_, SQLITE_DBSTATUS_CACHE_USED, &current, &high, 0);
     // Read the public counters in one SQLite snapshot, including a fresh store with missing zeroes.
     Json result{{"sessionGeneration", 0}, {"revision", 0}, {"credentialEpoch", 0}, {"packets", 0}, {"capturedBytes", 0},
         {"retainedPackets", 0}, {"evictedPackets", 0}, {"droppedPackets", 0}, {"analysisCapacitySkips", 0},
-        {"recordCount", 0}, {"accessPointCount", 0}, {"disconnectionCount", 0}, {"retainedCaptureBytes", 0}, {"nonHandshakeBytes", 0}};
+        {"recordCount", 0}, {"visibleRecordCount", 0}, {"accessPointCount", 0}, {"disconnectionCount", 0}, {"retainedCaptureBytes", 0}, {"nonHandshakeBytes", 0}};
     auto counters = sql("SELECT key,value FROM meta UNION ALL SELECT 'disconnectionCount',count(*) FROM disconnections");
     while (counters.step()) {
         std::string key = counters.text(0);
         auto entry = result.find(key == "session" ? "sessionGeneration" : key);
         if (entry != result.end()) *entry = counters.integer(1);
     }
-    result["diskBytes"] = quota_.used(); result["diskLimitBytes"] = quota_.limit(); result["diskLimitDynamic"] = quota_.dynamic();
-    result["journalReserveBytes"] = journal_reserve_; result["maintenanceReserveBytes"] = maintenance_pages_ * 4096;
+    result["diskBytes"] = quota_.used(); result["diskLimitBytes"] = limit; result["diskLimitDynamic"] = quota_.dynamic();
+    result["journalReserveBytes"] = journal_reserve_; result["maintenanceReserveBytes"] = maintenance_pages_ * page_bytes_;
     result["memoryBudgetBytes"] = memory_budget_; result["sqliteCacheBytes"] = current;
     return result;
 }

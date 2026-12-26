@@ -2,10 +2,8 @@ package io.github.bszapp.wifitoolbox.ui.world.modules.capture
 
 import android.content.Context
 import android.net.Uri
-import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationChannel
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationDetailPage
-import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationPage
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationQuery
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationRecord
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorCommunicationWindow
@@ -34,7 +32,7 @@ internal class CaptureDetailPages(
 /** 抓包模块内部共享的数据仓库；世界控制层只负责转发通用模块事务。 */
 internal class CaptureRepository(
     context: Context,
-    private val controller: IWorldController,
+    private val source: CaptureRecordSource,
 ) {
     private class DetailOwner(
         val module: Long,
@@ -51,8 +49,11 @@ internal class CaptureRepository(
     private val applicationContext = context.applicationContext
     private val indexes = ConcurrentHashMap<Long, CaptureCommunicationIndex>()
     private val owners = ConcurrentHashMap<String, DetailOwner>()
-    private val details = MonitorCommunicationDetailCache(applicationContext, "world-capture-details")
-    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val details = MonitorCommunicationDetailCache(applicationContext,
+        source.cacheFolder?.let { "$it/details" } ?: "world-capture-details")
+    private val cleanupJob = SupervisorJob()
+    private val cleanupScope = CoroutineScope(cleanupJob + Dispatchers.IO)
+    private var closed = false
 
     suspend fun window(
         module: Long,
@@ -61,15 +62,18 @@ internal class CaptureRepository(
         last: Int,
     ): MonitorCommunicationWindow = withContext(Dispatchers.IO) {
         pruneIndexes()
-        indexes.computeIfAbsent(module) {
-            CaptureCommunicationIndex(applicationContext, controller, module)
-        }.window(query, first, last)
+        val index = synchronized(this@CaptureRepository) {
+            if (closed) throw CaptureSessionReset()
+            indexes.computeIfAbsent(module) { CaptureCommunicationIndex(applicationContext, source, module) }
+        }
+        index.window(query, first, last)
     }
 
     // 导航只登记列表里已有的元数据，不等待索引同步、磁盘写入或服务调用。
+    @Synchronized
     fun prepare(module: Long, session: Long, record: MonitorCommunicationRecord): String {
         val token = UUID.randomUUID().toString()
-        owners[token] = DetailOwner(module, session, record)
+        if (!closed) owners[token] = DetailOwner(module, session, record)
         return token
     }
 
@@ -82,7 +86,7 @@ internal class CaptureRepository(
 
     suspend fun refresh(token: String): Boolean = withContext(Dispatchers.IO) {
         val owner = owners[token] ?: return@withContext false
-        if (!owns(owner.module)) {
+        if (!source.owns(owner.module)) {
             release(token)
             throw CaptureSessionReset()
         }
@@ -90,13 +94,7 @@ internal class CaptureRepository(
         val ids = listOfNotNull(record.id.toLongOrNull(), record.tcpStreamId.toLongOrNull()).distinct()
         if (ids.isEmpty()) return@withContext false
         val ranges = LongArray(ids.size * 2) { ids[it / 2] }
-        val page = PagedDataTransport.decode(
-            controller.transact(
-                owner.module,
-                CaptureReadRecords(owner.session, ranges, ""),
-            ),
-            MonitorCommunicationPage::class.java,
-        )
+        val page = source.records(owner.module, CaptureReadRecords(owner.session, ranges, ""))
         // 仅当服务明确处理过本条编号时，空结果才代表它已经被滚动淘汰。
         val current = page.records.firstOrNull { it.id == record.id }
         if (page.range.sessionGeneration != owner.session || (current == null && record.id.toLong() in page.processedIds)) {
@@ -116,7 +114,7 @@ internal class CaptureRepository(
                 val next = page.records.firstOrNull { it.id == linked }?.revision
                 if (next == null) owner.versions.remove(linked)
                 else if (previous == null || next > previous) owner.versions[linked] = next
-                if (previous != null && previous != owner.versions[linked]) changed = true
+                if (previous != owner.versions[linked]) changed = true
             }
             changed
         }
@@ -151,7 +149,7 @@ internal class CaptureRepository(
     ): T = withContext(Dispatchers.IO) {
         val owner = owners[token] ?: throw CaptureSessionReset()
         owner.lock.withLock {
-            fun valid() = owners[token] === owner && owns(owner.module)
+            fun valid() = owners[token] === owner && source.owns(owner.module)
             if (!valid()) throw CaptureSessionReset()
             val record = owner.record
             val cached = owner.channels[channel]
@@ -178,6 +176,7 @@ internal class CaptureRepository(
         }
     }
 
+    @Synchronized
     fun release(token: String) {
         val owner = owners.remove(token) ?: return
         cleanupScope.launch {
@@ -185,10 +184,30 @@ internal class CaptureRepository(
         }
     }
 
-    private fun owns(module: Long): Boolean {
-        val state = controller.snapshot.value ?: return false
-        return state.modules.any { it.id == module }
+    suspend fun close() {
+        val remaining = synchronized(this) {
+            closed = true
+            owners.keys.toList().forEach(::release)
+            cleanupJob.complete()
+            indexes.values.toList().also { indexes.clear() }
+        }
+        // 等待已发起的详情释放，避免与整个会话目录的清理并发。
+        cleanupJob.join()
+        remaining.forEach { it.close() }
     }
+
+    suspend fun packetPage(token: String, cursor: Long, bytes: Boolean, stream: Boolean): MonitorCommunicationDetailPage =
+        withContext(Dispatchers.IO) {
+            val owner = owners[token] ?: throw CaptureSessionReset()
+            if (!source.owns(owner.module)) throw CaptureSessionReset()
+            val record = owner.record
+            val channel = if (bytes) MonitorCommunicationChannel.PACKET_BYTES else MonitorCommunicationChannel.PACKETS
+            val id = if (stream) record.tcpStreamId.ifBlank { record.id } else record.id
+            val result = readDetail(owner.module, owner.session, record.bssid, record.deviceMac, id, cursor, channel)
+            if (owners[token] !== owner || result.sessionGeneration != owner.session || result.recordId != id ||
+                result.channel != channel) throw CaptureSessionReset()
+            result
+        }
 
     private suspend fun readDetail(
         module: Long,
@@ -198,19 +217,13 @@ internal class CaptureRepository(
         record: String,
         cursor: Long,
         channel: MonitorCommunicationChannel,
-    ): MonitorCommunicationDetailPage = PagedDataTransport.decode(
-        controller.transact(
-            module,
-            CaptureReadDetail(session, bssid, mac, record, cursor, channel.name),
-        ),
-        MonitorCommunicationDetailPage::class.java,
+    ): MonitorCommunicationDetailPage = source.detail(
+        module, CaptureReadDetail(session, bssid, mac, record, cursor, channel.name),
     )
 
     private suspend fun pruneIndexes() {
-        val state = controller.snapshot.value
-        val valid = state?.modules?.mapTo(hashSetOf()) { it.id }.orEmpty()
         for ((key, index) in indexes) {
-            if (key !in valid && indexes.remove(key, index)) index.close()
+            if (!source.owns(key) && indexes.remove(key, index)) index.close()
         }
     }
 }
@@ -222,7 +235,7 @@ internal object CaptureRepositories {
     fun get(context: Context, controller: IWorldController): CaptureRepository {
         repository?.let { return it }
         return synchronized(this) {
-            repository ?: CaptureRepository(context.applicationContext, controller).also { repository = it }
+            repository ?: CaptureRepository(context.applicationContext, WorldCaptureRecords(controller)).also { repository = it }
         }
     }
 }

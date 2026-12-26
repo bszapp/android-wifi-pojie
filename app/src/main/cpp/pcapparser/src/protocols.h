@@ -27,8 +27,8 @@ private:
     Http http_;
     Fragments fragments_;
     void tcp(const ProtocolContext &context, const Tins::TCP &tcp,
-        const std::string &source, const std::string &destination);
+        const std::string &source, const std::string &destination, View segment);
     void dns(const ProtocolContext &context, View raw, const std::string &source,
-        const std::string &destination, const std::string &transport);
+        const std::string &destination, const std::string &transport, int64_t stream_id = 0);
 };
 }

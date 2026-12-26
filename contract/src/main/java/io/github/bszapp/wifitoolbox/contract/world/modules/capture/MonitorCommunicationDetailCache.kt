@@ -87,7 +87,7 @@ class MonitorCommunicationDetailCache(private val context: Context, private val 
         val initial = read(id, 0, MonitorCommunicationChannel.DETAIL)
         val record = requireNotNull(initial.record) { "通信记录不存在" }
         // 完整快照先冻结各通道长度，录制继续增长不会延长本次预取。
-        val heads = MonitorCommunicationChannel.entries.associateWith { channel ->
+        val heads = CACHED_CHANNELS.associateWith { channel ->
             currentCoroutineContext().ensureActive()
             check(valid()) { "抓包数据已重置" }
             val sourceId = record.tcpStreamId.takeIf { it.isNotEmpty() && channel in STREAM_CHANNELS } ?: id
@@ -162,7 +162,7 @@ class MonitorCommunicationDetailCache(private val context: Context, private val 
         firstPage: (suspend (MonitorCommunicationDetailPage) -> Unit)? = null): Channel {
         var written = 0L
         require(head.sessionGeneration == session && head.totalBytes >= 0)
-        val preview = if (channel in STREAM_CHANNELS && head.record?.type == MonitorCommunicationType.TCP) StreamPreview() else null
+        val preview = if (channel in STREAM_CHANNELS && head.record?.type in listOf(MonitorCommunicationType.TCP, MonitorCommunicationType.UDP)) StreamPreview() else null
         File(directory, channel.name).outputStream().buffered().use { output ->
             DataOutputStream(File(directory, channel.name + ".lines").outputStream().buffered()).use { lines ->
                 var cursor = 0L
@@ -215,7 +215,7 @@ class MonitorCommunicationDetailCache(private val context: Context, private val 
                 val record = snapshot.record
                 val head = read(record.bssid, record.deviceMac, record.id, 0, MonitorCommunicationChannel.DETAIL)
                 val metadata = requireNotNull(head.record)
-                val channels = MonitorCommunicationChannel.entries.associateWith { channel ->
+                val channels = CACHED_CHANNELS.associateWith { channel ->
                     currentCoroutineContext().ensureActive()
                     checkCurrent()
                     val id = metadata.tcpStreamId.takeIf { it.isNotEmpty() && channel in STREAM_CHANNELS } ?: metadata.id
@@ -308,6 +308,9 @@ class MonitorCommunicationDetailCache(private val context: Context, private val 
     }
 
     private companion object {
+        val CACHED_CHANNELS = MonitorCommunicationChannel.entries.filterNot {
+            it == MonitorCommunicationChannel.PACKETS || it == MonitorCommunicationChannel.PACKET_BYTES
+        }
         val STREAM_CHANNELS = setOf(MonitorCommunicationChannel.RAW_UPLOAD, MonitorCommunicationChannel.RAW_DOWNLOAD)
     }
 }

@@ -1,4 +1,5 @@
 #include "communication_query.h"
+#include "conversation.h"
 
 #include <algorithm>
 #include <bitset>
@@ -91,6 +92,14 @@ bool matches(Store &store, int64_t id, const Json &record, const std::vector<Ter
     const std::string fields = identity(record);
     for (const auto &word : words) {
         if (fields.find(word.folded) != std::string::npos) continue;
+        if (record.contains("messageCount")) {
+            auto member = store.sql("SELECT 1 FROM conversation_events e WHERE e.grp=? AND "
+                "(instr(lower(e.src),?) OR instr(lower(e.dst),?) OR EXISTS(SELECT 1 FROM search WHERE rowid=e.owner AND search MATCH ?) "
+                "OR EXISTS(SELECT 1 FROM text_parts t JOIN body_search ON t.id=body_search.rowid WHERE t.record=e.owner "
+                "AND t.start IN (SELECT start FROM chunks WHERE record=e.owner AND channel=t.channel AND packet=e.packet) AND body_search MATCH ?)) LIMIT 1");
+            member.bind(1,id).bind(2,word.folded).bind(3,word.folded).bind(4,word.quoted).bind(5,word.quoted);
+            if (member.step()) continue;
+        }
         if (word.body) {
             auto meta = store.sql("SELECT 1 FROM search WHERE rowid=? AND search MATCH ?");
             meta.bind(1, id).bind(2, word.quoted);
@@ -136,7 +145,7 @@ std::optional<Json> communication_query(Store &store, const Json &request) {
         if (reset) return result;
         size_t size = result.dump(-1, ' ', true).size() + 4096;
         for (int64_t id : requested) {
-            Json value = store.record(id);
+            Json value = communication_record(store, id);
             size_t bytes = 24;
             if (!value.empty()) {
                 value["matchesSearch"] = matches(store, id, value, words);
@@ -178,8 +187,8 @@ std::optional<Json> communication_query(Store &store, const Json &request) {
     unsigned scanned = 0;
     while (s.step()) {
         int64_t id = s.integer(0); ++scanned;
-        Json value = store.record(id);
-        if (matches(store, id, value, words)) result["hits"].push_back(Json{{"id", id}, {"version", value.at("revision")}});
+        Json value = communication_record(store, id);
+        if (!value.empty() && !value.value("streamContainer",false) && matches(store, id, value, words)) result["hits"].push_back(Json{{"id", id}, {"version", value.at("revision")}});
         if (result["hits"].size() == 100 || scanned == 512) { result["nextId"] = id; break; }
     }
     return result;

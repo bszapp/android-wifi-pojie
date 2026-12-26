@@ -103,7 +103,8 @@ internal class WorldCapturePool(
         }, 0, 60, TimeUnit.MILLISECONDS)
         scope.launch {
             while (isActive) {
-                delay(60)
+                // 页面从同一原生会话读取当前事务。定时提交独立于页面刷新，停止和导出仍立即提交。
+                delay(500)
                 val recorder = synchronized(lock) { recorders[module] } ?: continue
                 try { recorder.flush() } catch (error: Exception) { failRecording(recorder, error) }
             }

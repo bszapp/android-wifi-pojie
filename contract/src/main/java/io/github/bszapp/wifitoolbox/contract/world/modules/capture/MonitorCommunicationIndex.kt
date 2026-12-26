@@ -8,7 +8,9 @@ import io.github.bszapp.wifitoolbox.contract.wifilist.*
 import java.io.File
 
 /** 跟随 App 与当前服务连接的通信元数据镜像；页面是否存在不影响同步。 */
-class MonitorCommunicationIndex(context: Context, private val file: File = File(context.cacheDir, "monitor-communication-index.db")) {
+class MonitorCommunicationIndex @JvmOverloads constructor(
+    context: Context, private val file: File = File(context.cacheDir, "monitor-communication-index.db"),
+    private val orderByPacketTime: Boolean = false) {
     private val database = lazy {
         SQLiteDatabase.openOrCreateDatabase(file, null).apply {
             execSQL("DROP TABLE IF EXISTS records")
@@ -17,6 +19,7 @@ class MonitorCommunicationIndex(context: Context, private val file: File = File(
             execSQL("CREATE INDEX communication_ap ON records(bssid,mac,id)")
             execSQL("CREATE INDEX communication_type ON records(type,id)")
             execSQL("CREATE INDEX communication_filters ON records(container,matches,id)")
+            if (orderByPacketTime) execSQL("CREATE INDEX communication_time ON records(timestamp DESC,id DESC)")
             execSQL("DROP TABLE IF EXISTS viewed")
             execSQL("CREATE TABLE viewed(id INTEGER PRIMARY KEY)")
             execSQL("DROP TABLE IF EXISTS pending_updates")
@@ -240,7 +243,9 @@ class MonitorCommunicationIndex(context: Context, private val file: File = File(
         val limit = (last - start + 64).coerceIn(64, 256)
         val rows = mutableMapOf<Int, MonitorCommunicationRecord>()
         val viewed = mutableSetOf<String>()
-        db.rawQuery("SELECT data,id IN (SELECT id FROM viewed) FROM records WHERE $where ORDER BY id DESC LIMIT ? OFFSET ?",
+        // 先导入的文件可能时间更晚，同一毫秒的记录由编号稳定排序。
+        val order = if (orderByPacketTime) "timestamp DESC,id DESC" else "id DESC"
+        db.rawQuery("SELECT data,id IN (SELECT id FROM viewed) FROM records WHERE $where ORDER BY $order LIMIT ? OFFSET ?",
             (args + limit.toString() + start.toString()).toTypedArray()).use {
             var index = start
             while (it.moveToNext()) {

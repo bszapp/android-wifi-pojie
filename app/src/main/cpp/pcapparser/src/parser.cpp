@@ -90,10 +90,12 @@ void Parser::enqueue(const Packet &packet, bool offline) {
     // Give pending reads a turn without starving live input during continuous polling.
     query_wakeup_.wait_for(lock, std::chrono::milliseconds(1), [this] { return waiting_queries_ == 0; });
     uint64_t now = monotonic_millis();
-    if (now - last_resize_ >= 1000) { finish_batch(); store_.resize_memory(false); last_resize_ = now; }
     const uint64_t weight = packet.bytes.size() * 8 + 16384;
     const uint64_t batch_limit = std::min(store_.memory_budget() / 8, store_.journal_reserve() / 4);
-    if (in_batch_ && (pending_weight_ + weight > batch_limit || now - batch_started_ >= 50 || pending_.size() >= 512)) finish_batch();
+    // The recorder also flushes on a timer. Avoid a second short timer and a separate
+    // commit for memory sampling. A standalone producer still has an age limit.
+    if (in_batch_ && (pending_weight_ + weight > batch_limit || now - batch_started_ >= 1000 || pending_.size() >= 512)) finish_batch();
+    if (!in_batch_ && now - last_resize_ >= 1000) { store_.resize_memory(false); last_resize_ = now; }
     pending_.push_back(packet); pending_weight_ += weight;
     try {
         if (!in_batch_) {
@@ -250,7 +252,8 @@ void Parser::history_loop() {
         if (in_batch_ && metadata_pending_ && !history_pending_ && !content_pending_ && !stopping_) {
             const auto started = batch_started_;
             const auto elapsed = monotonic_millis() - started;
-            if (elapsed < 12) history_wakeup_.wait_for(lock, std::chrono::milliseconds(12 - elapsed), [this, started] {
+            const uint64_t delay = offline_batch_ ? 12 : 100;
+            if (elapsed < delay) history_wakeup_.wait_for(lock, std::chrono::milliseconds(delay - elapsed), [this, started] {
                 return stopping_ || !in_batch_ || batch_started_ != started || !metadata_pending_ || history_pending_ || content_pending_;
             });
         }
@@ -332,7 +335,7 @@ void Parser::content_batch() {
     } catch (...) { store_.rollback(); protocols_.reset(); throw; }
 }
 void Parser::metadata_batch() {
-    if (in_batch_ && offline_batch_) {
+    if (in_batch_) {
         // The worker already owns the session mutex. Commit rolling notifications and the input together.
         try { store_.refresh_record_batch(); }
         catch (...) {
@@ -413,6 +416,7 @@ void Parser::flush() {
     finish_batch();
     // The live recorder flushes regularly. Retain pages while the working budget is unchanged.
     store_.resize_memory(false);
+    last_resize_ = monotonic_millis();
     request_metadata();
     if (metadata_pending_) history_wakeup_.notify_all();
     if (dropped_) { store_.add_meta("droppedPackets", int64_t(dropped_)); dropped_ = 0; }
@@ -443,7 +447,7 @@ void Parser::clear_locked(bool handshakes_only) {
             store_.exec("DELETE FROM packets; DELETE FROM counters; DELETE FROM samples; DELETE FROM aps; DELETE FROM devices; DELETE FROM identities;");
             store_.exec("DELETE FROM state WHERE key NOT LIKE 'credential:%';");
         }
-        store_.exec("DELETE FROM credential_requests; DELETE FROM changes;");
+        store_.exec("DELETE FROM credential_requests; DELETE FROM changes; DELETE FROM conversation_gaps;");
         int64_t session = store_.meta("session") + 1;
         if (session <= 0) session = 1;
         store_.meta("session", session);
@@ -530,7 +534,9 @@ Json Parser::device(const std::string &bssid, const std::string &mac) {
         value["frameGroups"].push_back(g);
     }
     value["probeOnly"] = subtypes.size() == 1 && subtypes.contains("management.5");
-    auto communications = store_.sql("SELECT count(*),COALESCE(sum(kind!='wpa_handshake' AND NOT COALESCE(json_extract(metadata,'$.streamContainer'),0)),0) FROM records WHERE bssid=? AND mac=?"); communications.bind(1, bssid).bind(2, mac); communications.step();
+    auto communications = store_.sql("SELECT count(*),COALESCE(sum(kind!='wpa_handshake'),0) FROM records WHERE bssid=? AND mac=? "
+        "AND NOT COALESCE(json_extract(metadata,'$.streamContainer'),0) AND NOT COALESCE(json_extract(metadata,'$.grouped'),0)");
+    communications.bind(1, bssid).bind(2, mac); communications.step();
     value["communicationCount"] = communications.integer(0); value["parsedCommunicationCount"] = communications.integer(1); value["communicationRevision"] = store_.meta("revision");
     auto h = store_.sql("SELECT count(*),COALESCE(sum(json_extract(metadata,'$.status')='success' AND json_extract(metadata,'$.captureQuality')='complete'),0) "
                         "FROM handshakes WHERE bssid=? AND mac=? AND json_extract(metadata,'$.canValidate')=1"); h.bind(1, bssid).bind(2, mac); h.step(); value["handshakeCount"] = h.integer(0); value["successfulHandshakeCount"] = h.integer(1);
@@ -542,6 +548,11 @@ Json Parser::query(const Json &request) {
     WaitingQuery waiting(waiting_queries_, query_wakeup_);
     std::lock_guard<std::mutex> lock(mutex_);
     std::string op = request.value("op", "health");
+    if (op == "useSessionCredentials") {
+        finish_batch();
+        store_.use_session_credentials();
+        return Json{{"sessionOnly", true}};
+    }
     if (op == "health") {
         // Only a live recorder supplies wall time. Imported captures use packet timestamps.
         if (request.contains("nowUnixMillis")) {
@@ -572,11 +583,15 @@ Json Parser::query(const Json &request) {
         clear_locked(request.value("handshakesOnly", false));
         return Json{{"sessionGeneration", store_.meta("session")}, {"revision", store_.meta("revision")}};
     }
+    // Publish pending body terms before a keyword lookup. Plain list and status
+    // reads see the same connection's latest data without splitting input batches.
+    if (in_batch_ && (op == "communicationSearch" || op == "communicationRecords" || op == "records") &&
+        !request.value("keyword", "").empty()) finish_batch();
     if (auto result = communication_query(store_, request)) return std::move(*result);
     if (op == "detail") {
         if (request.contains("sessionGeneration") && request.at("sessionGeneration") != store_.meta("session")) throw std::invalid_argument("parser session changed");
         std::string channel = request.value("channel", "detail");
-        static const char *channels[] = {"detail", "request", "response", "requestHeaders", "responseHeaders", "requestBody", "responseBody", "rawRequest", "rawResponse", "rawRequestBody", "rawResponseBody", "rawUpload", "rawDownload", "rawDns"};
+        static const char *channels[] = {"detail", "request", "response", "requestHeaders", "responseHeaders", "requestBody", "responseBody", "rawRequest", "rawResponse", "rawRequestBody", "rawResponseBody", "rawUpload", "rawDownload", "rawDns", "packets", "packetBytes"};
         if (std::find(std::begin(channels), std::end(channels), channel) == std::end(channels)) throw std::invalid_argument("unknown content channel");
         int64_t id = required_id(request);
         if (request.contains("bssid") || request.contains("mac")) {
@@ -646,13 +661,13 @@ Json Parser::query(const Json &request) {
         auto bind_filter = [&](Statement &s, int index) {
             for (const auto &argument : arguments) s.bind(index++, argument);
         };
-        auto s = store_.sql("SELECT id FROM records WHERE id>?" + (filter.empty() ? "" : " AND " + filter) + " ORDER BY id LIMIT ?");
+        auto s = store_.sql("SELECT id FROM records WHERE id>? AND kind!='group'" + (filter.empty() ? "" : " AND " + filter) + " ORDER BY id LIMIT ?");
         s.bind(1, after_id(request)); bind_filter(s, 2); s.bind(int(arguments.size()) + 2, limit + 1);
         while (s.step()) if (!append(store_.record(s.integer(0)), "id")) break;
         if (request.value("includeCount", true)) {
             if (filter.empty()) result["count"] = store_.meta("recordCount");
             else {
-                auto count = store_.sql("SELECT count(*) FROM records WHERE " + filter); bind_filter(count, 1); count.step(); result["count"] = count.integer(0);
+                auto count = store_.sql("SELECT count(*) FROM records WHERE kind!='group' AND " + filter); bind_filter(count, 1); count.step(); result["count"] = count.integer(0);
             }
         }
     } else if (op == "credentialRequests") {
@@ -724,7 +739,8 @@ void Parser::invalidate_credentials() {
     std::string previous_error = history_error_;
     store_.begin();
     try {
-        store_.exec("DELETE FROM state WHERE key LIKE 'credential:%'; DELETE FROM credential_requests; DELETE FROM group_keys; DELETE FROM known_keys; UPDATE group_frames SET pending=1; DELETE FROM state WHERE key LIKE 'groupKey:%'");
+        store_.clear_credentials();
+        store_.exec("DELETE FROM credential_requests; DELETE FROM group_keys; DELETE FROM known_keys; UPDATE group_frames SET pending=1; DELETE FROM state WHERE key LIKE 'groupKey:%'");
         store_.add_meta("credentialEpoch", 1);
         store_.add_meta("credentialRevision", 1);
         store_.add_meta("revision", 1);

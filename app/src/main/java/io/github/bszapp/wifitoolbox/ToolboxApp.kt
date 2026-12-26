@@ -26,6 +26,7 @@ import io.github.bszapp.wifitoolbox.terminal.TerminalController
 import io.github.bszapp.wifitoolbox.task.TaskLogController
 import io.github.bszapp.wifitoolbox.navigation.PredictiveBackController
 import io.github.bszapp.wifitoolbox.settings.SettingsManager
+import io.github.bszapp.wifitoolbox.ui.world.modules.capture.PcapToolSession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -132,6 +133,7 @@ class ToolboxApp : Application(), IAppController {
         super.onCreate()
         errorReports = ErrorReportManager(this)
         if (isMainAppProcess()) {
+            PcapToolSession.start(this)
             appScope.launch(Dispatchers.IO) {
                 runCatching {
                     ShellStartupScript(this@ToolboxApp).also { it.recreate() }
@@ -158,6 +160,8 @@ class ToolboxApp : Application(), IAppController {
     }
 
     internal fun startNormalRuntime() {
+        // 部分旧系统在Application启动时还查不到当前进程名，主界面启动时补一次初始化。
+        PcapToolSession.start(this)
         errorReports.cancelScheduledRestart()
         initializeRuntime()
     }

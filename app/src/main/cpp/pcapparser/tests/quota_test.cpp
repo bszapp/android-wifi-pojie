@@ -203,6 +203,107 @@ void dynamic_store() {
     expect(after["diskLimitBytes"] == 10 * mib && after["retainedPackets"] == retained, "reopen recomputes current capacity without losing retained packets");
     expect(std::filesystem::file_size(journal) >= journal_size, "initialization cannot discard the retained journal before selecting persistent mode");
 }
+void page_budget() {
+    Directory directory;
+    Space space;
+    space.volume = 256 * mib;
+    {
+        Store store(directory.path, 0, 32 * mib, std::ref(space));
+        expect(store.scalar("PRAGMA page_size") == 16384, "large dynamic store did not use larger pages");
+        expect(store.health()["maintenanceReserveBytes"] == 16 * mib, "page size changed the maintenance reserve");
+        expect(store.scalar("PRAGMA max_page_count") == 224 * mib / 16384, "large page allowance differs from byte budget");
+    }
+    space.external = 224 * mib;
+    Store reopened(directory.path, 0, 8 * mib, std::ref(space));
+    expect(reopened.scalar("PRAGMA page_size") == 16384, "reopening changed the stored page size");
+    expect(reopened.scalar("PRAGMA max_page_count") == 24 * mib / 16384, "reopen after shrink used an incorrect page allowance");
+    expect(reopened.health()["maintenanceReserveBytes"] == 6 * mib, "reopen after shrink used an incorrect maintenance reserve");
+}
+void dynamic_transactions() {
+    Directory directory;
+    const Packet packet{1, 1000000000, 105, 4096, Bytes(4096, 42)};
+    {
+        Store store(directory.path, 0, 8 * mib);
+        store.begin();
+        for (unsigned i = 0; i < 384; ++i) store.insert(packet, Priority::other, "", "", "", false);
+        store.commit();
+        // Grow the reusable journal, then overwrite several buffer lengths and roll back.
+        store.begin();
+        store.exec("UPDATE packets SET payload=zeroblob(4096)");
+        store.commit();
+        store.begin();
+        store.exec("UPDATE packets SET payload=randomblob(4096)");
+        store.rollback();
+        expect(store.scalar("SELECT count(*) FROM packets WHERE payload=zeroblob(4096)") == 384, "journal rollback changed packet bytes");
+        store.begin();
+        store.exec("UPDATE packets SET payload=CAST(zeroblob(4095)||x'12' AS BLOB) WHERE id%2=0");
+        store.commit();
+        expect(store.health()["diskBytes"] == used(directory.path), "journal reuse changed quota accounting");
+    }
+    Store reopened(directory.path, 0, 8 * mib);
+    expect(reopened.scalar("SELECT count(*) FROM packets WHERE id%2=0 AND payload=CAST(zeroblob(4095)||x'12' AS BLOB)") == 192, "reopen lost committed bytes");
+    expect(reopened.scalar("SELECT count(*) FROM packets WHERE id%2=1 AND payload=zeroblob(4096)") == 192, "reopen exposed uncommitted bytes");
+    check_packet_totals(reopened);
+}
+void udp_window() {
+    Directory directory;
+    int64_t first, second, id;
+    {
+        Store store(directory.path, 0, 8 * mib);
+        store.begin();
+        const Packet packet{1, 1000000000, 105, 64, Bytes(64, 42)};
+        first = store.insert(packet, Priority::other, "", "", "", false);
+        second = store.insert(packet, Priority::other, "", "", "", false);
+        id = store.record(first, Json{{"kind", "udp"}}, Priority::other);
+        for (int i = 0; i < 4096; ++i) store.touch_udp(std::to_string(i), id, second);
+        expect(store.udp_record("0") == id && store.udp_record("4095") == id, "UDP window evicted too early");
+        store.touch_udp("0", id, first);
+        store.touch_udp("4096", id, second);
+        expect(store.udp_record("0") == id && !store.udp_record("1"), "UDP order must follow use even with older packet IDs");
+        expect(store.scalar("SELECT count(*) FROM udp_flows") == 4096 && store.meta("recordCount") == 1, "UDP eviction removed history or exceeded the window");
+        store.commit();
+        store.begin();
+        store.touch_udp("4097", id, second);
+        store.rollback();
+    }
+    Store reopened(directory.path, 0, 8 * mib);
+    expect(reopened.udp_record("2") == id && !reopened.udp_record("4097"), "rollback lost the UDP window");
+    reopened.sql("DELETE FROM packets WHERE id=?").bind(1, second).step();
+    expect(reopened.scalar("SELECT count(*) FROM udp_flows") == 1 && reopened.udp_record("0") == id, "UDP packet eviction removed a refreshed mapping");
+    reopened.exec("DELETE FROM records");
+    expect(!reopened.udp_record("0"), "cleared record kept an active UDP mapping");
+}
+void body_index_batch() {
+    Directory directory;
+    {
+        Store store(directory.path, 0, 32 * mib);
+        store.begin();
+        Packet packet{1, 1000000000, 105, 64, Bytes(64, 42)};
+        auto add = [&](const std::string &body) {
+            int64_t p = store.insert(packet, Priority::other, "", "", "", false);
+            int64_t id = store.record(p, Json{{"kind", "udp"}}, Priority::other);
+            store.append(id, "detail", View(body.data(), body.size()), p);
+        };
+        add("firstword"); add("discardword");
+        expect(store.scalar("SELECT count(*) FROM pending_text") == 2, "text is not queued in the transaction");
+        store.exec("DELETE FROM packets WHERE id=2");
+        add("lastword");
+        store.commit();
+        expect(store.scalar("SELECT count(*) FROM pending_text") == 0, "publication left pending terms");
+        expect(store.scalar("SELECT count(*) FROM body_search WHERE body_search MATCH 'firstword OR lastword'") == 2, "publication lost retained text");
+        expect(!store.scalar("SELECT count(*) FROM body_search WHERE body_search MATCH 'discardword'"), "deleted text was published");
+        store.begin();
+        store.exec("DELETE FROM packets");
+        add("rollbackword");
+        store.rollback();
+        expect(store.evict(Priority::other), "eviction of published text failed");
+        add("immediateword");
+    }
+    Store reopened(directory.path, 0, 32 * mib);
+    expect(reopened.scalar("SELECT count(*) FROM body_search WHERE body_search MATCH 'lastword OR immediateword'") == 2, "reopen lost published text");
+    expect(!reopened.scalar("SELECT count(*) FROM body_search WHERE body_search MATCH 'firstword OR rollbackword'"), "evicted or rolled back text still searchable");
+    reopened.exec("INSERT INTO body_search(body_search,rank) VALUES('integrity-check',1)");
+}
 void actual_filesystem() {
     Directory directory;
     QuotaVfs quota(directory.path, 0);
@@ -216,7 +317,7 @@ void actual_filesystem() {
 }
 int main() {
     try {
-        dynamic_vfs(); fixed_vfs(); byte_totals(); retention_order(); dynamic_store(); actual_filesystem();
+        dynamic_vfs(); fixed_vfs(); byte_totals(); retention_order(); dynamic_store(); page_budget(); dynamic_transactions(); udp_window(); body_index_batch(); actual_filesystem();
         std::cout << "dynamic and fixed quota tests passed\n";
         return 0;
     } catch (const std::exception &error) { std::cerr << error.what() << '\n'; return 1; }

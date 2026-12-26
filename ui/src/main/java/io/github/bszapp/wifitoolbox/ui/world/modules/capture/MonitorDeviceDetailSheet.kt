@@ -238,9 +238,9 @@ internal fun MonitorDeviceDetailSheet(
     handshakeTest: MonitorHandshakeTestUiState,
     onClearHandshakeTestResult: () -> Unit,
     onDismiss: () -> Unit,
-    onExport: (Set<String>) -> Unit,
+    onExport: ((Set<String>) -> Unit)?,
     onTestHandshake: ((handshakeId: String, password: String) -> Unit)?,
-    onExportHandshake: (handshakeId: String) -> Unit,
+    onExportHandshake: ((handshakeId: String) -> Unit)?,
     onSaveHc22000: (content: String, fileName: String) -> Unit,
     showDeviceDetails: Boolean = true,
     renderSheet: Boolean = true,
@@ -395,6 +395,8 @@ internal fun MonitorDeviceDetailSheet(
                             records = device.handshakes,
                             testing = handshakeTest.requestId != null,
                             allowTest = onTestHandshake != null,
+                            allowExport = onExportHandshake != null,
+                            details = { record -> HandshakeDetailsCard(accessPoint, device, record) },
                             onTest = { record ->
                                 handshakeTestPassword = savedConfiguration
                                     ?.preSharedKey
@@ -408,7 +410,7 @@ internal fun MonitorDeviceDetailSheet(
                             },
                         )
                     }
-                    item {
+                    if (onExport != null) item {
                         Card {
                             BasicComponent(
                                 title = "导出此设备 PCAP",
@@ -469,7 +471,7 @@ internal fun MonitorDeviceDetailSheet(
                             Spacer(Modifier.width(20.dp))
                             TextButton(
                                 text = "导出",
-                                onClick = { onExport(selectedSubtypeIds) },
+                                onClick = { onExport?.invoke(selectedSubtypeIds) },
                                 enabled = selectedSubtypeIds.isNotEmpty(),
                                 modifier = Modifier.weight(1f),
                                 colors = ButtonDefaults.textButtonColorsPrimary(),
@@ -746,7 +748,7 @@ internal fun MonitorDeviceDetailSheet(
                         TextButton(
                             text = "导出",
                             onClick = {
-                                onExportHandshake(visibleExportTarget.id)
+                                onExportHandshake?.invoke(visibleExportTarget.id)
                                 handshakeExportTarget = null
                                 if (initialHandshakeAction != null) onInitialActionFinished()
                             },
@@ -831,6 +833,8 @@ private fun HandshakeRecordsCard(
     records: List<MonitorHandshakeRecord>,
     testing: Boolean,
     allowTest: Boolean,
+    allowExport: Boolean,
+    details: @Composable (MonitorHandshakeRecord) -> Unit,
     onTest: (MonitorHandshakeRecord) -> Unit,
     onExport: (MonitorHandshakeRecord) -> Unit,
 ) {
@@ -845,9 +849,10 @@ private fun HandshakeRecordsCard(
                     BasicComponent(title = "暂无握手包")
                 } else {
                     visibleRecords.forEachIndexed { index, record ->
+                        var expanded by remember(record.id) { mutableStateOf(false) }
                         val actions = buildList {
                             if (allowTest && record.canValidate) add(HandshakeRecordAction.VALIDATE)
-                            add(HandshakeRecordAction.EXPORT)
+                            if (allowExport) add(HandshakeRecordAction.EXPORT)
                         }
                         BasicComponent(
                             title = "握手包 ${index + 1}",
@@ -869,6 +874,11 @@ private fun HandshakeRecordsCard(
                             },
                             endActions = {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (actions.isEmpty()) TextButton(
+                                        text = if (expanded) "收起" else "详情",
+                                        onClick = { expanded = !expanded },
+                                        colors = ButtonDefaults.textButtonColorsPrimary(),
+                                    )
                                     actions.forEach { action ->
                                         key(action) {
                                             TextButton(
@@ -907,6 +917,7 @@ private fun HandshakeRecordsCard(
                                 MonitorHandshakeCaptureQuality.COMPLETE -> null
                             },
                         )
+                        if (expanded) details(record)
                     }
                 }
             }

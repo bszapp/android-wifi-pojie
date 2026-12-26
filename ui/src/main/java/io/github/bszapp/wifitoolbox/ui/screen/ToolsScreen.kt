@@ -17,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.SettingsInputAntenna
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -90,6 +91,19 @@ fun ToolsScreen(bottomInnerPadding: Dp = 0.dp) {
                                 )
                             },
                             onClick = { navigator.push(Route.WifiMode) },
+                        )
+                        ArrowPreference(
+                            title = "PCAP解析器",
+                            summary = "导入一个或多个PCAP文件，合并查看网络和通信记录",
+                            startAction = {
+                                Icon(
+                                    imageVector = Icons.Rounded.ManageSearch,
+                                    modifier = Modifier.padding(end = 6.dp),
+                                    contentDescription = null,
+                                    tint = colorScheme.onBackground,
+                                )
+                            },
+                            onClick = { if (navigator.current() == Route.Main) navigator.push(Route.PcapParser()) },
                         )
                         ArrowPreference(
                             title = "日志",
