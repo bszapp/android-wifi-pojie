@@ -372,7 +372,7 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
     }
     LaunchedEffect(model, route, local) { model.open(route.snapshotId, route.moduleId, local) }
     val pcapSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.tcpdump.pcap")) { uri ->
-        record?.let { model.exportWorldPcap(it, uri) }
+        record?.let { model.exportPcap(it, uri) }
     }
     val http = record?.type == MonitorCommunicationType.HTTP
     val handshake = record?.handshake
@@ -456,7 +456,7 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
                 LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth().scrollEndHaptic().overScrollVertical()
                     .nestedScroll(scrollBehavior.nestedScrollConnection), overscrollEffect = null) {
                     if (!timeline) item {
-                        if (record != null && handshake != null) CaptureHandshakeContent(record, model, offline = local != null)
+                        if (record != null && handshake != null) CaptureHandshakeContent(record, model)
                         else if (record != null || display.error == null) CaptureOverview(record, response, display.chunks[0], binary)
                     }
                     if (record != null && handshake == null && (timeline || (!hasTimeline && record.type != MonitorCommunicationType.OTHER))) {
@@ -559,22 +559,18 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
 }
 
 @Composable
-private fun CaptureHandshakeContent(record: MonitorCommunicationRecord, model: CaptureDetailViewModel, offline: Boolean) {
+private fun CaptureHandshakeContent(record: MonitorCommunicationRecord, model: CaptureDetailViewModel) {
     val handshake = requireNotNull(record.handshake)
     val device = remember(record) { MonitorDevice(record.deviceMac, record.deviceName.takeIf(String::isNotBlank), handshakes = listOf(handshake)) }
     val point = remember(record, device) { MonitorAccessPoint(record.bssid, record.ssid.takeIf(String::isNotBlank), devices = listOf(device)) }
-    if (offline) {
-        Column(Modifier.fillMaxWidth().padding(16.dp)) { HandshakeDetailsCard(point, device, handshake) }
-        return
-    }
-    val test by model.worldHandshakeTest.collectAsStateWithLifecycle()
+    val test by model.handshakeTest.collectAsStateWithLifecycle()
     val savedNetworks by produceState(emptyList<android.net.wifi.WifiConfiguration>(), model) {
-        value = model.worldSavedNetworks()
+        value = model.savedNetworks()
     }
     var action by rememberSaveable { mutableStateOf<MonitorHandshakeAction?>(null) }
     var hc22000 by rememberSaveable { mutableStateOf<String?>(null) }
     val pcapSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.tcpdump.pcap")) { uri ->
-        model.exportWorldPcap(record, uri)
+        model.exportPcap(record, uri)
     }
     val textSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         hc22000?.let { model.saveHc22000(it, uri) }; hc22000 = null

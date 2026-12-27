@@ -134,12 +134,12 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
         val lines: Map<Int, Long> = emptyMap(), val binary: Boolean = false, val packetRevision: Long = 0)
     private val world by lazy { AppControllerProvider.get().world }
     private var reader: CaptureReader? = null
-    private fun worldClient() = requireNotNull(reader as? CaptureClient) { "此操作需要监听模块" }
-    private val mutableWorldHandshakeTest = MutableStateFlow(MonitorHandshakeTestUiState())
-    val worldHandshakeTest = mutableWorldHandshakeTest.asStateFlow()
+    private fun currentReader() = reader ?: throw CaptureSessionReset()
+    private val mutableHandshakeTest = MutableStateFlow(MonitorHandshakeTestUiState())
+    val handshakeTest = mutableHandshakeTest.asStateFlow()
 
-    suspend fun worldSavedNetworks() = try {
-        worldClient().savedNetworks()
+    suspend fun savedNetworks() = try {
+        currentReader().savedNetworks()
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Exception) {
@@ -148,24 +148,24 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
     }
 
     fun clearHandshakeTest() {
-        mutableWorldHandshakeTest.value = MonitorHandshakeTestUiState()
+        mutableHandshakeTest.value = MonitorHandshakeTestUiState()
     }
 
     fun testHandshake(record: MonitorCommunicationRecord, password: String) {
         val handshake = requireNotNull(record.handshake)
         val requestId = java.util.UUID.randomUUID().toString()
-        mutableWorldHandshakeTest.value = MonitorHandshakeTestUiState(requestId = requestId)
+        mutableHandshakeTest.value = MonitorHandshakeTestUiState(requestId = requestId)
         viewModelScope.launch {
             val outcome = try {
-                worldClient().testHandshake(handshake, password)
+                currentReader().testHandshake(handshake, password)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 mutable.update { it.copy(error = failure.message ?: "校验握手包失败") }
                 MonitorHandshakeTestOutcome.FAILED
             }
-            if (mutableWorldHandshakeTest.value.requestId == requestId) {
-                mutableWorldHandshakeTest.value = MonitorHandshakeTestUiState(outcome = outcome)
+            if (mutableHandshakeTest.value.requestId == requestId) {
+                mutableHandshakeTest.value = MonitorHandshakeTestUiState(outcome = outcome)
             }
         }
     }
@@ -174,7 +174,7 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
         if (uri == null) return
         viewModelScope.launch {
             try {
-                worldClient().saveHc22000(content, uri)
+                currentReader().saveHc22000(content, uri)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -190,18 +190,11 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
     private val window = MutableStateFlow(0 to 0)
     val pendingExport: MonitorCommunicationChannel? get() = saved.get<String>("export")?.let(MonitorCommunicationChannel::valueOf)
 
-    fun exportWorldPcap(record: MonitorCommunicationRecord, uri: Uri?) {
+    fun exportPcap(record: MonitorCommunicationRecord, uri: Uri?) {
         if (uri == null) return
         viewModelScope.launch {
             try {
-                worldClient().exportSelection(
-                    record.bssid,
-                    record.deviceMac,
-                    record.handshake?.id.orEmpty(),
-                    "",
-                    emptyList(),
-                    uri,
-                )
+                currentReader().exportRecord(record, uri)
             }
             catch (error: CancellationException) { throw error }
             catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "导出失败") } }

@@ -2,6 +2,7 @@ package io.github.bszapp.wifitoolbox.ui.world.modules.capture
 
 import android.content.Context
 import android.net.Uri
+import android.net.wifi.WifiConfiguration
 import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.world.IWorldController
 import io.github.bszapp.wifitoolbox.contract.world.WorldTransport
@@ -13,10 +14,16 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
-internal abstract class CaptureReader(private val repository: CaptureRepository, private val module: Long) {
+internal abstract class CaptureReader(
+    private val repository: CaptureRepository,
+    private val module: Long,
+    protected val context: Context,
+) {
     abstract val changes: Flow<Unit>
     abstract suspend fun state(): WorldCaptureState?
     abstract suspend fun accessPoints(session: Long): List<MonitorAccessPointSummary>
+    open suspend fun savedNetworks(): List<WifiConfiguration> = emptyList()
+    abstract suspend fun exportRecord(record: MonitorCommunicationRecord, destination: Uri)
 
     suspend fun window(
         query: MonitorCommunicationQuery,
@@ -49,13 +56,42 @@ internal abstract class CaptureReader(private val repository: CaptureRepository,
     fun releaseDetail(token: String) {
         repository.release(token)
     }
+
+    suspend fun saveHc22000(content: String, destination: Uri) = withContext(Dispatchers.IO) {
+        try {
+            val output = context.contentResolver.openOutputStream(destination, "wt")
+                ?: throw java.io.IOException("无法打开HC22000文件写入流")
+            output.bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write(content.trimEnd('\r', '\n'))
+                writer.write("\n")
+            }
+        } catch (failure: Throwable) {
+            runCatching { context.contentResolver.delete(destination, null, null) }
+            throw failure
+        }
+    }
+
+    suspend fun testHandshake(
+        record: MonitorHandshakeRecord,
+        password: String,
+    ): MonitorHandshakeTestOutcome {
+        val hc22000 = record.hc22000?.takeIf(String::isNotBlank)
+            ?: error("该握手记录缺少可校验的HC22000数据")
+        return withContext(Dispatchers.Default) {
+            if (Hc22000Validator.validate(hc22000, password)) {
+                MonitorHandshakeTestOutcome.MATCHED
+            } else {
+                MonitorHandshakeTestOutcome.NOT_MATCHED
+            }
+        }
+    }
 }
 
 internal class CaptureClient(
     private val controller: IWorldController,
     private val module: Long,
-    private val context: Context,
-) : CaptureReader(CaptureRepositories.get(context, controller), module) {
+    context: Context,
+) : CaptureReader(CaptureRepositories.get(context, controller), module, context) {
     override val changes = controller.moduleChanges.filter { it.moduleId == module }.map { Unit }
 
     override suspend fun state(): WorldCaptureState = withContext(Dispatchers.IO) {
@@ -161,7 +197,7 @@ internal class CaptureClient(
         ).value
     }
 
-    suspend fun savedNetworks() = withContext(Dispatchers.IO) {
+    override suspend fun savedNetworks() = withContext(Dispatchers.IO) {
         PagedDataTransport.decode(
             controller.transact(module, CaptureReadSavedNetworks()),
             SavedWifiList::class.java,
@@ -174,6 +210,10 @@ internal class CaptureClient(
                 "无法打开保存位置"
             }
         }
+    }
+
+    override suspend fun exportRecord(record: MonitorCommunicationRecord, destination: Uri) {
+        exportSelection(record.bssid, record.deviceMac, record.handshake?.id.orEmpty(), "", emptyList(), destination)
     }
 
     suspend fun exportSelection(
@@ -191,35 +231,6 @@ internal class CaptureClient(
         WorldTransport.copyPcap(handle) {
             requireNotNull(context.contentResolver.openOutputStream(destination, "wt")) {
                 "无法打开保存位置"
-            }
-        }
-    }
-
-    suspend fun saveHc22000(content: String, destination: Uri) = withContext(Dispatchers.IO) {
-        try {
-            val output = context.contentResolver.openOutputStream(destination, "wt")
-                ?: throw java.io.IOException("无法打开HC22000文件写入流")
-            output.bufferedWriter(Charsets.UTF_8).use { writer ->
-                writer.write(content.trimEnd('\r', '\n'))
-                writer.write("\n")
-            }
-        } catch (failure: Throwable) {
-            runCatching { context.contentResolver.delete(destination, null, null) }
-            throw failure
-        }
-    }
-
-    suspend fun testHandshake(
-        record: MonitorHandshakeRecord,
-        password: String,
-    ): MonitorHandshakeTestOutcome {
-        val hc22000 = record.hc22000?.takeIf(String::isNotBlank)
-            ?: error("该握手记录缺少可校验的HC22000数据")
-        return withContext(Dispatchers.Default) {
-            if (Hc22000Validator.validate(hc22000, password)) {
-                MonitorHandshakeTestOutcome.MATCHED
-            } else {
-                MonitorHandshakeTestOutcome.NOT_MATCHED
             }
         }
     }

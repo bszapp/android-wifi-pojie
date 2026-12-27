@@ -147,10 +147,20 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var opened = false
     private var nextSource = System.currentTimeMillis()
 
-    val reader: CaptureReader = object : CaptureReader(repository, 0L) {
+    val reader: CaptureReader = object : CaptureReader(repository, 0L, app) {
         override val changes = overview.map { Unit }
         override suspend fun state(): WorldCaptureState? = null
         override suspend fun accessPoints(session: Long) = overview.value.points
+
+        override suspend fun exportRecord(record: MonitorCommunicationRecord, destination: Uri) = withContext(Dispatchers.IO) {
+            // 文件详情只导出选中的记录，缺少编号时不能退化成导出整个设备。
+            val id = requireNotNull(record.handshake?.id?.takeIf(String::isNotBlank)) { "缺少握手记录编号" }
+            val filter = JSONObject().put("bssid", record.bssid).put("mac", record.deviceMac).put("handshake", id)
+            val parser = source.parser
+            requireNotNull(resolver.openFileDescriptor(destination, "wt")) { "无法打开保存位置" }.use { descriptor ->
+                parser.writePcap(descriptor.fd, filter.toString())
+            }
+        }
     }
 
     init {
