@@ -276,10 +276,11 @@ internal fun CaptureProtocolOverview(record: MonitorCommunicationRecord, head: B
                 Text(captureRecordSummary(record), style = MiuixTheme.textStyles.headline2)
                 when (record.type) {
                     MonitorCommunicationType.TCP, MonitorCommunicationType.UDP -> if (record.messageCount > 0) {
-                        Note("同一设备相邻包间隔小于8秒时连续合并，可包含多个端点。展开后可逐包查看。")
-                        Note("原始页按方向和抓包时间排列载荷，保留重复数据。" + if (binary) "当前方向含二进制数据。" else "")
-                    } else if (record.type == MonitorCommunicationType.TCP) Note(if (binary) "当前方向含二进制数据，原始页默认使用十六进制。导出保留原始字节。"
-                        else "按方向重组连续数据，重传的字节只计一次。完整抓包保留每次重传。")
+                        Note("同一设备与同一域名或IP之间的相邻报文间隔小于5秒时连续合并。通信页可查看收发顺序和每个包的数据。")
+                        if (record.type == MonitorCommunicationType.TCP)
+                            Note("已归入HTTP或HTTPS的载荷不计入本组。导出按抓包时间保留未识别的字节和重传。")
+                        else Note("原始页按方向和抓包时间排列载荷，保留重复数据。" + if (binary) "当前方向含二进制数据。" else "")
+                    } else if (record.type == MonitorCommunicationType.TCP) Note("通信页可按时间查看每次收发，包括重传。")
                     MonitorCommunicationType.HTTPS -> Note("应用正文保持加密，仅显示可见的连接信息。")
                     MonitorCommunicationType.OTHER -> if (details?.has("ipProtocol") == true)
                         CaptureKeyValue("IP协议号", details.field("ipProtocol"))

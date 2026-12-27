@@ -23,7 +23,7 @@ import kotlinx.coroutines.withContext
 
 internal class CaptureSessionReset : IllegalStateException("抓包数据已重置")
 
-/** 同一窗口只能拼接同一份磁盘文件。文件已被新版本替换时，旧窗口停止提交。 */
+/** 一次读取只拼接同一版本的字节，滚动淘汰留下缺口时使用连续的本地快照。 */
 internal class CaptureDetailPages(
     val head: MonitorCommunicationDetailPage,
     val read: suspend (Long) -> MonitorCommunicationDetailPage?,
@@ -124,6 +124,42 @@ internal class CaptureRepository(
         token: String,
         channel: MonitorCommunicationChannel,
         preview: suspend (MonitorCommunicationDetailPage) -> Unit,
+    ): CaptureDetailPages = withContext(Dispatchers.IO) {
+        val owner = owners[token] ?: throw CaptureSessionReset()
+        val record = owner.record
+        val linked = channel == MonitorCommunicationChannel.RAW_UPLOAD || channel == MonitorCommunicationChannel.RAW_DOWNLOAD
+        val id = record.tcpStreamId.takeIf { linked && it.isNotEmpty() } ?: record.id
+        suspend fun fetch(offset: Long): MonitorCommunicationDetailPage {
+            if (owners[token] !== owner || !source.owns(owner.module)) throw CaptureSessionReset()
+            val page = readDetail(owner.module, owner.session, record.bssid, record.deviceMac, id, offset, channel)
+            if (owners[token] !== owner || page.sessionGeneration != owner.session || page.recordId != id ||
+                page.channel != channel || page.record == null) throw CaptureSessionReset()
+            return page
+        }
+        val first = fetch(0)
+        if (first.trimmed || first.cursor != 0L) return@withContext compacted(token, channel, preview)
+        val head = first.copy(record = if (id == record.id) first.record else record, recordId = record.id,
+            binary = details.binaryPreview(first))
+        preview(head)
+        val cache = linkedMapOf<Long, MonitorCommunicationDetailPage>()
+        CaptureDetailPages(head) { cursor ->
+            withContext(Dispatchers.IO) load@ {
+                cache[cursor]?.let { return@load it }
+                val page = fetch(cursor)
+                // 旧窗口只显示同一修订。下一次模块通知会自动读取变更后的首块。
+                if (page.trimmed || page.cursor != cursor || page.record?.revision != first.record?.revision ||
+                    page.totalBytes != first.totalBytes) return@load null
+                if (cache.size >= 7) cache.remove(cache.keys.first())
+                cache[cursor] = page
+                page
+            }
+        }
+    }
+
+    private suspend fun compacted(
+        token: String,
+        channel: MonitorCommunicationChannel,
+        preview: suspend (MonitorCommunicationDetailPage) -> Unit,
     ): CaptureDetailPages = withChannel(token, channel, preview) { local, owner ->
         val record = owner.record
         val head = details.read(local, 0, channel).copy(record = record, recordId = record.id)
@@ -158,7 +194,7 @@ internal class CaptureRepository(
             if (cached != null && cached.source == source && cached.revision == owner.versions[source]) {
                 return@withLock use(cached.token, owner)
             }
-            // 同一页面的读取和导出共用完整文件。替换成功后才释放这个通道的上个版本。
+            // 仅完整导出和有缺口的通道需要连续文件。替换成功后再释放上个版本。
             suspend fun fetch(cursor: Long) = readDetail(owner.module, owner.session, record.bssid, record.deviceMac,
                 source, cursor, channel)
             val head = fetch(0)

@@ -11,7 +11,7 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.capture.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
-/** ViewModel 只记录筛选、可见窗口及导航准备；通信索引由 App 常驻同步器持有。 */
+/** 只请求可见行和附近的缓冲区，打开筛选面板后再读可选项。 */
 class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : AndroidViewModel(app) {
     data class Filters(val accessPoint: String = "", val device: String = "", val keyword: String = "",
         val protocols: Set<String> = emptySet(), val contentKinds: Set<String> = emptySet(), val statusGroups: Set<Int> = emptySet())
@@ -35,34 +35,35 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
     private val mutable = MutableStateFlow(Display())
     val state = mutable.asStateFlow()
     private val window = MutableStateFlow(0 to 32)
+    private val showOptions = MutableStateFlow(false)
+
+    fun filterSheet(visible: Boolean) { showOptions.value = visible }
 
     private fun startUpdates(client: CaptureReader) {
         updates = viewModelScope.launch {
-            merge(
-                client.changes,
-                filters.map { Unit },
-                window.map { Unit },
-            ).onStart { emit(Unit) }.conflate().collect {
+            launch {
+                // 清理进度跟随模块变化，滚动列表无需重查录制状态。
+                client.changes.onStart { emit(Unit) }.conflate().collect {
+                    try { capture.value = client.state() }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "读取录制状态失败") } }
+                }
+            }
+            val changes = client.changes.onStart { emit(Unit) }.conflate()
+            combine(changes, filters, window, showOptions) { _, filter, visible, options ->
+                Triple(filter, visible, options)
+            }.conflate().collect { (filter, visible, options) ->
                 try {
-                    do {
-                        val pending = refreshWindow(client, filters.value, window.value)
-                        val state = client.state()
-                        capture.value = state
-                        pointSummaries.value = client.accessPoints(state?.communicationSession ?: 0L)
-                        if (pending) yield()
-                    } while (pending)
+                    val query = MonitorCommunicationQuery(filter.accessPoint, filter.device, filter.keyword,
+                        filter.protocols, filter.contentKinds, filter.statusGroups, includeOptions = options)
+                    val value = client.window(query, visible.first, visible.second)
+                    if (filter != filters.value || visible != window.value || options != showOptions.value) return@collect
+                    mutable.value = Display(value.session, value.count, value.rows, viewed = value.viewed, available = value.available)
+                    if (options) pointSummaries.value = client.accessPoints(value.session ?: 0L)
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "读取失败") } }
             }
         }
-    }
-
-    private suspend fun refreshWindow(client: CaptureReader, filter: Filters, visible: Pair<Int, Int>): Boolean {
-        val query = MonitorCommunicationQuery(filter.accessPoint, filter.device, filter.keyword,
-            filter.protocols, filter.contentKinds, filter.statusGroups)
-        val value = client.window(query, visible.first, visible.second)
-        mutable.value = Display(value.session, value.count, value.rows, viewed = value.viewed, available = value.available)
-        return value.pendingSync
     }
 
     internal fun open(bssid: String, deviceMac: String, instance: Long?, local: PcapToolViewModel?) {
@@ -86,7 +87,8 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
         saved["statuses"] = ArrayList(value.statusGroups)
     }
     fun visibleWindow(first: Int, last: Int) {
-        window.value = first.coerceAtLeast(0) to last.coerceAtLeast(first.coerceAtLeast(0))
+        val begin = first.coerceAtLeast(0) / 16 * 16
+        window.value = begin to maxOf(begin + 16, last / 16 * 16 + 16)
     }
     fun prepareDetail(record: MonitorCommunicationRecord): String? {
         val session = state.value.session ?: return null
@@ -125,7 +127,7 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
     }
 }
 
-/** 先展示列表元数据，正文只加载当前通道，滚动只读有界的本地窗口。 */
+/** 先展示列表元数据，正文只读取当前通道的可见块和相邻块。 */
 class CaptureDetailViewModel(app: Application, private val saved: SavedStateHandle) : AndroidViewModel(app) {
     data class Display(val record: MonitorCommunicationRecord? = null, val totalBytes: Long = 0,
         val chunks: Map<Int, ByteArray> = emptyMap(), val error: String? = null, val exporting: Boolean = false,
@@ -273,19 +275,21 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
                         }
                     }
                     val head = snapshot.head
-                    // 窗口变化只切换本地页，不能打断正在落盘的通道或重新请求首块。
+                    // 滚动复用首块，优先取屏幕中的块，再取相邻块。
                     window.map { visible ->
                         val first = (visible.first / 16 - 1).coerceAtLeast(0)
                         first..(visible.second / 16 + 1).coerceAtMost(first + 6)
                     }.distinctUntilChanged().collectLatest windowRead@ { pages ->
                         val chunks = mutableMapOf(0 to head.bytes)
                         val lines = mutableMapOf(0 to head.startLine)
-                        for (page in pages) {
+                        val anchor = window.value.first / 16
+                        for (page in pages.sortedBy { kotlin.math.abs(it - anchor) }) {
                             val offset = page * 65536L
                             if (page > 0 && offset < head.totalBytes) {
                                 val part = snapshot.read(offset) ?: return@windowRead
                                 chunks[page] = part.bytes
                                 lines[page] = part.startLine
+                                if (page == anchor) publish(head, chunks.toMap(), lines.toMap())
                             }
                         }
                         publish(head, chunks, lines)

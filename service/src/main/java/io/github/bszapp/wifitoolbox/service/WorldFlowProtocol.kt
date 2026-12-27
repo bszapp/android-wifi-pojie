@@ -80,6 +80,7 @@ internal data class FlowCommandResult(
 internal interface MonitorInput : AutoCloseable {
     val state: StateFlow<MonitorState>
     val packets: Flow<PcapRecord>
+    val unreadBytes: Long get() = 0L
     suspend fun setReceiving(enabled: Boolean): FlowCommandResult
     suspend fun setChannel(value: MonitorChannelSetting): FlowCommandResult
 }

@@ -1,4 +1,5 @@
 #include "http.h"
+#include "conversation.h"
 #include "protocols.h"
 
 #include <picohttpparser.h>
@@ -303,6 +304,11 @@ void Http::consume(Json &connection, Json &stream, Json &container, const Protoc
     const size_t limit = size_t(std::min<uint64_t>(65536, store_.memory_budget() / 8));
     Json message = stream.value("httpMessage", Json::object());
     size_t offset = 0;
+    const std::string counter = context.direction == 2 ? "downloadBytes" : "uploadBytes";
+    const int64_t buffer_start = container.value(counter,int64_t(0)) - int64_t(buffer.size());
+    auto claim = [&](size_t count) {
+        claim_stream_bytes(store_,connection.at("record"),context.direction,buffer_start+int64_t(offset),int64_t(count));
+    };
     while (offset < buffer.size()) {
         View data = View(buffer).sub(offset);
         if (!message.empty()) {
@@ -322,21 +328,30 @@ void Http::consume(Json &connection, Json &stream, Json &container, const Protoc
                 if (remaining >= 0) { count = std::min<uint64_t>(count, uint64_t(remaining)); message["remaining"] = remaining - int64_t(count); done = count == uint64_t(remaining); }
                 body(message, data.sub(0, count), context.packet);
             }
-            store_.append(message.at("record"), message.at("channel") == "request" ? "rawRequest" : "rawResponse", data.sub(0, count), context.packet);
-            offset += count;
             if (!valid) { connection["partial"] = true; finish(message, false, context.packet); offset = buffer.size(); break; }
+            store_.append(message.at("record"), message.at("channel") == "request" ? "rawRequest" : "rawResponse", data.sub(0, count), context.packet);
+            // Claim the original wire bytes, including chunk sizes and trailers.
+            claim(count);
+            offset += count;
             if (done) { finish(message, true, context.packet); continue; }
             break;
         }
         std::string_view current(reinterpret_cast<const char *>(data.data), data.size);
-        if (!prefix(current)) { offset = buffer.size(); break; }
+        // Coalesced segments may begin with opaque data or include it between two
+        // messages. Skip only the opaque prefix, including after a failed candidate.
+        if (!prefix(current)) {
+            const auto candidate = current.find_first_of("GPHDOCT",1);
+            if (candidate == std::string_view::npos) { offset = buffer.size(); break; }
+            offset += candidate;
+            continue;
+        }
         bool response = current.substr(0, 5) == "HTTP/";
         phr_header headers[128]; size_t header_count = 128, method_size = 0, path_size = 0, reason_size = 0;
         const char *method = nullptr, *path = nullptr, *reason = nullptr; int minor = 0, status = 0;
         int size = response ? phr_parse_response(current.data(), current.size(), &minor, &status, &reason, &reason_size, headers, &header_count, 0) :
             phr_parse_request(current.data(), current.size(), &method, &method_size, &path, &path_size, &minor, headers, &header_count, 0);
         if (size == -2) { if (data.size > limit) { connection["partial"] = true; offset = buffer.size(); } break; }
-        if (size < 0) { offset = buffer.size(); break; }
+        if (size < 0) { ++offset; continue; }
         std::map<std::string, std::string> fields;
         for (size_t i = 0; i < header_count; ++i) {
             if (!headers[i].name) continue;
@@ -354,6 +369,14 @@ void Http::consume(Json &connection, Json &stream, Json &container, const Protoc
         int64_t id = response && !queue.empty() ? queue.front().at("id").get<int64_t>() : 0;
         Json record = id ? store_.record(id) : Json::object();
         std::string request_method = response ? (!queue.empty() ? queue.front().value("method", "") : "") : std::string(method, method_size);
+        bool no_body = response && (informational || status == 101 || status == 204 || status == 304 || request_method == "HEAD" || (request_method == "CONNECT" && status >= 200 && status < 300));
+        bool chunked = !no_body && lower(fields["transfer-encoding"]).find("chunked") != std::string::npos;
+        int64_t remaining = no_body || !response ? 0 : -1;
+        if (!no_body && !fields["content-length"].empty() && !chunked) {
+            const std::string &length = fields["content-length"];
+            auto parsed = std::from_chars(length.data(), length.data() + length.size(), remaining);
+            if (parsed.ec != std::errc() || parsed.ptr != length.data() + length.size() || remaining < 0) { connection["partial"] = true; offset = buffer.size(); break; }
+        }
         if (record.empty()) {
             record = container; record.erase("id"); record.erase("revision"); record.erase("tcpStreamId");
             record["kind"] = "http"; record["protocol"] = "HTTP/1." + std::to_string(minor);
@@ -384,15 +407,7 @@ void Http::consume(Json &connection, Json &stream, Json &container, const Protoc
             record["url"] = utf8(view(url.substr(0, 2048))); record["domain"] = utf8(view(lower(domain(url)).substr(0, 253)));
             queue.push_back(Json{{"id", id}, {"method", request_method}}); if (queue.size() > 256) queue.erase(queue.begin());
         }
-        connection["httpRequests"] = std::move(queue); container["streamContainer"] = true;
-        bool no_body = response && (informational || status == 101 || status == 204 || status == 304 || request_method == "HEAD" || (request_method == "CONNECT" && status >= 200 && status < 300));
-        bool chunked = !no_body && lower(fields["transfer-encoding"]).find("chunked") != std::string::npos;
-        int64_t remaining = no_body || !response ? 0 : -1;
-        if (!no_body && !fields["content-length"].empty() && !chunked) {
-            const std::string &length = fields["content-length"];
-            auto parsed = std::from_chars(length.data(), length.data() + length.size(), remaining);
-            if (parsed.ec != std::errc() || parsed.ptr != length.data() + length.size() || remaining < 0) { connection["partial"] = true; offset = buffer.size(); break; }
-        }
+        connection["httpRequests"] = std::move(queue);
         std::string encoding = lower(fields["content-encoding"]);
         record[channel + "Encoding"] = encoding;
         record[channel + "Charset"] = "utf-8";
@@ -401,11 +416,12 @@ void Http::consume(Json &connection, Json &stream, Json &container, const Protoc
             std::string value = content_type.substr(charset + 8); size_t start = value.find_first_not_of(" \"'");
             if (start != std::string::npos) record[channel + "Charset"] = utf8(view(value.substr(start, std::min<size_t>(64, value.find_first_of(" ;\"'", start) - start))));
         }
-        std::string counter = context.direction == 2 ? "downloadBytes" : "uploadBytes";
+        container["streamContainer"] = true;
+        container["hasHttp"] = true;
         // A single segment can contain the end of one message and the start of the next.
         // Count the buffered prefix too. A 1xx response belongs to the same response range.
         if (!record.contains(channel + "StreamStart")) {
-            record[channel + "StreamStart"] = container.value(counter, int64_t(0)) - int64_t(buffer.size() - offset);
+            record[channel + "StreamStart"] = buffer_start + int64_t(offset);
             record[channel + "Direction"] = context.direction;
         }
         record[counter] = record.value(counter, uint64_t(0)) + uint64_t(size);
@@ -413,6 +429,7 @@ void Http::consume(Json &connection, Json &stream, Json &container, const Protoc
         std::string header = latin1(data.sub(0, size));
         store_.append(id, channel, view(header), context.packet); store_.append(id, channel + "Headers", view(header), context.packet);
         store_.append(id, response ? "rawResponse" : "rawRequest", data.sub(0, size), context.packet);
+        claim(size_t(size));
         message = Json{{"record", id}, {"channel", channel}, {"direction", counter}, {"remaining", remaining}, {"chunked", chunked},
             {"encoding", encoding}, {"charset", record.at(channel + "Charset")}};
         if (!no_body && (chunked || remaining != 0) && (encoding == "gzip" || encoding == "deflate")) {

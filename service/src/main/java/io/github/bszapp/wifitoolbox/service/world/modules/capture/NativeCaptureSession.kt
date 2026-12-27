@@ -15,7 +15,14 @@ internal class NativeCaptureSession(
     private val savedNetworks: () -> List<WifiConfiguration>,
     private val onChanged: () -> Unit,
     private val onError: (String, Throwable) -> Unit,
+    private val inputState: () -> String,
 ) : AutoCloseable {
+    data class Snapshot(
+        val session: Long, val latestId: Long, val bytes: Long,
+        val accessPoints: Int, val disconnections: Int, val revision: Long,
+    )
+    @Volatile var snapshot: Snapshot? = null
+        private set
     val queries = NativeCaptureQueries(parser)
     private val closed = AtomicBoolean()
     private val started = AtomicBoolean()
@@ -39,6 +46,7 @@ internal class NativeCaptureSession(
     fun start() {
         check(!closed.get()) { "原生解析会话已关闭" }
         if (started.compareAndSet(false, true)) {
+            query("beginLive")
             savedNetworkFingerprint = runCatching { fingerprint(savedNetworks()) }.getOrNull()
             notifications.scheduleWithFixedDelay(::poll, 0, 60, TimeUnit.MILLISECONDS)
         }
@@ -62,7 +70,11 @@ internal class NativeCaptureSession(
                 appliedCredentialVersion = version
                 credentialAfter = null
             }
-            val state = query("health", JSONObject().put("nowUnixMillis", System.currentTimeMillis()))
+            val state = query("health", JSONObject().put("inputState", inputState())
+                .put("nowUnixMillis", System.currentTimeMillis()))
+            snapshot = Snapshot(state.getLong("sessionGeneration"), state.getLong("latestCommunicationId"),
+                state.optLong("retainedCaptureBytes"), state.optInt("accessPointCount"),
+                state.optInt("disconnectionCount"), state.optLong("revision"))
             val failures = listOf("historyError", "contentError", "metadataError")
                 .map { state.getString(it) }.filter(String::isNotEmpty)
             analysisError = failures.takeIf { it.isNotEmpty() }?.joinToString("；")

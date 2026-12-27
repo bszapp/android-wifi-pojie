@@ -60,6 +60,13 @@ class MonitorCommunicationDetailCache(private val context: Context, private val 
             return decoder.flush(output).isError
         }
     }
+    fun binaryPreview(page: MonitorCommunicationDetailPage): Boolean {
+        if (page.channel !in STREAM_CHANNELS || page.record?.type !in listOf(MonitorCommunicationType.TCP, MonitorCommunicationType.UDP)) return false
+        val preview = StreamPreview()
+        preview.append(page.bytes, page.bytes.size)
+        return if (page.nextCursor < 0) preview.finish() else preview.binary
+    }
+
     private data class Snapshot(val directory: File, val session: Long, @Volatile var record: MonitorCommunicationRecord,
         @Volatile var channels: Map<MonitorCommunicationChannel, Channel>, val valid: () -> Boolean,
         @Volatile var needsRefresh: Boolean = false, @Volatile var released: Boolean = false,

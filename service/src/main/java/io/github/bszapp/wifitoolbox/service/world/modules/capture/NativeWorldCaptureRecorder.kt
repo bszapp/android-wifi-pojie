@@ -23,6 +23,7 @@ internal class NativeWorldCaptureRecorder(
     savedNetworks: () -> List<android.net.wifi.WifiConfiguration>,
     reportError: (String, Throwable) -> Unit,
     onChanged: () -> Unit,
+    inputState: () -> String,
 ) : CaptureRecorder {
     private val stem = "wc-" + id + "-" + UUID.randomUUID() + "-native"
     private val directory = File(cacheRoot, stem)
@@ -33,7 +34,8 @@ internal class NativeWorldCaptureRecorder(
         android.system.Os.chmod(directory.absolutePath, 448) // 0700
         NativePcapParser(directory.absolutePath, 0L, 0L)
     }
-    private val session = NativeCaptureSession(parser, savedNetworks, onChanged, reportError)
+    private val session = NativeCaptureSession(parser, savedNetworks, onChanged, reportError, inputState)
+    val snapshot get() = session.snapshot
     private val queries = session.queries
     private val reportErrorCallback = reportError
     private val onChangedCallback = onChanged
@@ -46,7 +48,7 @@ internal class NativeWorldCaptureRecorder(
     private val operationSequence = AtomicLong()
     private var clearJob: Future<*>? = null
     private var clearCancelled = false
-    private var closed = false
+    @Volatile private var closed = false
 
     @Volatile override var recording: Boolean = false
         private set
@@ -60,11 +62,8 @@ internal class NativeWorldCaptureRecorder(
     }
 
     override fun start() {
-        synchronized(lock) {
-            check(!closed) { "原生录制器已关闭" }
-            recording = true
-        }
-        session.start()
+        check(!closed) { "原生录制器已关闭" }
+        recording = true
     }
 
     override fun clear(keep: Boolean) {
@@ -127,7 +126,8 @@ internal class NativeWorldCaptureRecorder(
         // 清理期间让当前输入等待。切换完成、失败、取消和关闭都会放行，无须额外保留整批帧。
         while (true) {
             val barrier = synchronized(lock) {
-                if (!recording || closed) return
+                // 收包状态只控制写入源。已冻结的读者仍须消费截止位置之前的帧。
+                if (closed) return
                 clearBarrier ?: run {
                     val bytes = if (offset == 0 && length == data.size) data else data.copyOfRange(offset, offset + length)
                     parser.acceptPacket(source, seconds * 1_000_000_000L + micros * 1_000L, 127, original, bytes)
@@ -149,14 +149,13 @@ internal class NativeWorldCaptureRecorder(
     }
 
     override fun stop() {
-        synchronized(lock) {
-            recording = false
-            flush()
-        }
+        recording = false
     }
 
     override fun changes(session: Long, revision: Long): MonitorChangesPage = queries.changes(session, revision)
     override fun range(): MonitorCommunicationRange = queries.range()
+    fun window(request: CaptureReadWindow) = queries.window(request)
+    fun options(request: CaptureReadOptions) = queries.options(request)
     override fun records(session: Long, ranges: LongArray, filter: String): MonitorCommunicationPage = queries.records(session, ranges, filter)
     override fun search(session: Long, keyword: String, after: Long, through: Long): MonitorCommunicationSearchPage =
         queries.search(session, keyword, after, through)

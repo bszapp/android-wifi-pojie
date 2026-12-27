@@ -229,10 +229,9 @@ internal fun PcapProgressCard(task: PcapProgress) {
                 Text(current + "本批共" + task.batchPackets + "个包", style = styles.footnote1,
                     color = colors.onSurfaceVariantSummary)
             }
-            if (task.total > 0 || task.points > 0 || task.records > 0 || task.indexed != null) {
-                val index = task.indexed?.let { "，已索引" + it + "条可见记录" }.orEmpty()
+            if (task.total > 0 || task.points > 0 || task.records > 0) {
                 val merged = task.mergedPoints?.let { "已合并" + it + "/" }.orEmpty()
-                Text(merged + task.points + "个接入点，" + task.records + "条解析记录" + index,
+                Text(merged + task.points + "个接入点，" + task.records + "条解析记录",
                     style = styles.footnote1, color = colors.onSurfaceVariantSummary)
             }
         }

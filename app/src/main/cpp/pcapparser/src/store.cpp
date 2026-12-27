@@ -47,7 +47,7 @@ Statement::Statement(sqlite3 *db, const std::string &query, Cache *cache) : db_(
 Statement::~Statement() {
     if (!statement_) return;
     sqlite3_reset(statement_); sqlite3_clear_bindings(statement_);
-    try { if (cache_ && cache_->size() < 64 && cache_->emplace(query_, statement_).second) return; } catch (...) { }
+    try { if (cache_ && cache_->size() < cache_->limit && cache_->emplace(query_, statement_).second) return; } catch (...) { }
     sqlite3_finalize(statement_);
 }
 Statement::Statement(Statement &&other) noexcept : db_(other.db_), statement_(other.statement_), cache_(other.cache_), query_(std::move(other.query_)) { other.statement_ = nullptr; }
@@ -136,7 +136,11 @@ END;
 CREATE TABLE IF NOT EXISTS handshake_packets(handshake INTEGER NOT NULL REFERENCES handshakes(id) ON DELETE CASCADE,packet INTEGER NOT NULL REFERENCES packets(id) ON DELETE CASCADE,PRIMARY KEY(handshake,packet)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS handshake_packet_source ON handshake_packets(packet,handshake);
 CREATE TABLE IF NOT EXISTS disconnections(id INTEGER PRIMARY KEY,packet INTEGER REFERENCES packets(id) ON DELETE CASCADE,metadata TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY AUTOINCREMENT,packet INTEGER REFERENCES packets(id) ON DELETE SET NULL,bssid TEXT NOT NULL,mac TEXT NOT NULL,kind TEXT NOT NULL,ts INTEGER NOT NULL,revision INTEGER NOT NULL,metadata TEXT NOT NULL,priority INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY AUTOINCREMENT,packet INTEGER REFERENCES packets(id) ON DELETE SET NULL,bssid TEXT NOT NULL,mac TEXT NOT NULL,kind TEXT NOT NULL,ts INTEGER NOT NULL,revision INTEGER NOT NULL,metadata TEXT NOT NULL,priority INTEGER NOT NULL,
+ pending_since INTEGER,
+ visible INTEGER AS (pending_since IS NULL AND NOT (COALESCE(json_extract(metadata,'$.streamContainer'),0) OR COALESCE(json_extract(metadata,'$.grouped'),0))) STORED);
+CREATE INDEX IF NOT EXISTS pending_transport ON records(pending_since) WHERE pending_since IS NOT NULL;
+CREATE INDEX IF NOT EXISTS visible_by_time ON records(ts DESC,id DESC) WHERE visible=1;
 CREATE INDEX IF NOT EXISTS record_packet ON records(packet);
 CREATE INDEX IF NOT EXISTS record_device ON records(bssid,mac,id);
 CREATE INDEX IF NOT EXISTS dhcp_exchange ON records(bssid,mac,json_extract(metadata,'$.transactionId'),id) WHERE kind='dhcp';
@@ -155,7 +159,7 @@ CREATE TRIGGER IF NOT EXISTS limit_udp_flows AFTER INSERT ON udp_flows WHEN (SEL
 END;
 CREATE TABLE IF NOT EXISTS record_refresh_jobs(bssid TEXT NOT NULL REFERENCES aps(bssid) ON DELETE CASCADE,mac TEXT NOT NULL,after_id INTEGER NOT NULL,through_id INTEGER NOT NULL,PRIMARY KEY(bssid,mac)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS record_refresh_pending(record INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE);
-CREATE TABLE IF NOT EXISTS channel_totals(record INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,channel TEXT NOT NULL,bytes INTEGER NOT NULL,lines INTEGER NOT NULL,PRIMARY KEY(record,channel)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS channel_totals(record INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,channel TEXT NOT NULL,bytes INTEGER NOT NULL,lines INTEGER NOT NULL,trimmed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(record,channel)) WITHOUT ROWID;
 -- Store the BLOB in a table leaf. A WITHOUT ROWID index spills even typical 1 KiB chunks to overflow pages.
 CREATE TABLE IF NOT EXISTS chunks(record INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,channel TEXT NOT NULL,start INTEGER NOT NULL,line INTEGER NOT NULL,packet INTEGER NOT NULL REFERENCES packets(id) ON DELETE CASCADE,data BLOB NOT NULL,PRIMARY KEY(record,channel,start));
 CREATE INDEX IF NOT EXISTS chunk_packet ON chunks(packet);
@@ -167,6 +171,7 @@ CREATE TRIGGER IF NOT EXISTS refresh_dhcp_exchange AFTER DELETE ON records WHEN 
 END;
 CREATE TRIGGER IF NOT EXISTS refresh_removed_content AFTER DELETE ON chunks BEGIN
  INSERT OR IGNORE INTO record_refresh_pending SELECT id FROM records WHERE id=OLD.record;
+ UPDATE channel_totals SET trimmed=1 WHERE record=OLD.record AND channel=OLD.channel AND trimmed=0;
 END;
 CREATE TABLE IF NOT EXISTS text_parts(id INTEGER PRIMARY KEY,record INTEGER NOT NULL,channel TEXT NOT NULL,start INTEGER NOT NULL,content TEXT NOT NULL,FOREIGN KEY(record,channel,start) REFERENCES chunks(record,channel,start) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS text_record ON text_parts(record);
@@ -224,19 +229,14 @@ END;
 CREATE TRIGGER IF NOT EXISTS count_record_delete AFTER DELETE ON records WHEN OLD.kind!='group' BEGIN
  UPDATE meta SET value=value-1 WHERE key='recordCount';
 END;
-CREATE TRIGGER IF NOT EXISTS visible_record_insert AFTER INSERT ON records BEGIN
+CREATE TRIGGER IF NOT EXISTS visible_record_insert AFTER INSERT ON records WHEN NEW.visible BEGIN
  INSERT INTO meta VALUES('visibleRecordCount',1) ON CONFLICT(key) DO UPDATE SET value=value+1;
 END;
-CREATE TRIGGER IF NOT EXISTS visible_record_delete AFTER DELETE ON records
- WHEN NOT (COALESCE(json_extract(OLD.metadata,'$.streamContainer'),0) OR COALESCE(json_extract(OLD.metadata,'$.grouped'),0)) BEGIN
+CREATE TRIGGER IF NOT EXISTS visible_record_delete AFTER DELETE ON records WHEN OLD.visible BEGIN
  UPDATE meta SET value=value-1 WHERE key='visibleRecordCount';
 END;
-CREATE TRIGGER IF NOT EXISTS visible_record_update AFTER UPDATE OF metadata ON records
- WHEN OLD.kind IN ('other','dhcp','dns','arp','icmp','tcp','udp','https') BEGIN
- UPDATE meta SET value=value
-  +(COALESCE(json_extract(OLD.metadata,'$.streamContainer'),0) OR COALESCE(json_extract(OLD.metadata,'$.grouped'),0))
-  -(COALESCE(json_extract(NEW.metadata,'$.streamContainer'),0) OR COALESCE(json_extract(NEW.metadata,'$.grouped'),0))
- WHERE key='visibleRecordCount';
+CREATE TRIGGER IF NOT EXISTS visible_record_update AFTER UPDATE OF metadata,pending_since ON records WHEN NEW.visible!=OLD.visible BEGIN
+ UPDATE meta SET value=value+NEW.visible-OLD.visible WHERE key='visibleRecordCount';
 END;
 CREATE TRIGGER IF NOT EXISTS count_ap_insert AFTER INSERT ON aps BEGIN
  INSERT INTO meta VALUES('accessPointCount',1) ON CONFLICT(key) DO UPDATE SET value=value+1;
@@ -246,6 +246,11 @@ CREATE TRIGGER IF NOT EXISTS count_ap_delete AFTER DELETE ON aps BEGIN
 END;
 )SQL");
         create_conversation_schema(*this);
+        // Deletion triggers also emit changes. Bound all producers together, and
+        // leave room for packet data when the caller selects a very small quota.
+        const auto history = std::clamp<uint64_t>(quota_.limit()/1024,128,4096);
+        exec("CREATE TEMP TRIGGER trim_capture_changes AFTER INSERT ON main.changes WHEN NEW.sequence%128=0 BEGIN "
+             "DELETE FROM changes WHERE sequence<NEW.sequence-"+std::to_string(history)+"; END;");
         exec("UPDATE credential_requests SET next_request=0");
         if (!meta("session")) { int64_t generation; sqlite3_randomness(sizeof(generation), &generation); meta("session", generation & INT64_MAX); }
         commit();
@@ -372,7 +377,9 @@ void Store::update_record(int64_t id, Json metadata) {
     record_identity(metadata);
     bool update_search = search_document(Json::parse(s.text(1))) != search_document(metadata);
     metadata["revision"] = revision; metadata["id"] = std::to_string(id);
-    sql("UPDATE records SET metadata=?,revision=?,kind=? WHERE id=?").bind(1, metadata.dump()).bind(2, revision).bind(3, metadata.value("kind", "other")).bind(4, id).step();
+    sql("UPDATE records SET metadata=?,revision=?,kind=?,ts=CASE WHEN kind='group' THEN ts ELSE ? END WHERE id=?")
+        .bind(1, metadata.dump()).bind(2, revision).bind(3, metadata.value("kind", "other"))
+        .bind(4, metadata.value("timestampUnixMillis",int64_t(0))).bind(5, id).step();
     if (update_search) {
         sql("DELETE FROM search WHERE rowid=?").bind(1, id).step();
         sql("INSERT INTO search(rowid,record,content) VALUES(?,?,?)").bind(1, id).bind(2, id).bind(3, search_document(metadata)).step();
@@ -386,9 +393,10 @@ void Store::record_identity(Json &metadata) {
     Bytes ssid = s.blob(0); if (!ssid.empty()) metadata["ssid"] = utf8(View(ssid));
     if (!s.is_null(1)) metadata["deviceName"] = s.text(1);
 }
-Json Store::record(int64_t id) {
-    auto s = sql("SELECT r.metadata,r.revision,a.ssid,json_extract(d.metadata,'$.name') FROM records r LEFT JOIN aps a ON a.bssid=r.bssid LEFT JOIN devices d ON d.bssid=r.bssid AND d.mac=r.mac WHERE r.id=?"); s.bind(1, id);
-    if (!s.step()) return Json::object();
+Json Store::record(int64_t id, bool published_only) {
+    auto s = sql("SELECT r.metadata,r.revision,a.ssid,json_extract(d.metadata,'$.name'),r.pending_since FROM records r LEFT JOIN aps a ON a.bssid=r.bssid LEFT JOIN devices d ON d.bssid=r.bssid AND d.mac=r.mac WHERE r.id=?"); s.bind(1, id);
+    // Visibility belongs to the live window. Identity refresh writes metadata back to disk.
+    if (!s.step() || (published_only && !s.is_null(4))) return Json::object();
     Json result = Json::parse(s.text(0)); result["revision"] = s.integer(1);
     if (!s.is_null(2)) { Bytes ssid = s.blob(2); if (!ssid.empty()) result["ssid"] = utf8(View(ssid)); }
     if (!s.is_null(3)) result["deviceName"] = s.text(3);
@@ -419,7 +427,7 @@ void Store::touch_udp(const std::string &key, int64_t record, int64_t packet) {
 }
 void Store::append(int64_t id, const std::string &channel, View value, int64_t packet) {
     if (!value.size) return;
-    sql("INSERT OR IGNORE INTO channel_totals VALUES(?,?,0,0)").bind(1, id).bind(2, channel).step();
+    sql("INSERT OR IGNORE INTO channel_totals(record,channel,bytes,lines) VALUES(?,?,0,0)").bind(1, id).bind(2, channel).step();
     int64_t offset = 0, line = 1;
     { auto s = sql("SELECT bytes,lines FROM channel_totals WHERE record=? AND channel=?"); s.bind(1, id).bind(2, channel); if (s.step()) { offset = s.integer(0); line += s.integer(1); } }
     int64_t start = offset, initial_line = line;
@@ -472,8 +480,11 @@ Json Store::detail(int64_t id, const std::string &channel, uint64_t cursor, size
             {"totalBytes", text.size()}, {"oldestCursor", 0}, {"complete", cursor + page.size == text.size()}, {"channel", channel},
             {"record", metadata}, {"startLine", 1 + std::count(text.begin(), text.begin() + ptrdiff_t(cursor), '\n')}};
     }
+    if (metadata.value("kind","")=="https" || metadata.value("kind","")=="http") metadata = communication_record(*this,id);
     int64_t total = 0, oldest = 0;
-    { auto s = sql("SELECT bytes FROM channel_totals WHERE record=? AND channel=?"); s.bind(1, id).bind(2, channel); if (s.step()) total = s.integer(0); }
+    bool trimmed = false;
+    { auto s = sql("SELECT bytes,trimmed FROM channel_totals WHERE record=? AND channel=?"); s.bind(1, id).bind(2, channel);
+      if (s.step()) { total = s.integer(0); trimmed = s.integer(1)!=0; } }
     { auto s = sql("SELECT min(start) FROM chunks WHERE record=? AND channel=?"); s.bind(1, id).bind(2, channel); if (s.step() && !s.is_null(0)) oldest = s.integer(0); else oldest = total; }
     cursor = std::clamp<uint64_t>(cursor, uint64_t(oldest), uint64_t(total));
     Bytes data;
@@ -517,7 +528,7 @@ Json Store::detail(int64_t id, const std::string &channel, uint64_t cursor, size
     }
     return Json{{"sessionGeneration", session}, {"recordId", std::to_string(id)}, {"cursor", cursor},
         {"previousCursor", previous}, {"nextCursor", next}, {"dataBase64", base64(View(data))},
-        {"totalBytes", total}, {"oldestCursor", oldest}, {"complete", next >= uint64_t(total)}, {"channel", channel}, {"record", metadata}, {"startLine", start_line}};
+            {"totalBytes", total}, {"oldestCursor", oldest}, {"trimmed",trimmed}, {"complete", next >= uint64_t(total)}, {"channel", channel}, {"record", metadata}, {"startLine", start_line}};
 }
 Store::Content Store::content(int64_t id, const std::string &channel, uint64_t cursor, size_t limit) {
     Content result; result.cursor = cursor; result.next = cursor;
@@ -583,8 +594,6 @@ uint64_t Store::resize_disk() {
 }
 void Store::changed(const std::string &entity, const std::string &key, bool removed) {
     sql("INSERT INTO changes(entity,key,removed) VALUES(?,?,?)").bind(1, entity).bind(2, key).bind(3, removed ? 1 : 0).step();
-    if (sqlite3_last_insert_rowid(db_) % 128 == 0)
-        exec("DELETE FROM changes WHERE sequence<(SELECT max(sequence)-4096 FROM changes)");
 }
 void Store::packet_priority(int64_t packet, Priority priority) {
     sql("UPDATE packets SET priority=max(priority,?) WHERE id=?").bind(1, int(priority)).bind(2, packet).step();
@@ -594,10 +603,25 @@ void Store::resize_memory(bool release_cache) {
     // Periodic memory checks should not flush a working set that still fits the same budget.
     if (!release_cache && next_budget == memory_budget_) return;
     memory_budget_ = next_budget;
+    // The combined packet, protocol and UI working set exceeds 64 prepared statements.
+    statements_.limit = memory_budget_ >= 16 * 1024 * 1024 ? 192 : 64;
+    if (statements_.size() > statements_.limit) clear_statements();
     budget(this, memory_budget_ / 2);
     exec("PRAGMA cache_size=-" + std::to_string(std::max<uint64_t>(128, memory_budget_ / (4 * 1024))));
     exec("PRAGMA cache_spill=ON");
     sqlite3_db_release_memory(db_);
+}
+void Store::publish_groups(int64_t cutoff) {
+    // Materialize ids before changing the index being scanned. Keep each poll bounded.
+    std::vector<int64_t> ids;
+    auto rows = sql("SELECT id FROM records WHERE pending_since<=? ORDER BY pending_since LIMIT 512");
+    rows.bind(1,cutoff);
+    while (rows.step()) ids.push_back(rows.integer(0));
+    for (auto id : ids) {
+        sql("UPDATE records SET pending_since=NULL,revision=revision+1 WHERE id=?").bind(1,id).step();
+        changed("record",std::to_string(id));
+    }
+    if (!ids.empty()) add_meta("revision",1);
 }
 Json Store::health() {
     const uint64_t limit = quota_.dynamic() ? resize_disk() : quota_.limit();
@@ -607,7 +631,9 @@ Json Store::health() {
     Json result{{"sessionGeneration", 0}, {"revision", 0}, {"credentialEpoch", 0}, {"packets", 0}, {"capturedBytes", 0},
         {"retainedPackets", 0}, {"evictedPackets", 0}, {"droppedPackets", 0}, {"analysisCapacitySkips", 0},
         {"recordCount", 0}, {"visibleRecordCount", 0}, {"accessPointCount", 0}, {"disconnectionCount", 0}, {"retainedCaptureBytes", 0}, {"nonHandshakeBytes", 0}};
-    auto counters = sql("SELECT key,value FROM meta UNION ALL SELECT 'disconnectionCount',count(*) FROM disconnections");
+    result["latestCommunicationId"] = 0;
+    auto counters = sql("SELECT key,value FROM meta UNION ALL SELECT 'disconnectionCount',count(*) FROM disconnections "
+                        "UNION ALL SELECT 'latestCommunicationId',seq FROM sqlite_sequence WHERE name='records'");
     while (counters.step()) {
         std::string key = counters.text(0);
         auto entry = result.find(key == "session" ? "sessionGeneration" : key);

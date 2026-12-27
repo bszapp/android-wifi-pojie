@@ -535,7 +535,7 @@ Json Parser::device(const std::string &bssid, const std::string &mac) {
     }
     value["probeOnly"] = subtypes.size() == 1 && subtypes.contains("management.5");
     auto communications = store_.sql("SELECT count(*),COALESCE(sum(kind!='wpa_handshake'),0) FROM records WHERE bssid=? AND mac=? "
-        "AND NOT COALESCE(json_extract(metadata,'$.streamContainer'),0) AND NOT COALESCE(json_extract(metadata,'$.grouped'),0)");
+        "AND visible=1");
     communications.bind(1, bssid).bind(2, mac); communications.step();
     value["communicationCount"] = communications.integer(0); value["parsedCommunicationCount"] = communications.integer(1); value["communicationRevision"] = store_.meta("revision");
     auto h = store_.sql("SELECT count(*),COALESCE(sum(json_extract(metadata,'$.status')='success' AND json_extract(metadata,'$.captureQuality')='complete'),0) "
@@ -548,6 +548,10 @@ Json Parser::query(const Json &request) {
     WaitingQuery waiting(waiting_queries_, query_wakeup_);
     std::lock_guard<std::mutex> lock(mutex_);
     std::string op = request.value("op", "health");
+    if (op == "beginLive") {
+        store_.begin_live();
+        return Json{{"live",true}};
+    }
     if (op == "useSessionCredentials") {
         finish_batch();
         store_.use_session_credentials();
@@ -558,12 +562,30 @@ Json Parser::query(const Json &request) {
         if (request.contains("nowUnixMillis")) {
             const auto now = request.at("nowUnixMillis").get<int64_t>();
             const auto deadline = store_.scalar("SELECT COALESCE(min(deadline),-1) FROM handshake_activity");
-            if (deadline >= 0 && deadline <= now) {
+            const auto expire = deadline >= 0 && deadline <= now;
+            int64_t cutoff = -1;
+            bool publish = false;
+            if (store_.live() && !history_pending_) {
+                // While behind, advance by capture time only. An idle live input also
+                // advances by wall time. A frozen and drained input has no future packet.
+                auto state = request.value("inputState","current");
+                auto clock = store_.meta("latestTimestamp");
+                if (state == "current" && now > 0 && now <= INT64_MAX/1000000)
+                    clock = std::max<int64_t>(clock,now*1000000);
+                cutoff = state == "finished" ? INT64_MAX : clock-5000000000LL;
+                auto due = store_.sql("SELECT 1 FROM records WHERE pending_since<=? LIMIT 1");
+                due.bind(1,cutoff);
+                publish = due.step();
+            }
+            if (expire || publish) {
                 finish_batch();
                 store_.begin();
                 try {
-                    handshake_display_.expire(now);
-                    store_.add_meta("revision", 1);
+                    if (expire) {
+                        handshake_display_.expire(now);
+                        store_.add_meta("revision", 1);
+                    }
+                    if (publish) store_.publish_groups(cutoff);
                     store_.commit();
                 } catch (...) { store_.rollback(); throw; }
             }
@@ -585,7 +607,7 @@ Json Parser::query(const Json &request) {
     }
     // Publish pending body terms before a keyword lookup. Plain list and status
     // reads see the same connection's latest data without splitting input batches.
-    if (in_batch_ && (op == "communicationSearch" || op == "communicationRecords" || op == "records") &&
+    if (in_batch_ && (op == "communicationSearch" || op == "communicationRecords" || op == "communicationWindow" || op == "records") &&
         !request.value("keyword", "").empty()) finish_batch();
     if (auto result = communication_query(store_, request)) return std::move(*result);
     if (op == "detail") {

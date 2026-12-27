@@ -37,6 +37,18 @@ data class CaptureReadHandshakes(
 data class CaptureReadDisconnections(val session: Long, val after: String? = null) : Parcelable
 
 @Parcelize
+data class CaptureReadWindow(
+    val query: MonitorCommunicationQuery,
+    val start: Int,
+    val limit: Int,
+    val session: Long? = null,
+    val before: LongArray? = null,
+) : Parcelable
+
+@Parcelize
+data class CaptureReadOptions(val session: Long, val after: Long, val through: Long) : Parcelable
+
+@Parcelize
 data class CaptureReadRecords(
     val session: Long,
     val ranges: LongArray,

@@ -13,6 +13,31 @@ open class NativePcapQueries(private val parser: NativePcapParser) {
 
     fun range(): MonitorCommunicationRange = range(query("communicationRange"))
 
+    fun window(request: CaptureReadWindow): MonitorCommunicationWindowPage {
+        val filter = request.query
+        require(request.start >= 0 && request.limit in 1..100 && filter.keyword.length <= 512)
+        val args = JSONObject().put("start", request.start).put("limit", request.limit)
+            .put("keyword", filter.keyword.trim()).put("accessPoint", filter.accessPoint.trim())
+            .put("device", filter.device.trim()).put("protocols", JSONArray(filter.protocols))
+            .put("contentKinds", JSONArray(filter.contentKinds)).put("statusGroups", JSONArray(filter.statusGroups))
+        request.session?.let { args.put("sessionGeneration", it) }
+        request.before?.let { require(it.size == 3); args.put("before", JSONArray(it.toList())) }
+        val page = query("communicationWindow", args)
+        return MonitorCommunicationWindowPage(range(page.getJSONObject("range")),
+            page.getLong("count").coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+            page.getJSONArray("records").objects().map(::communicationRecord),
+            page.optJSONArray("next")?.let { cursor -> LongArray(3) { cursor.getLong(it) } })
+    }
+
+    fun options(request: CaptureReadOptions): MonitorCommunicationOptionsPage {
+        val page = query("communicationOptions", JSONObject().put("sessionGeneration", request.session)
+            .put("after", request.after).put("through", request.through))
+        val groups = page.getJSONArray("statusGroups")
+        return MonitorCommunicationOptionsPage(page.getJSONArray("pairs").strings(),
+            page.getJSONArray("protocols").strings(), page.getJSONArray("contentKinds").strings(),
+            List(groups.length()) { groups.getInt(it) }, page.getLong("next"))
+    }
+
     fun records(session: Long, ranges: LongArray, keyword: String): MonitorCommunicationPage {
         require(ranges.size in 2..200 && ranges.size % 2 == 0 && keyword.length <= 512)
         val ids = linkedSetOf<Long>()
@@ -66,7 +91,8 @@ open class NativePcapQueries(private val parser: NativePcapParser) {
             if (current <= page.getLong("oldestCursor")) -1 else page.getLong("previousCursor"),
             if (next >= total) -1 else next,
             Base64.decode(page.getString("dataBase64"), Base64.NO_WRAP), total,
-            record.complete && !page.optBoolean("loading"), selected, record, page.getLong("startLine"))
+            record.complete && !page.optBoolean("loading"), selected, record, page.getLong("startLine"),
+            trimmed = page.optBoolean("trimmed"))
     }
 
     fun accessPoints(session: Long, after: String?): MonitorAccessPointPage {
@@ -242,6 +268,7 @@ open class NativePcapQueries(private val parser: NativePcapParser) {
             matchesSearch = value.optBoolean("matchesSearch", true), tcpStreamId = value.optString("tcpStreamId"),
             transport = enumOr(value.optString("transport", "other").uppercase(), MonitorCommunicationTransport.OTHER),
             method = value.optString("method"), url = value.optString("url"), domain = value.optString("domain"), protocol = value.optString("protocol"),
+            peerAddress = value.optString("peerAddress"),
             statusCode = value.optInt("statusCode"), contentType = value.optString("contentType"),
             requestHeaderCount = value.optInt("requestHeaderCount"), responseHeaderCount = value.optInt("responseHeaderCount"),
             streamContainer = value.optBoolean("streamContainer"),

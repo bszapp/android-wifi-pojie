@@ -110,6 +110,8 @@ private class CaptureRuntime(
             is CaptureReadDisconnections -> PagedDataTransport.encode(
                 captures.disconnections(request.session, request.after),
             )
+            is CaptureReadWindow -> PagedDataTransport.encode(captures.window(request))
+            is CaptureReadOptions -> PagedDataTransport.encode(captures.options(request))
             is CaptureReadRecords -> PagedDataTransport.encode(
                 captures.records(request.session, request.ranges, request.filter),
             )

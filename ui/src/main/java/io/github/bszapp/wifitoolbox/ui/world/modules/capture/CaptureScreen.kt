@@ -95,6 +95,7 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
     var showFilter by rememberSaveable { mutableStateOf(false) }
     var selector by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(model, initialBssid, initialDeviceMac, module, local) { model.open(initialBssid, initialDeviceMac, module, local) }
+    LaunchedEffect(model, showFilter) { model.filterSheet(showFilter) }
     LaunchedEffect(keyword) { delay(300); model.updateFilters(model.filters.value.copy(keyword = keyword)) }
     LaunchedEffect(list, model) {
         snapshotFlow {
@@ -105,7 +106,7 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
     Scaffold(topBar = {
         BlurredBar(backdrop) {
             Column(Modifier.background(if (backdrop == null) colors.surface else Color.Transparent)) {
-            SmallTopAppBar(title = "抓包解析", subtitle = display.count.toString() + " 项",
+            SmallTopAppBar(title = "抓包解析", subtitle = display.count.toString() + "项",
                 color = if (backdrop != null) Color.Transparent else colors.surface,
                 navigationIcon = { CaptureBackButton { navigator.pop() } }, scrollBehavior = scrollBehavior,
                 actions = {
@@ -148,7 +149,7 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
                 }, contentType = { "record" }) { index ->
                     val record = display.rows[index]
                     if (record == null) Text("加载中", modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp).padding(16.dp))
-                    else CaptureRecordRow(record, record.id in display.viewed, offline = local != null) {
+                    else CaptureRecordRow(record, record.id in display.viewed) {
                         if (navigator.current() is Route.Capture) {
                             model.prepareDetail(record)?.let { navigator.push(Route.CaptureDetail(it, module)) }
                         }
@@ -181,7 +182,7 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
         }
     }
     val filterPoints = remember(accessPoints, display.available.devicePairs, local, showFilter) {
-        val pairs = if (local == null || !showFilter) emptyMap() else
+        val pairs = if (!showFilter) emptyMap() else
             display.available.devicePairs.groupBy({ it.substringBefore('/') }, { it.substringAfter('/') })
         accessPoints.map { point ->
             point.asAccessPoint().copy(devices = pairs[point.bssid].orEmpty().filter(String::isNotBlank).map { mac ->
@@ -195,7 +196,7 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
 }
 
 @Composable
-internal fun CaptureRecordRow(record: MonitorCommunicationRecord, viewed: Boolean, offline: Boolean = false, onClick: () -> Unit) {
+internal fun CaptureRecordRow(record: MonitorCommunicationRecord, viewed: Boolean, onClick: () -> Unit) {
     val colors = MiuixTheme.colorScheme
     val time = remember(record.timestampUnixMillis) { SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(record.timestampUnixMillis)) }
     Column(Modifier.fillMaxWidth().alpha(if (viewed) .5f else 1f).clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 12.dp)) {
@@ -206,18 +207,17 @@ internal fun CaptureRecordRow(record: MonitorCommunicationRecord, viewed: Boolea
                 MonitorCommunicationType.ARP -> Icons.Rounded.Lan
                 MonitorCommunicationType.ICMP -> Icons.Rounded.NetworkPing
                 MonitorCommunicationType.TCP, MonitorCommunicationType.UDP -> Icons.Rounded.SwapVert
-                else -> if (offline) Icons.Rounded.Language else null
+                else -> Icons.Rounded.Language
             }
-            if (icon != null) Icon(icon, null, Modifier.size(36.dp), tint = colors.primary)
-            else CaptureFavicon(record.domain)
+            if (record.domain.isNotBlank() && record.domain != record.peerAddress) CaptureFavicon(record.domain)
+            else Icon(icon, null, Modifier.size(36.dp), tint = colors.primary)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(record.deviceName.ifBlank { record.deviceMac }, modifier = Modifier.weight(1f),
                         style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(time, style = MiuixTheme.textStyles.footnote2, color = colors.onSurfaceVariantSummary)
                 }
-                val caption = if (record.messageCount > 0 && record.type in listOf(MonitorCommunicationType.TCP, MonitorCommunicationType.UDP))
-                    "最近端点" + record.destination else record.domain.ifBlank { record.destination }
+                val caption = record.domain.ifBlank { record.peerAddress.ifBlank { record.destination } }
                 Text("#" + record.id + "  " + caption, style = MiuixTheme.textStyles.footnote2,
                     color = colors.onSurfaceVariantSummary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(captureRecordSummary(record),
@@ -378,15 +378,26 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
     val handshake = record?.handshake
     val tcp = record?.transport == MonitorCommunicationTransport.TCP
     val hexAllowed = http || groupedTransport || record?.type in listOf(MonitorCommunicationType.DNS, MonitorCommunicationType.TCP)
-    val tabs = if (handshake != null) listOf("总览") else if (http) listOf("总览", "原始",
-        (if (response) "响应头(" + record?.responseHeaderCount else "请求头(" + record?.requestHeaderCount) + ")",
-        if (response) "响应体" else "请求体") else listOf("总览", "原始")
+    val hasTimeline = tcp || record?.transport == MonitorCommunicationTransport.UDP
+    val tabs = when {
+        handshake != null -> listOf("总览")
+        http -> listOf("总览", "原始", "通信",
+            (if (response) "响应头（" + record.responseHeaderCount else "请求头（" + record.requestHeaderCount) + "）",
+            if (response) "响应体" else "请求体")
+        record?.type == MonitorCommunicationType.TCP -> listOf("总览", "通信")
+        hasTimeline -> listOf("总览", "原始", "通信")
+        else -> listOf("总览", "原始")
+    }
     val selected = tab.coerceIn(0, tabs.lastIndex)
+    val timeline = hasTimeline && tabs[selected] == "通信"
+    val headers = http && selected == 3
+    val packets = remember(route.snapshotId) { CapturePacketState() }
+    val stream = remember(route.snapshotId) { CapturePacketState(stream = true) }
     val wanted = when {
         selected == 0 && !http && !groupedTransport && record?.type != MonitorCommunicationType.TCP -> MonitorCommunicationChannel.DETAIL
-        http && selected == 2 -> if (response) MonitorCommunicationChannel.RESPONSE_HEADERS else MonitorCommunicationChannel.REQUEST_HEADERS
-        http && selected == 3 && hex -> if (response) MonitorCommunicationChannel.RAW_RESPONSE_BODY else MonitorCommunicationChannel.RAW_REQUEST_BODY
-        http && selected == 3 -> if (response) MonitorCommunicationChannel.RESPONSE_BODY else MonitorCommunicationChannel.REQUEST_BODY
+        headers -> if (response) MonitorCommunicationChannel.RESPONSE_HEADERS else MonitorCommunicationChannel.REQUEST_HEADERS
+        http && selected == 4 && hex -> if (response) MonitorCommunicationChannel.RAW_RESPONSE_BODY else MonitorCommunicationChannel.RAW_REQUEST_BODY
+        http && selected == 4 -> if (response) MonitorCommunicationChannel.RESPONSE_BODY else MonitorCommunicationChannel.REQUEST_BODY
         http && hex -> if (response) MonitorCommunicationChannel.RAW_RESPONSE else MonitorCommunicationChannel.RAW_REQUEST
         http -> if (response) MonitorCommunicationChannel.RESPONSE else MonitorCommunicationChannel.REQUEST
         record?.type == MonitorCommunicationType.DNS && hex -> MonitorCommunicationChannel.RAW_DNS
@@ -394,7 +405,7 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
         else -> MonitorCommunicationChannel.DETAIL
     }
     val bodyChannel = when {
-        record == null || handshake != null -> null
+        record == null || handshake != null || timeline -> null
         selected != 0 -> wanted
         groupedTransport || record.type == MonitorCommunicationType.HTTP || record.type == MonitorCommunicationType.HTTPS ||
             record.type == MonitorCommunicationType.UDP -> null
@@ -427,7 +438,7 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
     }, bottomBar = {
         Column(Modifier.background(colors.surface)) {
             CaptureDivider()
-            if (http || groupedTransport || record?.type == MonitorCommunicationType.TCP) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+            if (!timeline && (http || (groupedTransport && !tcp))) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
                 CaptureDirection(if (http) "↑ 请求" else "↑ 上行", !response, Modifier.weight(1f)) { response = false }
                 CaptureDirection(if (http) "↓ 响应" else "↓ 下行", response, Modifier.weight(1f)) { response = true }
             }
@@ -441,30 +452,30 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
                     else record.method.ifBlank { record.protocol.ifBlank { record.type.name } })
             }
             display.error?.let { Text(it, color = colors.error, modifier = Modifier.padding(12.dp), style = MiuixTheme.textStyles.body2) }
-            if (selected == 0) {
+            if (selected == 0 || timeline) {
                 LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth().scrollEndHaptic().overScrollVertical()
                     .nestedScroll(scrollBehavior.nestedScrollConnection), overscrollEffect = null) {
-                    item {
+                    if (!timeline) item {
                         if (record != null && handshake != null) CaptureHandshakeContent(record, model, offline = local != null)
                         else if (record != null || display.error == null) CaptureOverview(record, response, display.chunks[0], binary)
                     }
-                    if (record != null && handshake == null && record.type != MonitorCommunicationType.OTHER) item {
-                        CapturePacketList(record, model, display.packetRevision)
+                    if (record != null && handshake == null && (timeline || (!hasTimeline && record.type != MonitorCommunicationType.OTHER))) {
+                        capturePacketList(record, model, display.packetRevision, packets, timeline)
                         if (record.type in listOf(MonitorCommunicationType.DNS, MonitorCommunicationType.HTTP) &&
                             record.tcpStreamId.isNotBlank())
-                            CapturePacketList(record, model, display.packetRevision, stream = true)
+                            capturePacketList(record, model, display.packetRevision, stream)
                     }
                     item { CaptureBottomInset() }
                 }
             } else {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    CaptureTextMode("文本", !hex || !hexAllowed || selected == 2) { hexChoice = false }
-                    if (hexAllowed && selected != 2) CaptureTextMode("十六进制", hex) { hexChoice = true }
+                    CaptureTextMode("文本", !hex || !hexAllowed || headers) { hexChoice = false }
+                    if (hexAllowed && !headers) CaptureTextMode("十六进制", hex) { hexChoice = true }
                     Spacer(Modifier.weight(1f))
                     CaptureAction(Icons.Rounded.Search, "搜索当前已加载内容") { search = !search }
                     CaptureAction(Icons.Rounded.WrapText, if (wrap) "关闭换行" else "启用换行", selected = wrap) { wrap = !wrap }
                     CaptureAction(Icons.Rounded.ContentCopy, "复制当前已加载内容") {
-                        val text = if (hex && hexAllowed && selected != 2) {
+                        val text = if (hex && hexAllowed && !headers) {
                             display.chunks.toSortedMap().entries.joinToString("\n") { (page, bytes) -> captureHex(bytes, page * 65536L) }
                         } else captureLoadedText(display.chunks)
                         captureCopy(context, text, "已复制当前加载内容")
@@ -493,7 +504,12 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
                                 color = colors.onSurfaceVariantSummary, modifier = Modifier.padding(16.dp), style = MiuixTheme.textStyles.body2)
                         }
                         items(((display.totalBytes + 4095) / 4096).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), key = { "body:$it" }) { index ->
-                            val isHex = hex && hexAllowed && selected != 2
+                            if (index / 16 !in display.chunks) {
+                                Text("加载中", modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp).padding(16.dp),
+                                    style = MiuixTheme.textStyles.body2, color = colors.onSurfaceVariantSummary)
+                                return@items
+                            }
+                            val isHex = hex && hexAllowed && !headers
                             val text = remember(display.chunks, index, display.totalBytes, isHex) {
                                 if (isHex) captureHex(captureBytes(display.chunks, index * 4096L, minOf(4096L, display.totalBytes - index * 4096L).toInt()), index * 4096L)
                                 else captureTextBlock(display.chunks, index, display.totalBytes)
@@ -506,6 +522,10 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
                 }
             }
         }
+    }
+    if (record != null) {
+        CapturePacketSheet(record, model, packets)
+        CapturePacketSheet(record, model, stream)
     }
     SingleOverlayBottomSheet(show = showExports, title = "导出原始数据", onDismissRequest = { showExports = false }) {
         Column(Modifier.fillMaxWidth().padding(bottom = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding())) {
@@ -532,7 +552,8 @@ private fun CaptureDetailContent(route: Route.CaptureDetail, model: CaptureDetai
                 BasicComponent(title = "HTTP 请求（原始字节）", onClick = { showExports = false; export(MonitorCommunicationChannel.RAW_REQUEST) })
                 BasicComponent(title = "HTTP 响应（原始字节）", onClick = { showExports = false; export(MonitorCommunicationChannel.RAW_RESPONSE) })
             }
-            BasicComponent(title = "当前通道（完整内容）", onClick = { showExports = false; export(wanted) })
+            if (!timeline && record?.type != MonitorCommunicationType.TCP)
+                BasicComponent(title = "当前通道（完整内容）", onClick = { showExports = false; export(wanted) })
         }
     }
 }
@@ -599,8 +620,9 @@ internal fun CaptureOverview(record: MonitorCommunicationRecord?, response: Bool
         if (record.type == MonitorCommunicationType.HTTP) CaptureKeyValue("状态码",
             if (record.statusCode == 0) "未捕获响应" else record.statusCode.toString())
         if (record.contentType.isNotBlank()) CaptureKeyValue("内容类型", record.contentType)
-        if (record.domain.isNotBlank()) CaptureKeyValue("域名", record.domain)
-        val directional = record.type == MonitorCommunicationType.TCP || record.type == MonitorCommunicationType.HTTP ||
+        if (record.domain.isNotBlank() && record.domain != record.peerAddress)
+            CaptureKeyValue(if (record.type == MonitorCommunicationType.DNS) "查询域名" else "域名", record.domain)
+        val directional = record.type == MonitorCommunicationType.HTTP ||
             (record.messageCount > 0 && record.type == MonitorCommunicationType.UDP)
         if (directional) CaptureKeyValue(if (response) "下行数据" else "上行数据",
             formatMonitorByteCount(if (response) record.downloadBytes else record.uploadBytes))
@@ -611,7 +633,11 @@ internal fun CaptureOverview(record: MonitorCommunicationRecord?, response: Bool
             CaptureKeyValue("开始时间", formatHandshakeStartTime(record.firstUnixMillis))
             CaptureKeyValue("最后时间", formatHandshakeStartTime(record.timestampUnixMillis))
         } else CaptureKeyValue("时间", formatHandshakeStartTime(record.timestampUnixMillis))
-        if (record.messageCount == 0L || !directional) {
+        if (record.messageCount > 0L && record.type in listOf(MonitorCommunicationType.TCP, MonitorCommunicationType.UDP)) {
+            CaptureKeyValue("设备IP", record.source)
+            CaptureKeyValue(if (record.domain.isBlank()) "对端IP" else "最近对端IP", record.peerAddress.ifBlank { record.destination })
+        } else {
+            if (record.peerAddress.isNotBlank()) CaptureKeyValue("对端IP", record.peerAddress)
             CaptureKeyValue("来源地址", if (directional && response) record.destination else record.source)
             CaptureKeyValue("目标地址", if (directional && response) record.source else record.destination)
         }

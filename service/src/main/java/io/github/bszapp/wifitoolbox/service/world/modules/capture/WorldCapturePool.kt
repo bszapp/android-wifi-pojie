@@ -8,6 +8,7 @@ import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.*
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -34,7 +35,11 @@ internal class WorldCapturePool(
     private val finalizers = Executors.newSingleThreadExecutor { task ->
         Thread(task, "world-capture-close").apply { isDaemon = true }
     }
-    private val recorders = mutableMapOf<Long, CaptureRecorder>()
+    private val recorders = mutableMapOf<Long, NativeWorldCaptureRecorder>()
+    private var parser: Deferred<NativeWorldCaptureRecorder>? = null
+    private var receiving = false
+    // 每个输入只保存最后一个待读完的任务。下一次录制立即写入文件，按原顺序解析。
+    private val tails = mutableMapOf<String, Deferred<Unit>>()
     private val scans = mutableSetOf<Long>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessions = mutableMapOf<Pair<Long, String>, InputSession>()
@@ -65,7 +70,7 @@ internal class WorldCapturePool(
     }
 
     fun activitySummary(): String? = synchronized(lock) {
-        recorders.filterValues { it.recording }.keys.takeIf { it.isNotEmpty() }?.joinToString("，") { "监听模式（$it）录制中" }
+        if (receiving) "监听模式（$module）录制中" else null
     }
 
     fun setContainerAvailable(value: Boolean) = synchronized(recordingLock) {
@@ -75,7 +80,7 @@ internal class WorldCapturePool(
             if (!value) {
                 scans.clear()
                 sessions.keys.toList().forEach(::closeSession)
-                recorders.keys.toList().forEach(::dispose)
+                dispose(module)
             }
         }
         if (!value) finalizers.submit {}.get()
@@ -103,10 +108,10 @@ internal class WorldCapturePool(
         }, 0, 60, TimeUnit.MILLISECONDS)
         scope.launch {
             while (isActive) {
-                // 页面从同一原生会话读取当前事务。定时提交独立于页面刷新，停止和导出仍立即提交。
+                // 定时提交与收包控制互不等待，读者到达截止位置时另行提交。
                 delay(500)
                 val recorder = synchronized(lock) { recorders[module] } ?: continue
-                try { recorder.flush() } catch (error: Exception) { failRecording(recorder, error) }
+                try { recorder.flush() } catch (error: Exception) { reportError("提交监听解析缓存", error) }
             }
         }
     }
@@ -115,7 +120,7 @@ internal class WorldCapturePool(
 
     private fun refreshLocked() {
         if (!available) return
-        if (recorders.isEmpty() && sessions.isEmpty() && scans.isEmpty()) return
+        if (!receiving && recorders.isEmpty() && sessions.isEmpty() && scans.isEmpty()) return
         val inputs = inputSourceIds()
         // 录制文件和解析状态属于监听模块自身。MONITOR输出可能在网卡切换模式或
         // 管理会话重建期间瞬时消失，此时只撤下输入会话，保留模块的录制器和数据。
@@ -124,7 +129,7 @@ internal class WorldCapturePool(
         (sessions.keys - valid).forEach(::closeSession)
         valid.forEach { (_, inputSourceId) ->
             val input = session(inputSourceId)
-            recorders[module]?.takeIf { it.recording }?.let { startReader(input, it) }
+            if (receiving) startReader(input, checkNotNull(parser))
         }
     }
 
@@ -174,7 +179,7 @@ internal class WorldCapturePool(
         return created
     }
 
-    private fun startReader(session: InputSession, recorder: CaptureRecorder) {
+    private fun startReader(session: InputSession, task: Deferred<NativeWorldCaptureRecorder>) {
         if (session.reader != null) return
         val input = flows.monitorFlow(CaptureInputPort.id, session.inputSourceId).open()
         try {
@@ -184,12 +189,16 @@ internal class WorldCapturePool(
             input.close()
             throw failure
         }
+        val previous = tails[session.inputSourceId]
         val job = scope.async {
+            previous?.join()
+            val recorder = task.await()
             input.packets.collect { record ->
                 diagnostics.frame.measure(frameLock) {
                     recorder.acceptFrame(session.source, record.header, record.bytes, 0, record.bytes.size)
                 }
             }
+            recorder.flush()
         }
         val reader = RecordingReader(input, job)
         session.reader = reader
@@ -197,23 +206,23 @@ internal class WorldCapturePool(
         job.invokeOnCompletion { cause ->
             if (!reader.stopping && cause !is CancellationException) scope.launch {
                 if (cause != null && runCatching { input.state.value }.isSuccess) {
-                    failRecording(recorder, cause, reader)
+                    failRecording(task, cause, reader)
                 } else {
-                    readerEnded(session, reader, recorder)
+                    readerEnded(session, reader, task)
                 }
             }
         }
     }
 
     // 网卡管理器重建包源时，旧文件也会读到末尾。只替换当前订阅，不能复活已停止的录制。
-    private fun readerEnded(session: InputSession, reader: RecordingReader, recorder: CaptureRecorder) {
+    private fun readerEnded(session: InputSession, reader: RecordingReader, task: Deferred<NativeWorldCaptureRecorder>) {
         val failure = synchronized(recordingLock) {
             synchronized(lock) {
-                if (!available || session.reader !== reader || !recorder.recording || recorders[module] !== recorder) return
+                if (!available || session.reader !== reader || !receiving || parser !== task) return
                 session.reader = null
                 reader.input.close()
                 runCatching {
-                    if (session.inputSourceId in inputSourceIds()) startReader(session, recorder)
+                    if (session.inputSourceId in inputSourceIds()) startReader(session, task)
                 }.exceptionOrNull()?.also { session.readerError = it.message ?: "重新接入监听输入失败" }
             }
         }
@@ -223,22 +232,20 @@ internal class WorldCapturePool(
 
     private fun closeSession(key: Pair<Long, String>) {
         val input = sessions.remove(key) ?: return
-        input.reader?.let { reader ->
-            input.reader = null
-            reader.stopping = true
-            reader.job.cancel()
-            reader.input.close()
+        detach(input)?.let { (id, reader) ->
+            runCatching { freeze(id, reader) }.onFailure { reportError("结束监听输入", it) }
         }
         runCatching { input.control.close() }
         runCatching { input.input.close() }
     }
 
-    private fun failRecording(recorder: CaptureRecorder, error: Throwable, reader: RecordingReader? = null) {
+    private fun failRecording(task: Deferred<NativeWorldCaptureRecorder>, error: Throwable, reader: RecordingReader? = null) {
         synchronized(recordingLock) {
             synchronized(lock) {
-                if (recorders[module] !== recorder || !recorder.recording) return
+                if (parser !== task || !receiving) return
                 if (reader != null && sessions.values.none { it.reader === reader }) return
                 fileErrors[module] = error.message ?: "录制写入失败"
+                if (task.isCancelled) parser = null
             }
             runCatching { stopRecording() }
         }
@@ -263,6 +270,43 @@ internal class WorldCapturePool(
         }
     }
 
+    private fun inputState(): String = synchronized(lock) {
+        when {
+            tails.isNotEmpty() -> "backlog"
+            !receiving -> "finished"
+            sessions.values.any { (it.reader?.input?.unreadBytes ?: 0L) > 0L } -> "backlog"
+            else -> "current"
+        }
+    }
+
+    private fun prepareParser(): Deferred<NativeWorldCaptureRecorder> {
+        parser?.takeUnless { it.isCancelled }?.let { return it }
+        val task = scope.async(start = CoroutineStart.LAZY) {
+            val library = terminalManager.resolveTerminalBinaryForContainerManager().resolveSibling("libpcapparser.so")
+            val cacheRoot = if (android.os.Process.myUid() == 0) {
+                java.io.File(terminalManager.rootfsPathForFifo(), "tmp")
+            } else java.io.File("/data/local/tmp")
+            val recorder = try {
+                NativeWorldCaptureRecorder(module, library, cacheRoot, savedNetworks, reportError, onChanged, ::inputState)
+            } catch (error: LinkageError) {
+                throw IllegalStateException("加载原生监听解析器失败", error)
+            }
+            synchronized(lock) {
+                if (available) {
+                    recorders[module] = recorder
+                    if (receiving) recorder.start()
+                }
+            }
+            recorder
+        }
+        parser = task
+        task.invokeOnCompletion { error ->
+            if (error != null && error !is CancellationException) scope.launch { failRecording(task, error) }
+        }
+        task.start()
+        return task
+    }
+
     fun setRecording(enabled: Boolean) = synchronized(recordingLock) {
         if (!enabled) {
             stopRecording()
@@ -271,22 +315,13 @@ internal class WorldCapturePool(
         try {
             synchronized(lock) {
                 check(available) { "容器维护中" }
-                val recorder = recorders.getOrPut(module) {
-                    val library = terminalManager.resolveTerminalBinaryForContainerManager().resolveSibling("libpcapparser.so")
-                    val cacheRoot = if (android.os.Process.myUid() == 0) {
-                        java.io.File(terminalManager.rootfsPathForFifo(), "tmp")
-                    } else java.io.File("/data/local/tmp")
-                    try {
-                        NativeWorldCaptureRecorder(module, library, cacheRoot, savedNetworks, reportError, onChanged)
-                    } catch (error: LinkageError) {
-                        throw IllegalStateException("加载原生监听解析器失败", error)
-                    }
-                }
-                recorder.start()
+                receiving = true
+                val task = prepareParser()
+                recorders[module]?.start()
                 fileErrors.remove(module)
                 inputSourceIds().forEach {
                     val input = session(it)
-                    startReader(input, recorder)
+                    startReader(input, task)
                     input.control.recordingStarted()
                 }
                 refreshLocked()
@@ -297,37 +332,43 @@ internal class WorldCapturePool(
         }
     }
 
-    // 先固定全部输入的截止位置，再等待消费。等待期间扫描调度和状态查询仍能使用会话锁。
+    private fun detach(session: InputSession): Pair<String, RecordingReader>? {
+        val reader = session.reader ?: return null
+        reader.stopping = true
+        session.reader = null
+        session.readerError = null
+        tails[session.inputSourceId] = reader.job
+        return session.inputSourceId to reader
+    }
+
+    private fun freeze(id: String, reader: RecordingReader) {
+        try {
+            val result = runBlocking { reader.input.setReceiving(false) }
+            check(result.success) { result.message ?: "停止监听收包失败" }
+        } finally {
+            // 旧任务只能回收自己的句柄，失败也不能停止已经重开的录制。
+            reader.job.invokeOnCompletion { error ->
+                runCatching { reader.input.close() }.onFailure { reportError("关闭监听输入", it) }
+                synchronized(lock) { if (tails[id] === reader.job) tails.remove(id) }
+                if (error != null && error !is CancellationException) reportError("读取监听积压数据", error)
+            }
+        }
+    }
+
+    // 控制路径只等待收包源固定文件边界，解析、提交和关闭读者都由后台完成。
     private fun stopRecording() {
-        val recorder = synchronized(lock) { recorders[module] } ?: return
         val readers = synchronized(lock) {
-            sessions.values.mapNotNull { it.reader }.onEach { it.stopping = true }
+            receiving = false
+            recorders[module]?.stop()
+            sessions.values.mapNotNull(::detach)
         }
         var failure: Throwable? = null
         fun failed(error: Throwable) {
             val previous = failure
             if (previous == null) failure = error else if (previous !== error) previous.addSuppressed(error)
         }
-        for (reader in readers) {
-            try {
-                val result = runBlocking { reader.input.setReceiving(false) }
-                // 后端在停止命令失败时也会固定文件边界，仍要读完再报告异常。
-                if (!result.success) failed(IllegalStateException(result.message ?: "停止监听收包失败"))
-            } catch (error: Exception) {
-                failed(error)
-                runCatching { reader.input.close() }.onFailure(::failed)
-            }
-        }
-        for (reader in readers) {
-            runCatching { runBlocking { reader.job.await() } }.onFailure(::failed)
-            runCatching { reader.input.close() }.onFailure(::failed)
-        }
-        runCatching { recorder.stop() }.onFailure(::failed)
+        for ((id, reader) in readers) runCatching { freeze(id, reader) }.onFailure(::failed)
         synchronized(lock) {
-            sessions.values.forEach {
-                it.reader = null
-                it.readerError = null
-            }
             failure?.let { fileErrors[module] = it.message ?: "录制写入失败" }
         }
         failure?.let { throw it }
@@ -372,25 +413,23 @@ internal class WorldCapturePool(
         return session(inputSourceId).control
     }
 
-    fun recording(module: Long) = synchronized(lock) { recorders[module]?.recording == true }
+    fun recording(module: Long) = synchronized(lock) { module == this.module && receiving }
     fun recordingError(module: Long) = synchronized(lock) { fileErrors[module] }
     fun clearProgress(module: Long) = synchronized(lock) { recorders[module]?.clearProgress() }
 
     fun scanning(module: Long): Boolean = synchronized(lock) { module in scans }
 
     fun state(): WorldCaptureState {
-        val recorder = synchronized(lock) { recorders[module] }
-        val range = recorder?.range()
-        val entityCounts = recorder?.entityCounts()
-        val bytes = recorder?.bytes() ?: 0L
         return diagnostics.state.measure(lock) {
+            val recorder = recorders[module]
+            val snapshot = recorder?.snapshot
             val inputs = inputSourceIds()
             val names = inputs.map(::inputLabel)
             val states = inputs.associateWith { runCatching { session(it).control.state() }.getOrNull() }
             WorldCaptureState(
-                recording = recorder?.recording == true,
+                recording = receiving,
                 clearProgress = recorder?.clearProgress(),
-                bytes = bytes,
+                bytes = snapshot?.bytes ?: 0L,
                 sources = names,
                 activeSources = inputs.filter { sessions[module to it]?.active == true }.map(::inputLabel),
                 errors = buildMap {
@@ -402,11 +441,11 @@ internal class WorldCapturePool(
                             ?.let { put(inputLabel(inputSourceId), it) }
                     }
                 },
-                communicationSession = range?.sessionGeneration ?: 0L,
-                latestCommunicationId = range?.latestId ?: 0L,
-                accessPointCount = entityCounts?.first ?: 0,
-                disconnectionCount = entityCounts?.second ?: 0,
-                metadataRevision = entityCounts?.third ?: 0L,
+                communicationSession = snapshot?.session ?: 0L,
+                latestCommunicationId = snapshot?.latestId ?: 0L,
+                accessPointCount = snapshot?.accessPoints ?: 0,
+                disconnectionCount = snapshot?.disconnections ?: 0,
+                metadataRevision = snapshot?.revision ?: 0L,
                 channels = inputs.associate { inputLabel(it) to states[it]?.channels.orEmpty() },
                 frequencies = inputs.mapNotNull { source ->
                     states[source]?.frequency?.let { inputLabel(source) to it }
@@ -429,6 +468,8 @@ internal class WorldCapturePool(
 
     fun nonHandshakeBytes() = requireRecorder().nonHandshakeBytes()
 
+    fun window(request: CaptureReadWindow) = requireRecorder().window(request)
+    fun options(request: CaptureReadOptions) = requireRecorder().options(request)
     fun records(session: Long, ranges: LongArray, filter: String) =
         requireRecorder().records(session, ranges, filter)
     fun search(session: Long, keyword: String, after: Long, through: Long) =
@@ -449,9 +490,17 @@ internal class WorldCapturePool(
 
     private fun dispose(id: Long) {
         fileErrors.remove(id)
-        val recorder = recorders.remove(id) ?: return
+        recorders.remove(id)
+        val task = parser
+        parser = null
+        val pending = tails.values.toList()
         finalizers.execute {
-            try { recorder.close() } catch (error: Exception) { reportError("结束监听模块$id", error) }
+            try {
+                runBlocking {
+                    pending.forEach { it.join() }
+                    task?.await()?.close()
+                }
+            } catch (error: Exception) { reportError("结束监听模块$id", error) }
         }
     }
 

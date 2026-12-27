@@ -22,7 +22,15 @@ CREATE TABLE IF NOT EXISTS conversation_events(
  src TEXT NOT NULL,dst TEXT NOT NULL,stage INTEGER NOT NULL,rank INTEGER NOT NULL,
  flags INTEGER NOT NULL,seq INTEGER NOT NULL,ack INTEGER NOT NULL,
  offset INTEGER NOT NULL,body BLOB NOT NULL,position INTEGER NOT NULL,peer TEXT,residual BLOB,spans TEXT,
+ tls_gap INTEGER NOT NULL DEFAULT 0,
  visible_bytes INTEGER AS (COALESCE(length(residual),length(body)-offset)) VIRTUAL);
+CREATE INDEX IF NOT EXISTS events_tls_gap ON conversation_events(owner,direction,position) WHERE tls_gap=1;
+-- Reference one retained segment per position. Eviction removes the reference as well.
+CREATE TABLE IF NOT EXISTS tcp_pending(
+ owner INTEGER NOT NULL,direction INTEGER NOT NULL,position INTEGER NOT NULL,
+ event INTEGER NOT NULL REFERENCES conversation_events(id) ON DELETE CASCADE,bytes INTEGER NOT NULL,
+ PRIMARY KEY(owner,direction,position)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pending_event ON tcp_pending(event);
 CREATE TABLE IF NOT EXISTS conversation_dns(
  peer TEXT NOT NULL,ts INTEGER NOT NULL,packet INTEGER NOT NULL REFERENCES packets(id) ON DELETE CASCADE,
  expires INTEGER NOT NULL,name TEXT NOT NULL,PRIMARY KEY(peer,ts,packet)) WITHOUT ROWID;
@@ -37,6 +45,10 @@ CREATE INDEX IF NOT EXISTS events_time ON conversation_events(scope,ts) WHERE gr
 CREATE INDEX IF NOT EXISTS events_group ON conversation_events(grp,ts);
 CREATE INDEX IF NOT EXISTS events_best ON conversation_events(grp,rank,ts,id) WHERE grp IS NOT NULL;
 CREATE INDEX IF NOT EXISTS events_owner ON conversation_events(owner,ts);
+-- TLS timelines include control packets, unframed segments and mixed payloads.
+-- Count and seek in timestamp order without reading the body of every earlier packet.
+CREATE INDEX IF NOT EXISTS events_tls_timeline ON conversation_events(owner,ts)
+ WHERE flags>=0 AND (grp IS NULL OR residual IS NOT NULL);
 CREATE INDEX IF NOT EXISTS events_pending ON conversation_events(owner) WHERE grp IS NOT NULL;
 CREATE INDEX IF NOT EXISTS events_packet ON conversation_events(packet);
 CREATE TABLE IF NOT EXISTS conversation_gaps(grp INTEGER,ts INTEGER,span INTEGER,PRIMARY KEY(grp,ts)) WITHOUT ROWID;
@@ -179,8 +191,14 @@ int64_t make_group(Store &s, const Json &v, int64_t ts) {
     return id;
 }
 void touch(Store &s, int64_t id) {
-    s.sql("UPDATE records SET revision=revision+1,ts=COALESCE((SELECT max(ts)/1000000 FROM conversation_events WHERE grp=?),ts) WHERE id=?")
-        .bind(1,id).bind(2,id).step();
+    if (s.live()) {
+        s.sql("UPDATE records SET revision=revision+1,(ts,pending_since)=(SELECT max(ts)/1000000,"
+              "CASE WHEN json_extract(records.metadata,'$.groupKind') IN ('tcp','udp') THEN max(ts) END "
+              "FROM conversation_events WHERE grp=?) WHERE id=?").bind(1,id).bind(2,id).step();
+    } else {
+        s.sql("UPDATE records SET revision=revision+1,ts=COALESCE((SELECT max(ts)/1000000 FROM conversation_events WHERE grp=?),ts) WHERE id=?")
+            .bind(1,id).bind(2,id).step();
+    }
     s.changed("record", std::to_string(id));
 }
 int64_t group_for(Store &s, const Json &v, const std::string &scope, int64_t ts, int64_t span) {
@@ -284,6 +302,7 @@ void repair_conversations(Store &s) {
         if (!around.is_null(0) && !around.is_null(1) && around.integer(1)-around.integer(0) >= span) {
             auto other = make_group(s, s.record(id), around.integer(1));
             s.sql("UPDATE conversation_events SET grp=? WHERE grp=? AND ts>?").bind(1,other).bind(2,id).bind(3,ts).step();
+            touch(s,other);
         }
         touch(s,id);
     }
@@ -321,11 +340,54 @@ void claim_stream_bytes(Store &s, int64_t owner, int direction, int64_t start, i
     }
 }
 
-void observe_message(Store &s, const ProtocolContext &c, int64_t owner, const Json &v,
+namespace {
+int64_t transport_group(Store &s, const ProtocolContext &c, const Json &v, int64_t ts, int direction,
+                        bool tcp, const std::string &src, const std::string &dst,
+                        std::string &scope, std::string &peer) {
+    const auto ip = host_part(direction == 2 ? src : dst);
+    const auto local = host_part(direction == 2 ? dst : src);
+    auto name = canonical_name(v.value("domain",""));
+    if (name.empty() && !c.device.empty()) {
+        peer = peer_key(c,ip);
+        name = lookup_name(s,peer,ts);
+    }
+    const std::string transport = tcp ? "tcp" : "udp";
+    scope = transport_scope(c,transport,ip,name,local);
+    Json header{{"kind",transport},{"protocol",tcp ? "TCP" : "UDP"},{"domain",name},{"bssid",c.bssid},{"deviceMac",c.device}};
+    return group_for(s,header,scope,ts,transport_span);
+}
+
+// A missing segment in a confirmed TLS connection prevents framing the following
+// bytes. Once the gap closes, transfer only the now provably unclaimed portions.
+void resolve_tls_gaps(Store &s, const ProtocolContext &c, const Json &v, int64_t owner, int64_t end) {
+    for (;;) {
+        auto q = s.sql("SELECT id,position,body,offset,ts,src,dst FROM conversation_events WHERE owner=? AND direction=? "
+                       "AND tls_gap=1 AND position<? AND position+length(body)-offset<=? ORDER BY position,id LIMIT 1");
+        q.bind(1,owner).bind(2,c.direction).bind(3,end).bind(4,end);
+        if (!q.step()) break;
+        const auto body = q.blob(2);
+        auto part = unclaimed(s,owner,c.direction,q.integer(1),View(body),size_t(q.integer(3)));
+        if (part.partial && part.bytes.empty()) {
+            s.sql("UPDATE conversation_events SET tls_gap=0 WHERE id=?").bind(1,q.integer(0)).step();
+            continue;
+        }
+        std::string scope, peer;
+        auto group = transport_group(s,c,v,q.integer(4),c.direction,true,q.text(5),q.text(6),scope,peer);
+        auto update = s.sql("UPDATE conversation_events SET tls_gap=0,grp=?,scope=?,peer=NULLIF(?,''),span=?,residual=?,spans=? WHERE id=?");
+        update.bind(1,group).bind(2,scope).bind(3,peer).bind(4,transport_span);
+        if (part.partial) update.bind(5,View(part.bytes)).bind(6,part.spans.dump());
+        else update.null(5).null(6);
+        update.bind(7,q.integer(0)).step();
+        touch(s,group);
+    }
+}
+}
+
+int64_t observe_message(Store &s, const ProtocolContext &c, int64_t owner, const Json &v,
                      const Segment &segment, const std::string &src, const std::string &dst) {
     auto time = s.sql("SELECT ts FROM packets WHERE id=?");
     time.bind(1,c.packet);
-    if (!time.step()) return;
+    if (!time.step()) return 0;
     const auto ts = time.integer(0);
     const auto kind = v.value("kind", "");
     if (kind == "dns") remember_dns(s,c,v,ts);
@@ -335,35 +397,41 @@ void observe_message(Store &s, const ProtocolContext &c, int64_t owner, const Js
     const bool upper = v.value("streamContainer",false) || kind == "https";
     const bool control = tcp && segment.bytes.size == segment.payload_offset;
     const bool ranged = tls || http;
-    if (upper) {
+    const int64_t through = tls ? v.value(c.direction == 2 ? "downloadBytes" : "uploadBytes",int64_t(0)) : 0;
+    const bool gap = tls && !control && segment.position > through;
+    // After promotion, new control packets never enter a transport group. Repeating
+    // the migration for every segment scans an ever growing list of opaque payloads.
+    if (upper && !segment.was_upper) {
         // DNS-over-TCP and QUIC own the entire flow. HTTP/TLS claim byte ranges
         // separately. Only their payload-free control packets are removed here.
         const std::string pending = ranged ? " AND length(body)=offset" : "";
         s.sql("INSERT OR IGNORE INTO conversation_gaps SELECT grp,ts,span FROM conversation_events WHERE owner=? AND grp IS NOT NULL"+pending)
             .bind(1,owner).step();
-        if (s.changed_rows()) s.sql("UPDATE conversation_events SET grp=NULL,scope=NULL,peer=NULL WHERE owner=? AND grp IS NOT NULL"+pending)
+        s.sql("UPDATE conversation_events SET grp=NULL,scope=NULL,peer=NULL WHERE owner=? AND grp IS NOT NULL"+pending)
             .bind(1,owner).step();
-        repair_conversations(s);
+        if (tls) {
+            for (int direction : {1,2}) {
+                auto end = v.value(direction == 2 ? "downloadBytes" : "uploadBytes",int64_t(0));
+                auto rows = s.sql("INSERT OR IGNORE INTO conversation_gaps SELECT grp,ts,span FROM conversation_events "
+                                  "WHERE owner=? AND direction=? AND grp IS NOT NULL AND position>?");
+                rows.bind(1,owner).bind(2,direction).bind(3,end).step();
+                s.sql("UPDATE conversation_events SET grp=NULL,scope=NULL,peer=NULL,tls_gap=1 "
+                      "WHERE owner=? AND direction=? AND grp IS NOT NULL AND position>?")
+                    .bind(1,owner).bind(2,direction).bind(3,end).step();
+            }
+        }
     }
+    if (ranged || (upper && !segment.was_upper)) repair_conversations(s);
+    if (tls && !control && !gap) resolve_tls_gaps(s,c,v,owner,through);
     Portion part;
-    if (ranged && !control) part = unclaimed(s,owner,c.direction,segment.position,segment.bytes,segment.payload_offset);
+    if (ranged && !control && !gap) part = unclaimed(s,owner,c.direction,segment.position,segment.bytes,segment.payload_offset);
     std::string scope, peer;
     int64_t group = 0, span = 0;
     Key key{};
-    if (!upper || (ranged && !control && (!part.partial || !part.bytes.empty()))) {
+    if (!upper || (ranged && !control && !gap && (!part.partial || !part.bytes.empty()))) {
         if (tcp || kind == "udp") {
-            const auto ip = host_part(c.direction == 2 ? src : dst);
-            const auto local = host_part(c.direction == 2 ? dst : src);
-            auto name = canonical_name(v.value("domain",""));
-            if (name.empty() && !c.device.empty()) {
-                peer = peer_key(c,ip);
-                name = lookup_name(s,peer,ts);
-            }
-            const std::string transport = tcp ? "tcp" : "udp";
-            scope = transport_scope(c,transport,ip,name,local);
             span = transport_span;
-            Json header{{"kind",transport},{"protocol",tcp ? "TCP" : "UDP"},{"domain",name},{"bssid",c.bssid},{"deviceMac",c.device}};
-            group = group_for(s,header,scope,ts,span);
+            group = transport_group(s,c,v,ts,c.direction,tcp,src,dst,scope,peer);
         } else {
             key = classification(c,v,src,dst);
             scope = key.parts.dump();
@@ -371,16 +439,18 @@ void observe_message(Store &s, const ProtocolContext &c, int64_t owner, const Js
             group = group_for(s,v,scope,ts,span);
         }
     }
-    auto insert = s.sql("INSERT INTO conversation_events(packet,owner,grp,scope,ts,span,direction,src,dst,stage,rank,flags,seq,ack,offset,body,position,peer,residual,spans) "
-                        "VALUES(?,?,NULLIF(?,0),NULLIF(?,''),?,?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,''),?,?)");
+    auto insert = s.sql("INSERT INTO conversation_events(packet,owner,grp,scope,ts,span,direction,src,dst,stage,rank,flags,seq,ack,offset,body,position,peer,residual,spans,tls_gap) "
+                        "VALUES(?,?,NULLIF(?,0),NULLIF(?,''),?,?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,''),?,?,?)");
     insert.bind(1,c.packet).bind(2,owner).bind(3,group).bind(4,scope).bind(5,ts).bind(6,span)
         .bind(7,c.direction).bind(8,src).bind(9,dst).bind(10,key.stage).bind(11,key.rank)
         .bind(12,segment.flags).bind(13,segment.sequence).bind(14,segment.acknowledgement)
         .bind(15,int64_t(segment.payload_offset)).bind(16,segment.bytes).bind(17,segment.position).bind(18,peer);
     if (group && part.partial) insert.bind(19,View(part.bytes)).bind(20,part.spans.dump());
     else insert.null(19).null(20);
-    insert.step();
+    insert.bind(21,gap).step();
+    const auto event = s.last_id();
     if (group) touch(s,group);
+    return event;
 }
 
 namespace {
@@ -420,9 +490,24 @@ Json message_detail(Store &s, int64_t owner) {
 }
 
 Json communication_record(Store &s, int64_t id, bool detail) {
-    Json header = s.record(id);
+    Json header = s.record(id,true);
     if (header.value("kind", "") != "group") {
         if (header.value("grouped",false)) header["streamContainer"] = true;
+        if (header.value("kind","")=="https" || header.value("kind","")=="http") {
+            const auto ip = host_part(header.value("destinationAddress",""));
+            header["peerAddress"] = ip;
+            if (!ip.empty() && !header.value("deviceMac","").empty() &&
+                (header.value("domain","").empty() || header.value("domain","")==ip)) {
+                auto peer = Json::array({header.at("bssid"),header.at("deviceMac"),ip}).dump();
+                auto name = lookup_name(s,peer,header.at("timestampUnixMillis").get<int64_t>()*1000000);
+                if (!name.empty()) header["domain"] = name;
+            }
+        }
+        if (header.value("protocol","")=="TLS") {
+            // The reassembler keeps full stream offsets, the list counts TLS records only.
+            header["uploadBytes"] = header.value("tlsUploadBytes",int64_t(0));
+            header["downloadBytes"] = header.value("tlsDownloadBytes",int64_t(0));
+        }
         return header;
     }
     auto best = s.sql("SELECT owner,src,dst,ts,direction FROM conversation_events WHERE grp=? ORDER BY rank DESC,ts DESC,id DESC LIMIT 1");
@@ -447,6 +532,8 @@ Json communication_record(Store &s, int64_t id, bool detail) {
     result["downloadBytes"] = totals.integer(2);
     result["complete"] = true;
     result["streamContainer"] = false;
+    if (result.value("transport","")=="tcp" || result.value("transport","")=="udp")
+        result["peerAddress"] = host_part(best.text(best.integer(4)==2 ? 1 : 2));
     std::string label;
     if (transport) {
         const bool incoming = best.integer(4) == 2;
@@ -506,8 +593,8 @@ Json conversation_page(Store &s, int64_t session, int64_t id, const std::string 
     struct Range { int64_t direction = 0, start = 0, end = 0; } ranges[2];
     if (http) {
         source = std::stoll(record.at("tcpStreamId").get<std::string>());
-        // Compare stream positions, not capture order. Retransmissions and shared segments
-        // remain visible. A control packet with no payload belongs only to the whole connection.
+        // Match the transaction's stream ranges, including retransmissions. Payload-free
+        // connection control packets give context without attributing other requests to it.
         auto sizes = s.sql("SELECT channel,bytes FROM channel_totals WHERE record=? AND channel IN ('rawRequest','rawResponse')");
         sizes.bind(1,id);
         while (sizes.step()) {
@@ -518,8 +605,10 @@ Json conversation_page(Store &s, int64_t session, int64_t id, const std::string 
             range.start = record.value(side+"StreamStart",int64_t(0));
             range.end = range.start+sizes.integer(1);
         }
-        where += " AND length(body)>offset AND ((direction=? AND position+length(body)-offset>? AND position<?)"
+        where += " AND (length(body)=offset OR (direction=? AND position+length(body)-offset>? AND position<?)"
                  " OR (direction=? AND position+length(body)-offset>? AND position<?))";
+    } else if (!grouped && record.value("protocol", "") == "TLS") {
+        where += " AND flags>=0 AND (grp IS NULL OR residual IS NOT NULL)";
     }
     auto bind = [&](Statement &q) {
         int column = 1;
@@ -539,12 +628,15 @@ Json conversation_page(Store &s, int64_t session, int64_t id, const std::string 
     if (channel == "packets") {
         // Packet list cursors count items, independent of the JSON representation size.
         constexpr uint64_t count = 16;
-        auto size = s.sql("SELECT count(*) FROM conversation_events WHERE " + where);
-        bind(size);
-        size.step();
-        uint64_t total = uint64_t(size.integer(0));
+        uint64_t total = record.value("messageCount",uint64_t(0));
+        if (!grouped) {
+            auto size = s.sql("SELECT count(*) FROM conversation_events WHERE " + where);
+            bind(size);
+            size.step();
+            total = uint64_t(size.integer(0));
+        }
         cursor = std::min(cursor,total);
-        auto rows = s.sql("SELECT id,ts,direction,src,dst,stage,flags,seq,ack,offset,length(body),packet,position FROM conversation_events WHERE "
+        auto rows = s.sql("SELECT id,ts,direction,src,dst,stage,flags,seq,ack,offset,length(body),packet,position,body,spans,tls_gap FROM conversation_events WHERE "
                           + where + " ORDER BY ts,id LIMIT 16 OFFSET ?");
         rows.bind(bind(rows),int64_t(cursor));
         Json list = Json::array();
@@ -552,6 +644,7 @@ Json conversation_page(Store &s, int64_t session, int64_t id, const std::string 
             Json item{{"id",rows.integer(0)}, {"timestampUnixMillis",rows.integer(1)/1000000}, {"direction",rows.integer(2)},
                       {"source",rows.text(3)}, {"destination",rows.text(4)}, {"stage",rows.integer(5)},
                       {"headerBytes",rows.integer(9)}, {"bytes",rows.integer(10)}, {"packet",rows.integer(11)}};
+            if (rows.integer(15)) item["tlsGap"] = true;
             if (rows.integer(6) >= 0) {
                 item["flags"] = rows.integer(6); item["seq"] = rows.integer(7); item["ack"] = rows.integer(8);
             }
@@ -563,6 +656,37 @@ Json conversation_page(Store &s, int64_t session, int64_t id, const std::string 
                 item["messageStart"] = rows.integer(9)+start;
                 item["messageBytes"] = end-start;
             }
+            // Only the prefix travels with the list. Ranges refer to the intact segment
+            // returned by packetBytes, including when several messages share one packet.
+            const auto body = rows.blob(13);
+            const auto offset = size_t(rows.integer(9));
+            Json portions = Json::array();
+            if (item.contains("messageBytes")) {
+                portions.push_back(Json::array({item.at("messageStart"),item.at("messageBytes")}));
+            } else if (!rows.is_null(14) && (grouped || record.value("protocol", "") == "TLS")) {
+                const auto unknown = Json::parse(rows.text(14));
+                if (grouped) portions = unknown;
+                else {
+                    size_t start = offset;
+                    for (const auto &part : unknown) {
+                        const size_t at = part[0];
+                        if (at > start) portions.push_back(Json::array({start,at-start}));
+                        start = at+part[1].get<size_t>();
+                    }
+                    if (start < body.size()) portions.push_back(Json::array({start,body.size()-start}));
+                }
+            } else portions.push_back(Json::array({offset,body.size()-offset}));
+            Bytes preview;
+            size_t length = 0;
+            for (const auto &part : portions) {
+                const auto payload = View(body).sub(part[0],part[1]);
+                length += payload.size;
+                const size_t take = std::min<size_t>(96-preview.size(),payload.size);
+                if (take) preview.insert(preview.end(),payload.data,payload.data+take);
+            }
+            if (length != body.size()-offset) item["spans"] = std::move(portions);
+            item["payloadBytes"] = length;
+            item["previewBase64"] = base64(View(preview));
             list.push_back(std::move(item));
         }
         auto data = list.dump();
@@ -594,7 +718,7 @@ Json conversation_page(Store &s, int64_t session, int64_t id, const std::string 
     const uint64_t total = both ? up+down : download ? down : up;
     cursor = std::min(cursor,total);
     Bytes data;
-    // Timeline exports concatenate unmodified payloads by timestamp, including retransmissions.
+    // Export the same byte ranges as the timeline, including retransmissions.
     auto rows = s.sql(std::string("SELECT visible_bytes,COALESCE(residual,substr(body,offset+1)) FROM conversation_events WHERE grp=? ") +
                       (both ? "" : download ? "AND direction=2 " : "AND direction!=2 ") + "ORDER BY ts,id");
     rows.bind(1,id);

@@ -122,11 +122,134 @@ Json range_values(const Statement &row) {
     const int64_t latest = row.integer(2);
     return Json{{"sessionGeneration", row.integer(0)}, {"oldestAvailableId", row.is_null(1) ? latest + 1 : row.integer(1)}, {"latestId", latest}};
 }
+// All list queries and filter choices use the same public kind. A group header
+// represents a conversation, while its constituent records remain addressable by ID.
+const std::string public_kind = "upper(coalesce(json_extract(r.metadata,'$.groupKind'),r.kind))";
+const std::string status_group = "coalesce(json_extract(r.metadata,'$.statusCode'),0)/100";
+const std::string content_kind = R"SQL((CASE
+ WHEN lower(json_extract(r.metadata,'$.contentType')) LIKE '%json%' THEN 'JSON'
+ WHEN lower(json_extract(r.metadata,'$.contentType')) LIKE '%xml%' THEN 'XML'
+ WHEN lower(json_extract(r.metadata,'$.contentType')) LIKE '%html%' THEN 'HTML'
+ WHEN lower(json_extract(r.metadata,'$.contentType')) LIKE '%javascript%' THEN 'JS'
+ WHEN lower(json_extract(r.metadata,'$.contentType')) LIKE 'image/%' THEN '图片'
+ WHEN lower(json_extract(r.metadata,'$.contentType')) LIKE 'audio/%' OR lower(json_extract(r.metadata,'$.contentType')) LIKE 'video/%' THEN '媒体'
+ WHEN lower(json_extract(r.metadata,'$.contentType')) LIKE 'text/%' OR lower(json_extract(r.metadata,'$.contentType')) LIKE '%form%' THEN '文本'
+ ELSE '二进制' END))SQL";
+
+Json filter_choices(Store &store, const Json &request) {
+    // Read compact fields only when the filter sheet is open. Limit the read lock
+    // to a bounded slice even if there are many different station addresses.
+    auto rows = store.sql("SELECT r.id,r.bssid,r.mac,"+public_kind+","+content_kind+","+status_group+
+                          " FROM records r WHERE r.visible=1 AND r.id>? AND r.id<=? ORDER BY r.id LIMIT 512");
+    rows.bind(1,integer(request.at("after"))).bind(2,integer(request.at("through")));
+    std::set<std::string> pairs, kinds, contents;
+    std::set<int64_t> status;
+    int64_t last = 0;
+    size_t scanned = 0;
+    while (rows.step()) {
+        ++scanned;
+        last = rows.integer(0);
+        pairs.insert(rows.text(1)+"/"+rows.text(2));
+        kinds.insert(rows.text(3));
+        contents.insert(rows.text(4));
+        if (rows.integer(5)>0) status.insert(rows.integer(5));
+    }
+    return Json{{"pairs",pairs},{"protocols",kinds},{"contentKinds",contents},{"statusGroups",status},
+                {"next",scanned==512 ? last : 0}};
+}
+
+Json communication_window(Store &store, const Json &request) {
+    const int64_t start = integer(request.at("start"));
+    const int64_t limit = integer(request.at("limit"),true);
+    if (limit>100 || start>INT32_MAX) throw std::invalid_argument("invalid communication window");
+    const auto words = tokens(request,true);
+    std::string where = " FROM records r WHERE r.visible=1";
+    std::vector<std::string> args;
+    for (const auto &field : {"accessPoint","device"}) {
+        auto value = request.value(field,"");
+        if (value.empty()) continue;
+        if (value.size()>2048) throw std::invalid_argument("address filter too long");
+        if (std::string_view(field)=="device") {
+            where += " AND (r.mac LIKE ? OR coalesce((SELECT json_extract(d.metadata,'$.name') FROM devices d "
+                     "WHERE d.bssid=r.bssid AND d.mac=r.mac),json_extract(r.metadata,'$.deviceName')) LIKE ?)";
+        } else {
+            where += " AND (r.bssid LIKE ? OR coalesce((SELECT CAST(a.ssid AS TEXT) FROM aps a WHERE a.bssid=r.bssid "
+                     "AND length(a.ssid)>0),json_extract(r.metadata,'$.ssid')) LIKE ?)";
+        }
+        args.push_back("%"+value+"%"); args.push_back("%"+value+"%");
+    }
+    auto choices = [&](const char *key, const std::string &expression) {
+        auto values = request.value(key,Json::array());
+        if (values.empty()) return;
+        if (!values.is_array() || values.size()>32) throw std::invalid_argument("invalid selection");
+        where += " AND "+expression+" IN (SELECT value FROM json_each(?))";
+        args.push_back(values.dump());
+    };
+    choices("protocols",public_kind);
+    choices("contentKinds",content_kind);
+    choices("statusGroups",status_group);
+    auto bind = [&](Statement &query) {
+        int i = 1;
+        for (const auto &value : args) query.bind(i++,value);
+        return i;
+    };
+    int64_t count = 0;
+    if (words.empty()) {
+        if (args.empty()) count = store.meta("visibleRecordCount");
+        else {
+            auto size = store.sql("SELECT count(*)"+where);
+            bind(size); size.step(); count = size.integer(0);
+        }
+    }
+    const bool resume = request.contains("before");
+    if (resume) where += " AND (r.ts,r.id)<(?,?)";
+    auto ids = store.sql("SELECT r.id,r.ts"+where+" ORDER BY r.ts DESC,r.id DESC LIMIT ? OFFSET ?");
+    int i = bind(ids);
+    int64_t ordinal = words.empty() ? start : 0;
+    if (resume) {
+        const auto &before = request.at("before");
+        ids.bind(i++,before.at(0).get<int64_t>());
+        ids.bind(i++,integer(before.at(1),true));
+        ordinal = integer(before.at(2));
+    }
+    // A text search can require inspecting every matching body. Return to the JNI
+    // caller periodically so that packet input is never locked for the entire scan.
+    ids.bind(i,words.empty() ? limit : 256).bind(i+1,!resume && words.empty() ? start : 0);
+    Json values = Json::array(), next;
+    size_t bytes = 4096;
+    int scanned = 0;
+    bool more = false;
+    while (ids.step()) {
+        const auto id = ids.integer(0);
+        auto record = communication_record(store,id);
+        if (!record.empty() && matches(store,id,record,words)) {
+            if (ordinal>=start && ordinal<start+limit) {
+                bytes += record.dump(-1,' ',true,Json::error_handler_t::replace).size()+1;
+                if (bytes>page_bytes) {
+                    if (values.empty()) throw std::runtime_error("communication record exceeds response byte limit");
+                    more = true;
+                    break;
+                }
+                values.push_back(std::move(record));
+            }
+            ++ordinal;
+        }
+        ++scanned;
+        next = Json::array({ids.integer(1),id,ordinal});
+        if (words.empty() && ordinal>=start+limit) break;
+    }
+    if (!words.empty()) {
+        count = ordinal;
+        more = more || scanned==256;
+    }
+    return Json{{"count",count},{"records",std::move(values)},{"next",more ? next : Json(nullptr)}};
+}
 }
 Json communication_range(Store &store) { return range_values(range_snapshot(store)); }
 std::optional<Json> communication_query(Store &store, const Json &request) {
     const std::string op = request.value("op", "");
-    if (op != "communicationRange" && op != "communicationRecords" && op != "communicationSearch" && op != "recordUpdates") return std::nullopt;
+    if (op != "communicationRange" && op != "communicationRecords" && op != "communicationSearch" && op != "recordUpdates" &&
+        op != "communicationWindow" && op != "communicationOptions") return std::nullopt;
     if (op == "communicationRange") return communication_range(store);
     // Keep this row active while assembling the page. SQLite then shares one read transaction
     // across the record and update lookups, including when no input transaction is open.
@@ -134,6 +257,12 @@ std::optional<Json> communication_query(Store &store, const Json &request) {
     Json range = range_values(snapshot);
     const int64_t session = range.at("sessionGeneration");
     bool reset = request.contains("sessionGeneration") && integer(request.at("sessionGeneration")) != session;
+    if (op == "communicationWindow" || op == "communicationOptions") {
+        if (reset) throw std::invalid_argument("parser session changed");
+        auto result = op == "communicationWindow" ? communication_window(store,request) : filter_choices(store,request);
+        result["range"] = std::move(range);
+        return result;
+    }
     if (op == "communicationRecords") {
         const auto &ids = request.at("ids");
         if (!ids.is_array() || ids.empty() || ids.size() > 100) throw std::invalid_argument("communication IDs must contain 1 to 100 items");

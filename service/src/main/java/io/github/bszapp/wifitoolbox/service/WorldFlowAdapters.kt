@@ -119,6 +119,8 @@ internal class WorldFlowAdapters(private val backends: WorldFlowBackends) : Auto
             val provider = channel.read() as MonitorFlow
             val subscription = provider.open()
             return object : MonitorInput {
+                @Volatile private var detached = false
+                override val unreadBytes get() = subscription.unreadBytes
                 private fun current(): MonitorInput {
                     check(channel.read() === provider) { "当前供给已变更" }
                     return subscription
@@ -136,14 +138,17 @@ internal class WorldFlowAdapters(private val backends: WorldFlowBackends) : Auto
                         })
                 }
                 override val packets = flow {
-                    current().packets.collect { record ->
-                        channel.receive(provider)
+                    // 固定截止位置后只消费已取得的本地文件，不再依赖当前路由。
+                    subscription.packets.collect { record ->
+                        if (!detached) channel.receive(provider)
                         emit(record)
                     }
                 }
                 // 停止的是open时取得的订阅。上游发生切换也必须让旧订阅固定结束位置。
-                override suspend fun setReceiving(enabled: Boolean) =
-                    if (enabled) current().setReceiving(true) else subscription.setReceiving(false)
+                override suspend fun setReceiving(enabled: Boolean): FlowCommandResult {
+                    detached = !enabled
+                    return if (enabled) current().setReceiving(true) else subscription.setReceiving(false)
+                }
                 override suspend fun setChannel(value: MonitorChannelSetting) = current().setChannel(value)
                 // 释放本次open取得的本地订阅，即使输入源已经失效也须释放原句柄。
                 override fun close() = subscription.close()
@@ -230,6 +235,7 @@ internal class WorldFlowBackends : AutoCloseable {
             private val closed = AtomicBoolean()
             private val mutableState = MutableStateFlow(readState())
             @Volatile private var subscription: MonitorFlowBackend.Subscription? = null
+            override val unreadBytes get() = subscription?.unreadBytes ?: 0L
             private val diagnostics = CaptureQueueDiagnostics(endpoint, diagnosticScope) { subscription?.unreadBytes ?: 0L }
             override val state: StateFlow<MonitorState> = mutableState.asStateFlow()
             override val packets: Flow<PcapRecord> = flow {

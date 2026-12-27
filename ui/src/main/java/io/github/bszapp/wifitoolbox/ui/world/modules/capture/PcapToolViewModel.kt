@@ -43,7 +43,6 @@ internal data class PcapProgress(
     val points: Int = 0,
     val records: Long = 0,
     val mergedPoints: Int? = null,
-    val indexed: Int? = null,
 )
 
 internal data class PcapFrame(val overview: PcapOverview, val progress: PcapProgress?, val errors: List<String>)
@@ -95,15 +94,14 @@ private class PcapToolSource(app: Application) : CaptureRecordSource {
     }
     val queries by lazy { NativePcapQueries(parser) }
     override fun owns(module: Long) = !closed
-    override suspend fun updates(module: Long, request: CaptureReadUpdates): WorldRecordUpdates {
+    override suspend fun window(module: Long, request: CaptureReadWindow): MonitorCommunicationWindowPage {
         // 进程重建后，通信子页可能先于解析器主页开始读取。
         PcapToolSession.awaitStartup()
-        return queries.updates(request.after)
+        return queries.window(request)
     }
+    override suspend fun options(module: Long, request: CaptureReadOptions) = queries.options(request)
     override suspend fun records(module: Long, request: CaptureReadRecords) =
         queries.records(request.session, request.ranges, request.filter)
-    override suspend fun search(module: Long, request: CaptureSearchRecords) =
-        queries.search(request.session, request.keyword, request.after, request.through)
 
     override suspend fun detail(module: Long, request: CaptureReadDetail): MonitorCommunicationDetailPage {
         fun read() = queries.detail(request.session, request.bssid, request.mac, request.record, request.cursor, request.channel)
@@ -335,15 +333,6 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
             check(!page.reset) { "解析会话已更新" }
             page.values to page.nextAfter
         }
-        // 同一会话里的旧记录也可能变更，必须消费更新游标，不能只追加新编号。
-        val indexing = loading.copy(stage = "正在更新通信索引")
-        mutableProgress.value = indexing
-        var window: MonitorCommunicationWindow
-        do {
-            currentCoroutineContext().ensureActive()
-            window = reader.window(MonitorCommunicationQuery(), 0, 32)
-            mutableProgress.value = indexing.copy(indexed = window.count)
-        } while (window.pendingSync)
         val dropped = state.optLong("droppedPackets")
         val evicted = state.optLong("evictedPackets")
         val skipped = state.optLong("analysisCapacitySkips")
@@ -352,7 +341,8 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
         }
         mutableOverview.value = PcapOverview(session, state.getLong("revision"), points,
             state.optInt("disconnectionCount"), state.optLong("retainedCaptureBytes"),
-            state.optLong("nonHandshakeBytes"), state.optLong("retainedPackets"), window.count)
+            state.optLong("nonHandshakeBytes"), state.optLong("retainedPackets"),
+            state.optLong("visibleRecordCount").coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
     }
 
     suspend fun devices(session: Long, bssid: String) = pages { after ->

@@ -21,7 +21,9 @@ public:
 };
 class Statement {
 public:
-    using Cache = std::unordered_map<std::string, sqlite3_stmt *>;
+    struct Cache : std::unordered_map<std::string, sqlite3_stmt *> {
+        size_t limit = 64;
+    };
     Statement(sqlite3 *db, const std::string &sql, Cache *cache = nullptr);
     ~Statement();
     Statement(const Statement &) = delete;
@@ -55,6 +57,7 @@ public:
     void exec(const std::string &query);
     int64_t scalar(const std::string &query);
     int changed_rows() const { return sqlite3_changes(db_); }
+    int64_t last_id() const { return sqlite3_last_insert_rowid(db_); }
     void begin();
     void commit();
     void rollback();
@@ -68,12 +71,15 @@ public:
     bool record_refresh_pending();
     void refresh_record_batch();
     void use_session_credentials();
+    void begin_live() { live_ = true; }
+    bool live() const { return live_; }
+    void publish_groups(int64_t cutoff);
     void clear_credentials();
     Json state(const std::string &key);
     void state(const std::string &key, const Json &value, int64_t packet = 0);
     int64_t record(int64_t packet, const Json &metadata, Priority priority);
     void update_record(int64_t id, Json metadata);
-    Json record(int64_t id);
+    Json record(int64_t id, bool published_only = false);
     int64_t udp_record(const std::string &key);
     void touch_udp(const std::string &key, int64_t record, int64_t packet);
     void append(int64_t id, const std::string &channel, View value, int64_t packet);
@@ -94,6 +100,7 @@ private:
     sqlite3 *db_ = nullptr;
     Statement::Cache statements_;
     bool session_credentials_ = false;
+    bool live_ = false;
     uint64_t page_bytes_ = 4096;
     uint64_t memory_cap_, memory_budget_ = 0, journal_reserve_ = 0, max_pages_ = 0, maintenance_pages_ = 0;
     uint64_t resize_disk();

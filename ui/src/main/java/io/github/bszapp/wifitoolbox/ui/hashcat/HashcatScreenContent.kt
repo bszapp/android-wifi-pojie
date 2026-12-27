@@ -50,7 +50,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,7 +76,6 @@ import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatNetwork
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskSnapshot
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskState
 import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
-import io.github.bszapp.wifitoolbox.ui.component.WeakPasswordResult
 import io.github.bszapp.wifitoolbox.ui.dictionary.DictionaryResource
 import io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator
 import io.github.bszapp.wifitoolbox.ui.theme.LocalEnableBlur
@@ -463,7 +464,7 @@ private fun HashcatTaskRow(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
                         compactTaskCounts(task),
@@ -471,10 +472,11 @@ private fun HashcatTaskRow(
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         maxLines = 1,
                         softWrap = false,
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .padding(end = 8.dp),
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.weight(1f))
                     Text(
                         compactActiveState(task),
                         style = MiuixTheme.textStyles.footnote1,
@@ -485,6 +487,7 @@ private fun HashcatTaskRow(
                         },
                         maxLines = 1,
                         softWrap = false,
+                        textAlign = TextAlign.End,
                     )
                 }
                 LinearProgressIndicator(
@@ -607,38 +610,34 @@ private fun SheetBottomActions(
     kernels: HashcatKernelSnapshot?,
     actions: HashcatScreenActions,
 ) {
-    Row(
-        Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        TextButton(
-            text = if (page == HashcatSheetPage.DICTIONARIES) {
-                if (sheet.taskId == null) "上一步" else "返回"
-            } else {
-                "关闭"
-            },
-            onClick = { if (page == HashcatSheetPage.DICTIONARIES) actions.previous() else actions.dismiss() },
-            modifier = Modifier.weight(1f),
-            enabled = !sheet.busy,
-        )
-        when (page) {
-            HashcatSheetPage.PREPARATION -> if (kernels?.state != HashcatKernelState.COMPILING) {
-                TextButton(
-                    text = if (kernels?.state == HashcatKernelState.FAILED) "重试编译" else "编译内核",
-                    onClick = actions::compileKernels,
-                    enabled = connected && !sheet.busy,
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.textButtonColorsPrimary(),
-                )
-            }
-            HashcatSheetPage.INPUT -> TextButton(
-                text = "下一步",
-                onClick = actions::next,
-                enabled = !sheet.busy,
-                modifier = Modifier.weight(1f),
+    when (page) {
+        HashcatSheetPage.PREPARATION -> if (kernels?.state != HashcatKernelState.COMPILING) {
+            TextButton(
+                text = if (kernels?.state == HashcatKernelState.FAILED) "重试编译" else "编译内核",
+                onClick = actions::compileKernels,
+                enabled = connected && !sheet.busy,
+                modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.textButtonColorsPrimary(),
             )
-            HashcatSheetPage.DICTIONARIES -> TextButton(
+        }
+        HashcatSheetPage.INPUT -> TextButton(
+            text = "下一步",
+            onClick = actions::next,
+            enabled = !sheet.busy,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.textButtonColorsPrimary(),
+        )
+        HashcatSheetPage.DICTIONARIES -> Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            TextButton(
+                text = if (sheet.taskId == null) "上一步" else "返回",
+                onClick = actions::previous,
+                modifier = Modifier.weight(1f),
+                enabled = !sheet.busy,
+            )
+            TextButton(
                 text = when {
                     sheet.busy -> "合并中"
                     sheet.taskId == null -> "运行"
@@ -649,24 +648,24 @@ private fun SheetBottomActions(
                 modifier = Modifier.weight(1f),
                 colors = ButtonDefaults.textButtonColorsPrimary(),
             )
-            HashcatSheetPage.DETAIL -> tasks.firstOrNull { it.id == sheet.taskId }?.let { task ->
-                if (task.active || task.state == HashcatTaskState.PAUSED) {
-                    TextButton(
-                        text = pauseResumeLabel(task.state),
-                        onClick = { actions.toggleTask(task.id) },
-                        enabled = connected && !sheet.busy && task.state != HashcatTaskState.PAUSING,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.textButtonColorsPrimary(),
-                    )
-                } else {
-                    TextButton(
-                        text = if (task.state == HashcatTaskState.FAILED) "重试" else "重选字典",
-                        onClick = { actions.reselectDictionaries(task.id) },
-                        enabled = connected && !sheet.busy,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.textButtonColorsPrimary(),
-                    )
-                }
+        }
+        HashcatSheetPage.DETAIL -> tasks.firstOrNull { it.id == sheet.taskId }?.let { task ->
+            if (task.active || task.state == HashcatTaskState.PAUSED) {
+                TextButton(
+                    text = pauseResumeLabel(task.state),
+                    onClick = { actions.toggleTask(task.id) },
+                    enabled = connected && !sheet.busy && task.state != HashcatTaskState.PAUSING,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                )
+            } else {
+                TextButton(
+                    text = if (task.state == HashcatTaskState.FAILED) "重试" else "重选字典",
+                    onClick = { actions.reselectDictionaries(task.id) },
+                    enabled = connected && !sheet.busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                )
             }
         }
     }
@@ -699,7 +698,7 @@ private fun LazyListScope.itemsPreparation(kernels: HashcatKernelSnapshot?) {
                             ) {
                                 Text("正在编译", style = MiuixTheme.textStyles.headline2.copy(fontWeight = FontWeight.Medium))
                                 Text(
-                                    kernelStage(kernels),
+                                    compactKernelStage(kernels),
                                     style = MiuixTheme.textStyles.footnote1,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                     maxLines = 1,
@@ -861,7 +860,11 @@ private fun KernelStepRow(step: HashcatKernelStep, nowMillis: Long) {
                 Text(
                     detail,
                     style = MiuixTheme.textStyles.footnote1,
-                    color = MiuixTheme.colorScheme.primary,
+                    color = if (step.isRunning) {
+                        MiuixTheme.colorScheme.primary
+                    } else {
+                        MiuixTheme.colorScheme.onSurfaceVariantSummary
+                    },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1127,7 +1130,7 @@ private fun LazyListScope.itemsDetail(
                         )
                         if (task.stepTotal > 0) {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                MetaText(if (task.stepUnit == "PBKDF2") "当前批次" else "当前步骤")
+                                MetaText(if (task.stepUnit == "PBKDF2") "本批PBKDF2" else "当前步骤")
                                 Spacer(Modifier.weight(1f))
                                 MetaText("${task.stepCompleted}/${task.stepTotal}${if (task.stepUnit == "BYTES") "B" else ""}")
                             }
@@ -1170,14 +1173,20 @@ private fun LazyListScope.itemsDetail(
                 insideMargin = PaddingValues(start = 4.dp, top = 2.dp, bottom = 0.dp),
             )
         }
-        task.findings.forEach { finding ->
-            item(key = "${task.id}-${finding.dictionaryPosition}") {
-                WeakPasswordResult(
-                    key = "${task.id}:${finding.dictionaryPosition}",
-                    position = finding.dictionaryPosition,
-                    password = finding.password,
-                    resultMessage = "字典第${finding.dictionaryPosition}位",
-                )
+        item(key = "detail-findings-group") {
+            SheetPanel {
+                Column(Modifier.fillMaxWidth()) {
+                    task.findings.forEachIndexed { index, finding ->
+                        FindingRow(
+                            key = "${task.id}:${finding.dictionaryPosition}",
+                            position = finding.dictionaryPosition,
+                            password = finding.password,
+                        )
+                        if (index < task.findings.lastIndex) {
+                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        }
+                    }
+                }
             }
         }
     }
@@ -1209,9 +1218,39 @@ private fun LazyListScope.itemsDetail(
 }
 
 @Composable
+private fun FindingRow(key: String, position: Long, password: String) {
+    var visible by rememberSaveable(key, password) { mutableStateOf(false) }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = if (visible) password else "********",
+                style = MiuixTheme.textStyles.headline2.copy(fontWeight = FontWeight.Medium),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            MetaText("字典第${position}位")
+        }
+        HashcatPillButton(
+            text = if (visible) "隐藏" else "显示",
+            style = if (visible) PillStyle.NEUTRAL else PillStyle.PRIMARY,
+            enabled = true,
+            onClick = { visible = !visible },
+        )
+    }
+}
+
+@Composable
 private fun DetailRows(task: HashcatTaskSnapshot) {
     val rows = buildList {
-        add("任务状态" to stateLabel(task.state))
         if (task.total > 0) {
             add("进度" to "${task.completed}/${task.total}${if (task.progressUnit == "BYTES") "B" else ""}")
         }
@@ -1231,7 +1270,9 @@ private fun DetailRows(task: HashcatTaskSnapshot) {
             add("网络数量" to "${task.networks.size}个")
         }
         if (task.devices.isNotBlank()) add("计算设备" to task.devices)
-        if (task.candidates.isNotBlank()) add("当前批次" to task.candidates.replace("\n", " "))
+        if ((task.active || task.state == HashcatTaskState.PAUSED) && task.candidates.isNotBlank()) {
+            add("候选范围" to task.candidates.replace("\n", " "))
+        }
     }
     Column(Modifier.fillMaxWidth()) {
         rows.forEachIndexed { index, (label, value) ->
@@ -1479,8 +1520,13 @@ private fun formatStepElapsed(step: HashcatKernelStep, nowMillis: Long): String 
     return String.format(Locale.ROOT, "%.1f", seconds) + "秒"
 }
 
-private fun kernelStage(kernels: HashcatKernelSnapshot): String =
-    if (kernels.stage.isBlank()) "正在编译" else kernels.stage
+private fun compactKernelStage(kernels: HashcatKernelSnapshot): String {
+    val running = kernels.steps.firstOrNull { it.isRunning }
+    if (running != null) {
+        return running.detail?.takeIf { it.isNotBlank() } ?: running.label
+    }
+    return if (kernels.stage.isBlank()) "正在编译" else kernels.stage
+}
 
 private fun kernelStepCount(kernels: HashcatKernelSnapshot): String =
     if (kernels.steps.isEmpty()) "--" else "${kernels.completedSteps}/${kernels.totalSteps}"

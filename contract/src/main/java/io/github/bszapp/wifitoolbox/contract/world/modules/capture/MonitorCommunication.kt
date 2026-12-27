@@ -57,6 +57,7 @@ data class MonitorCommunicationRecord(
     val handshake: MonitorHandshakeRecord? = null,
     val messageCount: Long = 0,
     val firstUnixMillis: Long = timestampUnixMillis,
+    val peerAddress: String = "",
 ) : Parcelable
 
 /** 服务分配的记录 ID 范围；空范围使用 oldestAvailableId > latestId。 */
@@ -103,13 +104,26 @@ data class MonitorCommunicationDetailPage(
     val channel: MonitorCommunicationChannel = MonitorCommunicationChannel.DETAIL,
     val record: MonitorCommunicationRecord? = null,
     val startLine: Long = 1,
-    /** 由应用在写入整条原始通道时判断，不改变服务端传输格式。 */
+    /** 应用根据读取的原始字节判断显示方式。 */
     @IgnoredOnParcel val binary: Boolean = false,
+    /** 发生滚动淘汰后，通道中的原始偏移可能不再连续。 */
+    val trimmed: Boolean = false,
 ) : Parcelable
 
-/** App 本地镜像的查询参数与可见窗口；不通过 Binder 传送。 */
+/** 实时录制和本地文件使用相同的筛选条件及抓包时间顺序。 */
+@Parcelize
 data class MonitorCommunicationQuery(val accessPoint: String = "", val device: String = "", val keyword: String = "",
-    val protocols: Set<String> = emptySet(), val contentKinds: Set<String> = emptySet(), val statusGroups: Set<Int> = emptySet())
+    val protocols: Set<String> = emptySet(), val contentKinds: Set<String> = emptySet(), val statusGroups: Set<Int> = emptySet(),
+    val includeOptions: Boolean = false) : Parcelable
+
+@Parcelize
+data class MonitorCommunicationWindowPage(val range: MonitorCommunicationRange, val count: Int,
+    val records: List<MonitorCommunicationRecord>, val before: LongArray?) : Parcelable
+
+@Parcelize
+data class MonitorCommunicationOptionsPage(val pairs: List<String>, val protocols: List<String>,
+    val contentKinds: List<String>, val statusGroups: List<Int>, val next: Long) : Parcelable
+
 data class MonitorCommunicationWindow(val session: Long?, val count: Int, val rows: Map<Int, MonitorCommunicationRecord>,
     val viewed: Set<String> = emptySet(),
     val available: MonitorCommunicationAvailability = MonitorCommunicationAvailability(),

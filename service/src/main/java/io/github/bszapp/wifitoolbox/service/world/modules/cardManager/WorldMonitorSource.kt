@@ -86,6 +86,10 @@ internal class WorldMonitorSource(
         initialize()
         if (state().receiving == enabled) return
         request(JSONObject().put("action", "set_receiving").put("enabled", enabled))
+        // 写线程已退出，文件尾是完整记录边界。旧读者有自己的位置，新录制无需重扫积压。
+        if (!enabled) synchronized(lock) {
+            session?.let { it.boundary.set(it.pcap.length().coerceAtLeast(24L)) }
+        }
     }
 
     fun state(): State = synchronized(lock) { State(channels, channel, receiving) }
@@ -352,6 +356,7 @@ internal class WorldMonitorPcapTail(
             order = byteOrder
         }
         val header = ByteArray(16)
+        var skipped = 0
         while (end - position >= 16) {
             source.seek(position)
             source.readFully(header)
@@ -363,7 +368,11 @@ internal class WorldMonitorPcapTail(
             position = next
             var previous = boundary.get()
             while (next > previous && !boundary.compareAndSet(previous, next)) previous = boundary.get()
-            if (next <= joinedAt) continue
+            if (next <= joinedAt) {
+                // 多个观察者共享写入时，分批跳过订阅前的包，及时让出停录所需的读锁。
+                if (++skipped >= 512) return null
+                continue
+            }
             val payload = ByteArray(length)
             source.readFully(payload)
             if (order == ByteOrder.BIG_ENDIAN) {

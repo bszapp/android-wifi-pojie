@@ -105,6 +105,40 @@ void inspect_tls(Json &stream, Json &record, View data, const ProtocolContext &c
     if (stream.value("inspected", false)) stream.erase("probe");
     else stream["probe"] = Json::binary(std::move(probe));
 }
+// Follow TLS framing independently of the one-time protocol probe. A prefix split
+// over segments is claimed only after its five-byte header has been validated.
+int64_t claim_tls(Store &store, Json &stream, int64_t owner, int direction, int64_t end, View data) {
+    int64_t position = end-int64_t(data.size);
+    int64_t claimed = 0;
+    auto remaining = stream.value("tlsRemaining",size_t(0));
+    Bytes header = stream.contains("tlsHeader") ? get_binary(stream["tlsHeader"]) : Bytes();
+    while (data.size) {
+        if (!remaining) {
+            while (header.size()<5 && data.size) {
+                header.push_back(data[0]);
+                data = data.sub(1);
+                ++position;
+                while (!header.empty() && (header[0]<20 || header[0]>23 || (header.size()>1 && header[1]!=3) ||
+                       (header.size()>2 && header[2]>4) || (header.size()==5 && be16(View(header),3)>18432)))
+                    header.erase(header.begin());
+            }
+            if (header.size() < 5) break;
+            remaining = be16(View(header),3);
+            header.clear();
+            claim_stream_bytes(store,owner,direction,position-5,5);
+            claimed += 5;
+        }
+        const auto count = std::min(remaining,data.size);
+        claim_stream_bytes(store,owner,direction,position,int64_t(count));
+        claimed += int64_t(count);
+        position += int64_t(count);
+        remaining -= count;
+        data = data.sub(count);
+    }
+    if (remaining) stream["tlsRemaining"] = remaining; else stream.erase("tlsRemaining");
+    if (header.empty()) stream.erase("tlsHeader"); else stream["tlsHeader"] = Json::binary(std::move(header));
+    return claimed;
+}
 bool dhcp_datagram(uint16_t source, uint16_t destination, View payload) {
     // BOOTP and ordinary UDP can share these ports. Only DHCP carries the options cookie.
     return ((source == 67 && destination == 68) || (source == 68 && destination == 67)) &&
@@ -251,7 +285,8 @@ void Protocols::consume(const ProtocolContext &input, uint16_t type, View bytes)
         std::string key = "udp:" + c.bssid + "/" + c.device + "/" + local + "/" + remote;
         int64_t id = store_.udp_record(key);
         Json value = id ? store_.record(id) : Json::object();
-        if (value.empty()) { value = metadata(c, "udp", source, destination, "UDP", 0); value["transport"] = "udp"; id = store_.record(c.packet, value, Priority::other); }
+        if (value.empty()) { value = metadata(c, "udp", local, remote, "UDP", 0); value["transport"] = "udp"; id = store_.record(c.packet, value, Priority::other); }
+        const bool was_quic = value.value("kind", "") == "https";
         std::string counter = c.direction == 2 ? "downloadBytes" : "uploadBytes";
         value[counter] = value.value(counter, uint64_t(0)) + raw.size;
         store_.append(id, c.direction == 2 ? "rawDownload" : "rawUpload", raw, c.packet);
@@ -275,7 +310,7 @@ void Protocols::consume(const ProtocolContext &input, uint16_t type, View bytes)
             store_.append(id, "detail", View(text.data(), text.size()), c.packet);
         }
         value["grouped"] = value.value("kind", "") == "udp";
-        observe_message(store_, c, id, value, {segment.sub(0, 8 + raw.size), std::min<size_t>(8,segment.size)}, source, destination);
+        observe_message(store_, c, id, value, {segment.sub(0, 8 + raw.size), std::min<size_t>(8,segment.size), -1, 0, 0, 0, was_quic}, source, destination);
         store_.update_record(id, value);
         store_.touch_udp(key, id, c.packet); return;
     }
@@ -395,17 +430,36 @@ void Protocols::tcp(const ProtocolContext &c, const Tins::TCP &tcp, const std::s
         if (new_syn) state["syn"] = tcp.seq();
     }
     int64_t id = state.at("record");
+    const bool was_upper = record.value("streamContainer",false) || record.value("kind","") == "https";
     record.erase("grouped");
     state["lastSeen"] = c.timestamp;
     Json &stream = state[c.direction == 2 ? "download" : "upload"];
     uint32_t sequence = tcp.seq() + ((flags & 2) ? 1u : 0u);
     const uint32_t expected = stream.value("sequence", sequence);
-    const int64_t position = record.value(c.direction == 2 ? "downloadBytes" : "uploadBytes", int64_t(0)) +
-        int64_t(int32_t(sequence - expected));
+    const int64_t base = record.value(c.direction == 2 ? "downloadBytes" : "uploadBytes", int64_t(0));
+    const int64_t position = base + int64_t(int32_t(sequence - expected));
     Tins::TCPIP::DataTracker tracker(expected);
-    if (stream.contains("pending")) for (const auto &part : stream["pending"]) tracker.process_payload(part[0].get<uint32_t>(), get_binary(part[1]));
     View raw = payload(tcp);
-    tracker.process_payload(sequence, raw.copy());
+    const bool out_of_order = position > base && !raw.empty();
+    if (!out_of_order && !raw.empty()) tracker.process_payload(sequence, raw.copy());
+    // Pending segments already live in the packet timeline. Read them only when the
+    // next contiguous byte advances, including any partially overlapping segment.
+    if (!tracker.payload().empty() && stream.value("hasPending",false)) {
+        for (;;) {
+            auto next = store_.sql("SELECT p.position,substr(e.body,e.offset+1) FROM tcp_pending p "
+                                   "JOIN conversation_events e ON e.id=p.event WHERE p.owner=? AND p.direction=? "
+                                   "AND p.position<=? ORDER BY p.position LIMIT 1");
+            next.bind(1,id).bind(2,c.direction).bind(3,base+int64_t(tracker.payload().size()));
+            if (!next.step()) break;
+            auto at = next.integer(0);
+            tracker.process_payload(expected+uint32_t(at-base),next.blob(1));
+            store_.sql("DELETE FROM tcp_pending WHERE owner=? AND direction=? AND position=?")
+                .bind(1,id).bind(2,c.direction).bind(3,at).step();
+        }
+        auto remain = store_.sql("SELECT 1 FROM tcp_pending WHERE owner=? AND direction=? LIMIT 1");
+        remain.bind(1,id).bind(2,c.direction);
+        if (!remain.step()) stream.erase("hasPending");
+    }
     View contiguous(tracker.payload());
     if (!contiguous.empty()) {
         store_.append(id, c.direction == 2 ? "rawDownload" : "rawUpload", contiguous, c.packet);
@@ -427,25 +481,42 @@ void Protocols::tcp(const ProtocolContext &c, const Tins::TCP &tcp, const std::s
                 offset += 2 + length;
             }
             stream["dnsBuffer"] = Json::binary(View(buffer).sub(offset).copy());
-        } else if (!record.value("streamContainer", false)) inspect_tls(stream, record, contiguous, c, store_, id);
+        } else if (!record.value("streamContainer", false)) {
+            if (!stream.contains("tlsHeader") && !stream.contains("tlsRemaining") && stream.contains("probe") &&
+                stream["probe"].get_binary().size()<5) stream["tlsHeader"] = stream["probe"];
+            inspect_tls(stream, record, contiguous, c, store_, id);
+            if (record.value("kind","") == "https") {
+                const auto claimed = claim_tls(store_,stream,id,c.direction,record.at(counter),contiguous);
+                const auto field = c.direction == 2 ? "tlsDownloadBytes" : "tlsUploadBytes";
+                record[field] = record.value(field,int64_t(0)) + claimed;
+            } else stream.erase("tlsHeader");
+        }
     }
-    const bool fin_gap = (flags & 1) && (sequence + uint32_t(raw.size) != tracker.sequence_number() || !tracker.buffered_payload().empty());
+    const bool fin_gap = (flags & 1) && (sequence + uint32_t(raw.size) != tracker.sequence_number() || out_of_order || stream.value("hasPending",false));
     if (fin_gap) state["partial"] = true;
     http_.consume(state, stream, record, c, contiguous, flags & 1, (flags & 4) || fin_gap);
     if (flags & 4) http_.consume(state, state[c.direction == 2 ? "upload" : "download"], record, c, View(), false, true);
     if (flags & 1) stream["fin"] = true;
-    stream["sequence"] = tracker.sequence_number(); stream["pending"] = Json::array();
-    const uint64_t limit = std::min<uint64_t>(1024 * 1024, std::min(store_.memory_budget() / 8, store_.disk_limit() / 16));
-    if (tracker.total_buffered_bytes() <= limit && tracker.buffered_payload().size() <= 256) {
-        for (const auto &part : tracker.buffered_payload()) stream["pending"].push_back(Json::array({part.first, Json::binary(part.second)}));
-    } else { state["partial"] = true; stream["inspected"] = true; stream.erase("probe"); }
+    stream["sequence"] = tracker.sequence_number();
     if (flags & 4 || (state["upload"].value("fin", false) && state["download"].value("fin", false))) {
         state["ended"] = true;
-        record["complete"] = !state.value("partial", false) && state["upload"].value("pending", Json::array()).empty() && state["download"].value("pending", Json::array()).empty();
+        record["complete"] = !state.value("partial", false) && !out_of_order && !state["upload"].value("hasPending",false) && !state["download"].value("hasPending",false);
     }
     record["grouped"] = record.value("kind", "") == "tcp";
     const size_t header = std::min<size_t>(size_t(tcp.data_offset())*4, segment.size);
-    observe_message(store_, c, id, record, {segment.sub(0,header+raw.size), header, int(flags), tcp.seq(), tcp.ack_seq(), position}, source, destination);
+    auto event = observe_message(store_, c, id, record, {segment.sub(0,header+raw.size), header, int(flags), tcp.seq(), tcp.ack_seq(), position, was_upper}, source, destination);
+    if (out_of_order && event) {
+        store_.sql("INSERT INTO tcp_pending VALUES(?,?,?,?,?) ON CONFLICT(owner,direction,position) DO UPDATE "
+                   "SET event=excluded.event,bytes=excluded.bytes WHERE excluded.bytes>bytes")
+            .bind(1,id).bind(2,c.direction).bind(3,position).bind(4,event).bind(5,int64_t(raw.size)).step();
+        const auto limit = std::min<uint64_t>(1024 * 1024, std::min(store_.memory_budget() / 8, store_.disk_limit() / 16));
+        auto size = store_.sql("SELECT count(*),sum(bytes) FROM tcp_pending WHERE owner=? AND direction=?");
+        size.bind(1,id).bind(2,c.direction).step();
+        if (size.integer(0)>256 || uint64_t(size.integer(1))>limit) {
+            store_.sql("DELETE FROM tcp_pending WHERE owner=? AND direction=?").bind(1,id).bind(2,c.direction).step();
+            stream.erase("hasPending"); state["partial"] = true; stream["inspected"] = true; stream.erase("probe");
+        } else stream["hasPending"] = true;
+    }
     store_.update_record(id, record);
     store_.state(key, state, c.packet);
 }
