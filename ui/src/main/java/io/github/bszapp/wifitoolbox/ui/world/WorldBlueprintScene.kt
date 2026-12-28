@@ -75,6 +75,33 @@ internal fun WorldBeltCanvas(
             }
         }
     }
+    val extra by remember(editor, view) {
+        derivedStateOf {
+            editor.previewJunctions.mapNotNull { (cell, kind) -> kind?.let { BeltDevice(-1L, it, cell) } }
+        }
+    }
+    val devices by remember(editor, view) {
+        derivedStateOf {
+            (editor.devices + extra).filter { it.center.x + it.radiusX >= view.columns.first &&
+                it.center.x - it.radiusX <= view.columns.last && it.center.y + it.radiusY >= view.rows.first &&
+                it.center.y - it.radiusY <= view.rows.last }
+        }
+    }
+    val tracks by remember(editor, view) {
+        derivedStateOf {
+            editor.beltCells.filter { it.x in view.columns && it.y in view.rows }
+        }
+    }
+    val layers by remember(editor, view) {
+        derivedStateOf {
+            if (view.modelAlpha == 0f) emptyList() else view.layers(devices, tracks)
+        }
+    }
+    val ordered by remember(editor, view) {
+        derivedStateOf {
+            if (view.modelAlpha == 0f) devices else layers.mapNotNull { it.device }
+        }
+    }
     Canvas(
         Modifier.fillMaxSize().clipToBounds().beltInput(editor, enabled, view, shortcuts, numericKinds).semantics {
             contentDescription = "传送带画布，${editor.draft.devices.size}台设备，${editor.draft.belts.size}节传送带"
@@ -98,35 +125,45 @@ internal fun WorldBeltCanvas(
             canvas.saveLayer(view.viewport, Paint().also { it.alpha = alpha })
             try { draw() } finally { canvas.restore() }
         }
-        val extra = editor.previewJunctions.mapNotNull { (cell, kind) -> kind?.let { BeltDevice(-1L, it, cell) } }
-        val devices = (editor.devices + extra).filter { it.center.x + it.radiusX >= view.columns.first &&
-            it.center.x - it.radiusX <= view.columns.last && it.center.y + it.radiusY >= view.rows.first &&
-            it.center.y - it.radiusY <= view.rows.last }
-        val ordered = if (models != null) devices.sortedBy { view.anchor(it.center, 0f).y } else devices
-        val tracks = editor.beltCells.filter { it.x in view.columns && it.y in view.rows }
-        val sortedTracks = if (models == null) tracks else tracks.sortedBy { view.anchor(it, 0f).y }
-        var cursor = 0
-        fun tracksBehind(depth: Float) {
-            if (models == null) return
-            while (cursor < sortedTracks.size) {
-                val tile = sortedTracks[cursor]
-                if (view.anchor(tile, 0f).y > depth) return
-                val state = if (tile in editor.previewBeltCells) Signal.Idle else signals.byCell[tile] ?: Signal.Idle
-                models.belt(tile, editor.beltTypeAt(tile).rotated(view.basisTurns), state)
-                cursor++
+        fun highlight(tile: BeltCell) = with(view) {
+            val at = position(tile)
+            val moving = tile in editor.previewBeltCells
+            if (tile in editor.selectedRoute) {
+                val box = square(at, cell)
+                drawRect(p.accent, box.topLeft, box.size, alpha = .24f)
+            }
+            if (moving || tile in editor.selectedBelts || editor.selected?.cell == tile) {
+                mark(square(at, cell), editor.beltPreviewInvalid(tile), moving)
+            }
+            if (tile == editor.selected?.cell && !moving) {
+                drawCircle(p.paper, cell * .22f, at, style = Stroke(focusWidth * 2.4f))
+                drawCircle(p.accent, cell * .22f, at, style = Stroke(focusWidth * 1.35f))
             }
         }
         fun drawModels() {
             if (models == null) return
             for (device in ordered) {
                 if (editor.mouse && device !in extra && device.id < 0 && editor.hoverCell == null) continue
-                tracksBehind(view.anchor(device.center, 0f).y)
+                models.shadow(device)
+            }
+            for (item in layers) {
+                val device = item.device
+                if (device == null) {
+                    val tile = item.tile
+                    val state = if (tile in editor.previewBeltCells) Signal.Idle else signals.byCell[tile] ?: Signal.Idle
+                    models.belt(tile, editor.beltTypeAt(tile).rotated(view.basisTurns), state)
+                    if (tile in editor.selectedRoute || tile in editor.selectedBelts ||
+                        tile in editor.previewBeltCells || tile == editor.selected?.cell) {
+                        with(view) { plane(railHeight) { highlight(tile) } }
+                    }
+                    continue
+                }
+                if (editor.mouse && device !in extra && device.id < 0 && editor.hoverCell == null) continue
                 val record = presentations[device.id]
                 val hints = editor.selected?.device?.id == device.id || device.id in editor.selection ||
                     editor.preview?.id == device.id || device.id in previewIds || editor.wiring
                 models.module(device, record?.second, (record?.first?.name ?: device.name).takeIf { showDeviceNames }, hints)
             }
-            tracksBehind(Float.POSITIVE_INFINITY)
             models.labels()
         }
         layer(view.modelAlpha) { drawModels() }
@@ -137,23 +174,7 @@ internal fun WorldBeltCanvas(
                     for (tile in visible) {
                         val signal = if (tile in editor.previewBeltCells) Signal.Idle else signals.byCell[tile] ?: Signal.Idle
                         drawTrack(position(tile), cell, editor.beltTypeAt(tile).rotated(basisTurns), signal, p)
-                    }
-                }
-            }
-            plane(railHeight) {
-                for (tile in visible) {
-                    val at = position(tile)
-                    val moving = tile in editor.previewBeltCells
-                    if (tile in editor.selectedRoute) {
-                        val box = square(at, cell)
-                        drawRect(p.accent, box.topLeft, box.size, alpha = .24f)
-                    }
-                    if (moving || tile in editor.selectedBelts || editor.selected?.cell == tile) {
-                        mark(square(at, cell), editor.beltPreviewInvalid(tile), moving)
-                    }
-                    if (tile == editor.selected?.cell && !moving) {
-                        drawCircle(p.paper, cell * .22f, at, style = Stroke(focusWidth * 2.4f))
-                        drawCircle(p.accent, cell * .22f, at, style = Stroke(focusWidth * 1.35f))
+                        highlight(tile)
                     }
                 }
             }
@@ -262,4 +283,60 @@ private fun DrawScope.drawStatusBadge(at: Offset, status: ModuleStatus, p: Plann
         ModuleStatus.IDLE -> { bar(-.21f, -.33f, -.21f, .33f); bar(.21f, -.33f, .21f, .33f) }
         else -> Unit
     }
+}
+
+private class SceneItem(val tile: BeltCell, val device: BeltDevice?, val floor: Rect, val screen: Rect) {
+    val behind = mutableListOf<SceneItem>()
+    var visited = false
+}
+
+// 屏幕上相交的物件才需要决定顺序。沿分隔两块占地的边判断相机在哪一侧，
+// 避免大设备的中心比带格更远，但近侧外壳应挡住带格时发生顺序颠倒。
+private fun PlannerScene3D.layers(devices: List<BeltDevice>, tracks: Collection<BeltCell>): List<SceneItem> {
+    val items = ArrayList<SceneItem>(devices.size + tracks.size)
+    fun add(tile: BeltCell, device: BeltDevice?) {
+        val floor = if (device != null) bounds(device) else square(position(tile), cell)
+        val z = device?.deck ?: railHeight + .048f
+        val corners = listOf(floor.topLeft, floor.topRight, floor.bottomLeft, floor.bottomRight)
+        val points = corners.map { vertex(it, 0f) } + corners.map { vertex(it, z) }
+        val screen = Rect(points.minOf { it.x }, points.minOf { it.y }, points.maxOf { it.x }, points.maxOf { it.y })
+        if (screen.overlaps(viewport)) items.add(SceneItem(tile,device,floor,screen))
+    }
+    devices.forEach { add(it.center, it) }
+    tracks.forEach { add(it, null) }
+    items.sortBy { it.screen.top }
+    val x = Offset(1f,0f)
+    val y = Offset(0f,1f)
+    fun nearer(a: Rect, b: Rect): Boolean {
+        val dx = when {
+            a.left >= b.right - .01f -> facing(a.centerLeft, x)
+            b.left >= a.right - .01f -> facing(a.centerRight, -x)
+            else -> Float.POSITIVE_INFINITY
+        }
+        val dy = when {
+            a.top >= b.bottom - .01f -> facing(a.topCenter, y)
+            b.top >= a.bottom - .01f -> facing(a.bottomCenter, -y)
+            else -> Float.POSITIVE_INFINITY
+        }
+        return min(dx,dy) > 0f && (dx.isFinite() || dy.isFinite())
+    }
+    for (i in items.indices) {
+        val a = items[i]
+        for (j in i+1 until items.size) {
+            val b = items[j]
+            if (b.screen.top >= a.screen.bottom) break
+            if (!a.screen.overlaps(b.screen)) continue
+            if (nearer(a.floor,b.floor)) a.behind.add(b)
+            else if (nearer(b.floor,a.floor)) b.behind.add(a)
+        }
+    }
+    val ordered = ArrayList<SceneItem>(items.size)
+    fun place(item: SceneItem) {
+        if (item.visited) return
+        item.visited = true
+        for (other in item.behind) place(other)
+        ordered.add(item)
+    }
+    items.forEach(::place)
+    return ordered
 }

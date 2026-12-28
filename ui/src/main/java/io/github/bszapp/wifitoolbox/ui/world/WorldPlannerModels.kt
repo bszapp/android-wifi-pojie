@@ -147,60 +147,53 @@ internal class PlannerModels(
         }
     }
 
-    /** 每个采样点使用与切线垂直的圆截面。先画背壁，再画流芯，最后封上透光前壁和金属箍。 */
-    private fun pipe(points: List<Offset>, height: Float, r: Float, state: Signal, collars: Boolean = false,
-        rise: (Float) -> Float = { 0f }) {
+    /** 机内管线的背壁遮住更远的零件，流芯保留状态色，前壁只叠加朝向相机的高光。 */
+    private fun pipe(points: List<Offset>, height: Float, r: Float, state: Signal) {
         val last = points.lastIndex
-        val z = FloatArray(points.size) { height + rise(it.toFloat() / last) }
-        val normals = points.indices.map { i -> (points[min(i + 1, last)] - points[max(i - 1, 0)]).unit().turn(1) }
-        val n = if (close) 20 else if (detail) 14 else 8
-        fun section(i: Int, radius: Float, center: Offset = points[i]): List<Offset> = List(n) { side ->
-            val theta = tau * side / n
-            screen(center + normals[i] * (cos(theta) * radius), z[i] + sin(theta) * radius)
-        }
-        val shape = points.indices.map { section(it, r) }
-        val tint = p.color(state)
-        val shadow = contour(points.map { screen(it, .01f) }, false)
-        drawPath(shadow, shade, alpha = .19f, style = Stroke(thick(r * 2.25f)))
-        val shell = Path()
-        fun skin(a: List<Offset>, b: List<Offset>, isGlass: Boolean, front: Boolean) {
-            for (j in 0 until n) {
-                val k = (j + 1) % n
-                val along = b[j] - a[j]
-                val across = a[k] - a[j]
-                val near = along.x * across.y - along.y * across.x < 0f
-                if (front != near) continue
-                val phase = (j + .5f) * tau / n
-                val lit = (.45f + .42f * sin(phase) - .24f * cos(phase)).coerceIn(.02f, .98f)
-                val surface = if (!isGlass) lerp(graphite, light, lit * lit) else if (front) {
-                    lerp(glass, light, lit).copy(alpha = .08f + .12f * lit + if (lit > .9f) .24f else 0f)
-                } else lerp(p.board, steel, .11f + .65f * lit)
-                shell.reset()
-                shell.moveTo(a[j].x, a[j].y)
-                shell.lineTo(b[j].x, b[j].y)
-                shell.lineTo(b[k].x, b[k].y)
-                shell.lineTo(a[k].x, a[k].y)
-                shell.close()
-                drawPath(shell, surface)
+        val n = if (close) 16 else if (detail) 12 else 8
+        val sections = points.indices.map { i ->
+            val normal = (points[min(i + 1, last)] - points[max(i - 1, 0)]).unit().turn(1)
+            List(n) { side ->
+                val theta = tau * side / n
+                vertex(points[i] + normal * (cos(theta) * r), height + sin(theta) * r)
             }
         }
-        for (i in 0 until last) skin(shape[i], shape[i + 1], true, false)
-        val core = points.indices.map { screen(points[it], z[it]) }
-        drawPath(contour(core, false), p.paper, alpha = .84f, style = Stroke(thick(r * 1.27f), join = StrokeJoin.Round))
-        luminous(core, tint, r * when (state) { Signal.Idle -> .30f; Signal.Flow -> .66f; Signal.Supplied -> .93f }, state == Signal.Idle)
-        for (i in 0 until last) skin(shape[i], shape[i + 1], true, true)
-        for (sign in listOf(-1f, 1f)) {
-            val edge = points.indices.map { screen(points[it] + normals[it] * (r * .85f * sign), z[it] + .48f * r) }
-            drawPath(contour(edge, false), if (sign > 0f) light else steel, alpha = .73f, style = Stroke(thick(.019f)))
+        val limit = depth.count
+        fun skin(front: Boolean) {
+            for (i in 0 until last) {
+                val a = sections[i]
+                val b = sections[i+1]
+                for (j in 0 until n) {
+                    val k = (j+1) % n
+                    val along = b[j].at - a[j].at
+                    val across = a[k].at - a[j].at
+                    if (((along cross across) < 0f) != front) continue
+                    val phase = (j + .5f) * tau / n
+                    val lit = (.45f + .42f * sin(phase) - .24f * cos(phase)).coerceIn(.02f, .98f)
+                    val surface = if (front) {
+                        lerp(glass, light, lit).copy(alpha = .08f + .12f * lit + if (lit > .9f) .24f else 0f)
+                    } else lerp(p.board, steel, .11f + .65f * lit)
+                    val wall = listOf(a[j],b[j],b[k],a[k])
+                    depth.paint(wall, opaque = !front, limit = limit) {
+                        val path = contour(wall.map { it.at })
+                        drawPath(path, surface)
+                        if (!front) drawPath(path, surface, style = Stroke(.58f))
+                    }
+                }
+            }
         }
-        if (collars) for (i in listOf(0, last)) {
-            val step = normals[i].turn(if (i == 0) 3 else 1) * (r * .31f)
-            val ring = section(i, r * 1.17f)
-            val lip = section(i, r * 1.17f, points[i] + step)
-            skin(ring, lip, false, true)
-            drawPath(contour(lip), graphite, alpha = .72f, style = Stroke(thick(.013f)))
-            if (detail) drawPath(contour(ring), light, alpha = .65f, style = Stroke(thick(.012f)))
+        skin(false)
+        val core = points.map { vertex(it,height) }
+        depth.paint(core, padding = thick(r), limit = limit) {
+            val path = core.map { it.at }
+            drawPath(contour(path,false), p.paper, alpha = .84f, style = Stroke(thick(r * 1.27f), join = StrokeJoin.Round))
+            luminous(path,p.color(state),r * when (state) {
+                Signal.Idle -> .30f
+                Signal.Flow -> .66f
+                Signal.Supplied -> .93f
+            }, state == Signal.Idle)
         }
+        skin(true)
     }
 
     // 与俯视轨道同宽。每个截面独立确定法线，弯道两端与相邻直带严格相切。
@@ -213,19 +206,38 @@ internal class PlannerModels(
         val sides = List(n + 1) { normal(it.toFloat() / n) }
         fun edge(side: Float, height: Float) = List(n + 1) { i -> screen(path[i] + sides[i] * side, railHeight + height) }
         fun strip(a: List<Offset>, b: List<Offset>, tint: Color) {
-            drawPath(contour(a + b.asReversed()), tint)
+            val shape = contour(a + b.asReversed())
+            drawPath(shape, tint)
+            // 相邻带格共边，覆盖抗锯齿留下的半像素缝隙。
+            drawLine(tint,a.first(),b.first(),.86f)
+            drawLine(tint,a.last(),b.last(),.86f)
         }
         fun outline(a: List<Offset>, tint: Color, width: Float) {
             drawPath(contour(a, false), tint, style = Stroke(thick(width), join = StrokeJoin.Round))
         }
         val bottom = edge(-.33f, -.15f)
         val front = edge(.33f, -.15f)
-        strip(bottom, front, shade)
+        // 弯道内外侧的法线随弧长改变，逐段挑出朝向相机的壁面。
+        fun wall(a: List<Offset>, b: List<Offset>, width: Float, sign: Float, tint: Color) {
+            for (i in 0 until n) {
+                val norm = (sides[i] + sides[i+1]).unit()
+                val mid = (path[i] + path[i+1]) * .5f + norm * width
+                if (scene.facing(origin + mid * u, norm * sign) <= 0f) continue
+                val shape = contour(listOf(a[i], a[i+1], b[i+1], b[i]))
+                drawPath(shape, tint)
+                drawPath(shape, tint, style = Stroke(.55f))
+            }
+        }
         val surfaceA = edge(-.33f, 0f)
         val surfaceB = edge(.33f, 0f)
-        strip(bottom, surfaceA, graphite)
-        strip(front, surfaceB, graphite)
-        for (i in listOf(0,n)) drawPath(contour(listOf(bottom[i],front[i],surfaceB[i],surfaceA[i])), steel)
+        wall(bottom, surfaceA, -.33f, -1f, graphite)
+        wall(front, surfaceB, .33f, 1f, graphite)
+        for (i in listOf(0,n)) {
+            val direction = (path[i] - path[if (i == 0) 1 else n-1]).unit()
+            if (scene.facing(origin + path[i] * u, direction) > 0f) {
+                drawPath(contour(listOf(bottom[i],front[i],surfaceB[i],surfaceA[i])), steel)
+            }
+        }
         strip(surfaceA, surfaceB, lerp(p.paper, p.ink, .175f))
         for (i in 0 until slats) {
             val t = (i + .5f) / slats
@@ -251,45 +263,54 @@ internal class PlannerModels(
         for (sign in listOf(-1f, 1f)) {
             val outer = edge(.33f * sign, .048f)
             val inner = edge(.263f * sign, .048f)
-            strip(edge(.263f * sign, 0f), inner, graphite)
-            strip(edge(.33f * sign, 0f), outer, steel)
+            wall(edge(.263f * sign, 0f), inner, .263f * sign, -sign, graphite)
+            wall(edge(.33f * sign, 0f), outer, .33f * sign, sign, steel)
             strip(inner, outer, ceramic)
             outline(outer, inkEdge, .018f)
             outline(inner, p.muted, .012f)
         }
     }
 
-    // 桥坡可能在屏幕中折返。沿视线由远及近铺板，背向的板底遮住后面的色带。
+    // 桥坡在投影中可能折返，桥面、桥底和两侧护轨分别参与深度裁剪。
     private fun overpass(axis: Offset, state: Signal) {
         val side = axis.turn(1)
         val sections = 18
-        fun point(i: Int, width: Float, height: Float): Offset {
+        fun point(i: Int, width: Float, height: Float): PlannerVertex {
             val t = i.toFloat() / sections
-            val f = (min(t, 1f-t) / .37f).coerceIn(0f,1f)
+            val f = (min(t, 1f-t) / .355f).coerceIn(0f,1f)
             val h = .51f * f*f*(3f-2f*f)
-            return screen(axis * (t - .5f) + side * width, railHeight + h + height)
+            return vertex(axis * (t - .5f) + side * width, railHeight + h + height)
         }
-        val order = if (scene.depth(axis) >= 0f) 0 until sections else sections-1 downTo 0
-        for (i in order) {
-            fun panel(left: Float, right: Float, a: Float, b: Float, tint: Color) {
-                val path = contour(listOf(point(i,left,a), point(i+1,left,a), point(i+1,right,b), point(i,right,b)))
-                drawPath(path,tint)
-                drawPath(path,tint,style = Stroke(.7f))
+        for (i in 0 until sections) {
+            fun board(left: Float, right: Float, a: Float, b: Float, tint: Color) {
+                panel(listOf(point(i,left,a), point(i+1,left,a), point(i+1,right,b), point(i,right,b)),tint,.68f)
             }
-            val x = point(i+1,0f,0f) - point(i,0f,0f)
-            val y = point(i,.33f,0f) - point(i,-.33f,0f)
-            val facing = x.x*y.y > x.y*y.x
-            panel(-.33f,.33f,-.145f,-.145f,graphite)
-            for (sign in listOf(-1f,1f)) panel(.33f*sign,.33f*sign,-.145f,.044f,steel)
-            if (!facing) continue
-            panel(-.32f,.32f,0f,0f,steel)
-            if (i%3 == 1) drawLine(inkEdge,point(i,-.28f,.008f),point(i,.28f,.008f),thick(.027f))
-            panel(-.118f,.118f,.016f,.016f,p.paper)
-            val width = when(state) { Signal.Idle -> .039f; Signal.Flow -> .061f; Signal.Supplied -> .091f }
-            if (state != Signal.Idle || i%4 < 2) panel(-width,width,.018f,.018f,p.color(state))
+            val x = point(i+1,0f,0f).at - point(i,0f,0f).at
+            val y = point(i,.33f,0f).at - point(i,-.33f,0f).at
+            if ((x cross y) <= 0f) {
+                board(-.33f,.33f,-.145f,-.145f,graphite)
+            } else {
+                board(-.33f,.33f,0f,0f,steel)
+                if (i%3 == 1) stroke(point(i,-.28f,.008f),point(i,.28f,.008f),inkEdge,.027f)
+                board(-.118f,.118f,.016f,.016f,p.paper)
+                val width = when(state) { Signal.Idle -> .039f; Signal.Flow -> .061f; Signal.Supplied -> .091f }
+                if (state != Signal.Idle || i%4 < 2) board(-width,width,.018f,.018f,p.color(state))
+                for (sign in listOf(-1f,1f)) board(.263f*sign,.33f*sign,.044f,.044f,ceramic)
+            }
             for (sign in listOf(-1f,1f)) {
-                panel(.263f*sign,.33f*sign,.044f,.044f,ceramic)
-                drawLine(inkEdge,point(i,.33f*sign,.044f),point(i+1,.33f*sign,.044f),thick(.018f), StrokeCap.Round)
+                val normal = side * sign
+                if (scene.facing(origin + normal * (.33f * u), normal) > 0f) {
+                    board(.33f*sign,.33f*sign,-.145f,.044f,steel)
+                } else {
+                    board(.263f*sign,.263f*sign,0f,.044f,graphite)
+                }
+                stroke(point(i,.33f*sign,.044f),point(i+1,.33f*sign,.044f),inkEdge,.018f)
+            }
+        }
+        for (i in listOf(0, sections)) {
+            val normal = if (i == 0) -axis else axis
+            if (scene.facing(origin + normal * (.5f*u), normal) > 0f) {
+                panel(listOf(point(i,-.33f,-.145f),point(i,.33f,-.145f),point(i,.33f,0f),point(i,-.33f,0f)),steel)
             }
         }
     }
@@ -336,13 +357,19 @@ internal class PlannerModels(
             val vertical = ports.first { it.outward.y != 0 }
             val x = normal(horizontal)
             val y = normal(vertical)
-            straight(y * -.5f, y * .5f, signals[vertical.port])
-            for (dir in listOf(-1, 1)) {
-                for (side in listOf(-1, 1)) {
-                    val foot = x * (dir * .357f) + y * (side * .26f)
-                    solid(plate(foot, .13f, .14f), 0f, .385f, steel)
+            fun supports(near: Boolean) {
+                for (dir in listOf(-1, 1)) {
+                    val normal = x * dir.toFloat()
+                    if ((scene.facing(origin + normal * (.33f * u), normal) > 0f) != near) continue
+                    for (side in listOf(-1, 1)) {
+                        val foot = normal * .39f + y * (side * .26f)
+                        solid(plate(foot, .094f, .094f, .014f), 0f, .24f, steel)
+                    }
                 }
             }
+            supports(false)
+            straight(y * -.5f, y * .5f, signals[vertical.port])
+            supports(true)
             overpass(x, signals[horizontal.port])
             return
         }
@@ -353,7 +380,11 @@ internal class PlannerModels(
         disc(center, body + .022f, .12f, .18f, steel, 8)
         for (socket in ports) {
             val n = normal(socket)
-            line(n * .46f, n * .26f, railHeight, p.color(signals[socket.port]), .154f)
+            val side = n.turn(1) * .077f
+            val inner = n * .26f
+            val outer = n * .446f
+            panel(listOf(inner - side,outer - side,outer + side,inner + side).map { vertex(it,railHeight) },
+                p.color(signals[socket.port]))
         }
         disc(center, body, .14f, .33f, graphite)
         disc(center, body + .012f, .33f, .49f, ceramic, 12)
@@ -402,8 +433,8 @@ internal class PlannerModels(
             val state = signals[socket.port]
             val elbow = tile - dir * .12f
             val mid = dir * .74f
-            val paths = listOf(end - dir * .075f, elbow, mid, dir * .23f)
-            pipe(paths, .31f, .128f, state)
+            val paths = listOf(end - dir * .075f, elbow, mid, dir * .496f)
+            pipe(paths, .326f, .115f, state)
         }
         for (sign in listOf(-1f, 1f)) {
             val at = n * (sign * .78f)
@@ -420,7 +451,7 @@ internal class PlannerModels(
         line(-axis, axis, .704f, graphite, .125f)
         line(-axis, axis, .76f, ceramic, .107f)
         for (i in 0..3) {
-            val at = radial(tau * (i + .5f) / 4, 1.52f)
+            val at = n * (if (i < 2) .53f else -.53f) + tangent * (if (i % 2 == 0) 1.09f else -1.09f)
             disc(at, .088f, .21f, .295f, steel, 6)
             disc(at, .044f, .295f, .298f, graphite, 6)
         }
@@ -444,7 +475,7 @@ internal class PlannerModels(
                     start + axis * .09f + tangent * .39f, start + tangent * .39f)
                 solid(ring, .391f, .68f, if (n == 0) tint else copper)
             }
-            pipe(listOf(axis * 2.3f, axis * 1.53f), .55f, .13f, if (running) Signal.Flow else Signal.Idle)
+            pipe(listOf(axis * 2.318f, axis * 1.935f), .55f, .13f, if (running) Signal.Flow else Signal.Idle)
             disc(radial(a + tau / 16, 2.92f), .132f, .42f, .49f, steel, 6)
         }
         disc(hub, 1.99f, .415f, .58f, steel)
@@ -487,11 +518,12 @@ internal class PlannerModels(
         val grip = Offset(x, y)
         val wire = List(16) { i ->
             val t = i / 15f
-            screen(Offset(x - .28f - (x + .74f) * t - .31f * sin(t * PI.toFloat()), y + .91f * t * t),
+            vertex(Offset(x - .28f - (x + .74f) * t - .31f * sin(t * PI.toFloat()), y + .91f * t * t),
                 .86f - .49f * t * t)
         }
-        drawPath(contour(wire, false), inkEdge, style = Stroke(thick(.17f), cap = StrokeCap.Round))
-        drawPath(contour(wire, false), steel, style = Stroke(thick(.105f), cap = StrokeCap.Round))
+        for ((tint,width) in listOf(inkEdge to .17f, steel to .105f)) {
+            for (i in 1..wire.lastIndex) stroke(wire[i-1],wire[i],tint,width)
+        }
         for (sign in listOf(-1f, 1f)) {
             val left = grip.x + .30f
             val right = min(socket.x - .355f, left + .345f)
@@ -510,15 +542,17 @@ internal class PlannerModels(
         val foot = Offset(0f,-.04f)
         disc(foot,.69f,.28f,.46f,graphite,12)
         disc(foot,.59f,.46f,.62f,ceramic,12)
-        disc(foot,.29f,.62f,1.05f,steel,8)
         val axis = radial(.38f + .71f * sin(phase),1f)
+        val joint = foot - axis * .184f
+        solid(ring(foot,.285f,8),.62f,.88f,steel,ring(joint,.16f,8))
+        disc(joint,.129f,.88f,1.105f,graphite,8)
         val side = axis.turn(1)
         val tilt = .84f
         fun point(angle: Float, r: Float, h: Float): PlannerVertex {
             val x = cos(angle) * r
             val y = sin(angle) * r
             return vertex(foot + axis * (x * cos(tilt) + h * sin(tilt)) + side * y,
-                1.12f - x * sin(tilt) + h * cos(tilt))
+                1.165f - x * sin(tilt) + h * cos(tilt))
         }
         val count = if (close) 32 else if (detail) 24 else 12
         val bands = if (detail) 5 else 3
@@ -581,10 +615,12 @@ internal class PlannerModels(
         val front = scene.facing(origin + (target - normal * .09f) * u, -normal) > 0f
         val side = normal.turn(1)
         fun targetStand() {
-            solid(plate(target, .55f, .81f),.28f,.47f,steel)
-            solid(plate(target, .19f,.20f),.47f,z,graphite)
-            fun shield(scale: Float, delta: Float) = listOf(-.64f to .55f, 0f to .77f, .64f to .55f, .57f to -.16f,
-                .38f to -.48f, 0f to -.76f, -.38f to -.48f, -.57f to -.16f).map { (x,h) ->
+            val pillar = target + normal * .207f
+            disc(pillar,.246f,.28f,.34f,steel,10)
+            disc(pillar,.081f,.34f,z,graphite,8)
+            disc(target + normal * .179f,.093f,z - .14f,z + .036f,steel,8)
+            fun shield(scale: Float, delta: Float) = listOf(-.64f to .55f, 0f to .715f, .64f to .55f, .57f to -.16f,
+                .38f to -.48f, 0f to -.69f, -.38f to -.48f, -.57f to -.16f).map { (x,h) ->
                 vertex(target + side * (x * scale) + normal * delta,z + h * scale)
             }
             val back = shield(1f,.09f)
@@ -793,6 +829,15 @@ internal class PlannerModels(
         }
     }
 
+    fun shadow(device: BeltDevice) {
+        origin = scene.position(device.center)
+        val rect = scene.bounds(device)
+        val base = plate(Offset.Zero,rect.width/u - .08f,rect.height/u - .08f,if (device.singleCell) .095f else .18f)
+        val shadow = contour(base.map { screen(it + Offset(.04f,.14f), 0f) })
+        drawPath(shadow, shade, alpha = .13f)
+        drawPath(shadow, shade, alpha = .068f, style = Stroke(thick(.13f)))
+    }
+
     fun module(device: BeltDevice, status: ModuleStatus?, name: String?, hints: Boolean) {
         depth.clear()
         origin = scene.position(device.center)
@@ -806,9 +851,6 @@ internal class PlannerModels(
         val w = rect.width / u
         val h = rect.height / u
         val base = plate(Offset.Zero, w - .08f, h - .08f, if (device.singleCell) .095f else .18f)
-        val shadow = contour(base.map { screen(it, 0f) + Offset(.04f, .14f) * u })
-        drawPath(shadow, shade, alpha = .13f)
-        drawPath(shadow, shade, alpha = .068f, style = Stroke(thick(.13f)))
         if (device.kind == LogisticsBridgeModule.kind) return smallDevice(device, phase)
         enclosure(device,w,h,back = true)
         if (device.singleCell || device.kind == ControlValveModule.kind) {

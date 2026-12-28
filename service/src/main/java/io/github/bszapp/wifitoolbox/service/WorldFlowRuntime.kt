@@ -109,6 +109,13 @@ internal class WorldFlowRuntime(
     private val propagation = mutableMapOf<WorldPort, Map<Long, Observation>>()
     private val valves = mutableMapOf<Long, Valve>()
 
+    // 世界队列与界面可能连续读取同一轮数据。在世界锁内失效，已发布的列表只读。
+    private var cachedPotentials: List<WorldPotentialView>? = null
+    private fun invalidateFlows() {
+        cachedPotentials = null
+        requestTick()
+    }
+
     private inner class Publication(
         val port: WorldPort,
         override val type: FlowType,
@@ -134,6 +141,7 @@ internal class WorldFlowRuntime(
         fun deliver(ids: Set<String>) {
             if (summary.value == ids) return
             for (id in ids) demandIds[id] = true
+            cachedPotentials = null
             summary.value = java.util.Collections.unmodifiableSet(ids)
             if (port.moduleId !in valves) modules.getValue(port.moduleId).changed()
         }
@@ -153,7 +161,7 @@ internal class WorldFlowRuntime(
                     }
                 }
                 supplies[demandId] = Supply.Direct(value, job)
-                requestTick()
+                invalidateFlows()
             }
         }
 
@@ -161,7 +169,7 @@ internal class WorldFlowRuntime(
             synchronized(lock) {
                 val previous = supplies.remove(demandId) ?: return
                 (previous as? Supply.Direct)?.notifications?.cancel()
-                requestTick()
+                invalidateFlows()
             }
         }
 
@@ -176,7 +184,7 @@ internal class WorldFlowRuntime(
                 onNotificationFailure = null
                 supplies.keys.toList().forEach(::withdraw)
                 references.values.forEach { it.remove(id) }
-                requestTick()
+                invalidateFlows()
                 demandIds.clear()
                 summary.value = emptySet()
             }
@@ -193,7 +201,7 @@ internal class WorldFlowRuntime(
         val publication = Publication(port, type, name, copiedFrom)
         flows[publication.id] = publication
         references.getOrPut(port) { mutableMapOf() }[publication.id] = contributors
-        requestTick()
+        invalidateFlows()
         return publication
     }
 
@@ -292,6 +300,7 @@ internal class WorldFlowRuntime(
 
     /** 仅在补丁提交时同步阀。保留下来的阀继续持有复制流、需求配对和最近交付的观察。 */
     fun syncValves(topology: WorldTopology) = synchronized(lock) {
+        cachedPotentials = null
         for (id in valves.keys - topology.valves.keys) {
             val valve = valves.remove(id)!!
             inputs.remove(valve.input.port)
@@ -310,6 +319,7 @@ internal class WorldFlowRuntime(
 
     fun removeModule(id: Long) = synchronized(lock) {
         val module = modules.remove(id) ?: return@synchronized
+        cachedPotentials = null
         for (port in module.ports.values) {
             inputs.remove(port)
             propagation.remove(port)
@@ -332,6 +342,7 @@ internal class WorldFlowRuntime(
 
     /** 每个真实电位只合并一次。供给取当下公布集合，不能用需求或模块工作状态推断。 */
     fun connectionFlows(): List<WorldPotentialView> = synchronized(lock) {
+        cachedPotentials?.let { return@synchronized it }
         val views = mutableMapOf<Long, WorldBeltFlow>()
         router.topology.potentials.map { potential ->
             val ids = sortedSetOf<Long>()
@@ -343,7 +354,7 @@ internal class WorldFlowRuntime(
                         flow.supplies.size, flow.copiedFrom)
                 }
             })
-        }
+        }.also { cachedPotentials = it }
     }
 
     private fun transmit(source: WorldPort, target: WorldPort, allowed: (FlowType) -> Boolean) {
@@ -355,7 +366,7 @@ internal class WorldFlowRuntime(
         }
         if (references[target].orEmpty() != result) {
             references[target] = result
-            requestTick()
+            invalidateFlows()
         }
     }
 
@@ -406,13 +417,13 @@ internal class WorldFlowRuntime(
                 val key = (supplies[id] as Supply.Proxy).upstream
                 if (copy.pairs[id] != key || key !in input.bindings) {
                     supplies.remove(id)
-                    requestTick()
+                    invalidateFlows()
                 }
             }
             for ((id, key) in copy.pairs) {
                 if (key in input.bindings && id !in supplies) {
                     supplies[id] = Supply.Proxy(key)
-                    requestTick()
+                    invalidateFlows()
                 }
             }
         }

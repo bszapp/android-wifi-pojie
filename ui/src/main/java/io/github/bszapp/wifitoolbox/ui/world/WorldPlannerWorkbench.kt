@@ -151,8 +151,12 @@ internal fun WorldPlannerWorkbench(editor: BeltEditorState, world: WorldSnapshot
             val area = Rect(insets.calculateLeftPadding(direction).roundToPx().toFloat(), insets.calculateTopPadding().roundToPx().toFloat(),
                 (constraints.maxWidth - insets.calculateRightPadding(direction).roundToPx()).toFloat(),
                 (constraints.maxHeight - (insets.calculateBottomPadding() + trayHeight).roundToPx()).coerceAtLeast(insets.calculateTopPadding().roundToPx()).toFloat())
-            PlannerScene3D(editor.camera, Size(constraints.maxWidth.toFloat(), constraints.maxHeight.toFloat()),
-                plannerCellSize.toPx() * editor.camera.zoom, area, bank, blend)
+            val size = Size(constraints.maxWidth.toFloat(), constraints.maxHeight.toFloat())
+            val camera = editor.camera
+            val cell = plannerCellSize.toPx() * camera.zoom
+            remember(camera, size, cell, area, bank, blend) {
+                PlannerScene3D(camera, size, cell, area, bank, blend)
+            }
         }
         WorldBeltCanvas(editor, world, view, !busy && editor.menu == null && editor.candidates.isEmpty(),
             plannerShortcuts, kinds, showDeviceNames = true, showDeviceIcons = true)
