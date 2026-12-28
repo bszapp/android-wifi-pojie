@@ -7,8 +7,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.parcelize.Parcelize
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import io.github.bszapp.wifitoolbox.contract.world.modules.leftPorts
-import io.github.bszapp.wifitoolbox.contract.world.modules.physicalPortIndex
-import io.github.bszapp.wifitoolbox.contract.world.modules.physicalPortIndices
+import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
 import io.github.bszapp.wifitoolbox.contract.world.modules.rightPorts
 
 enum class FlowType(val label: String) {
@@ -60,6 +59,10 @@ data class WorldBeltFlow(
     val id: Long,
     val type: FlowType,
     val name: String,
+    val owner: WorldPort,
+    val demandCount: Int,
+    val supplyCount: Int,
+    val copiedFrom: Long? = null,
 ) : Parcelable
 
 @Parcelize
@@ -151,18 +154,72 @@ data class WorldPhysicalConnection(
     val second: WorldPhysicalEndpoint,
 ) : Parcelable
 
+/** 每个插口都保留地图坐标。logical归模块所有，external是实际参与地图接线的端点。 */
+@Parcelize
+data class WorldSocketView(
+    val mapPort: WorldPort,
+    val logical: WorldPort,
+    val external: WorldPort,
+    val portId: String,
+    val direction: WorldModulePortDirection,
+    val cell: WorldCell,
+    val outward: WorldBeltEdge,
+) : Parcelable
+
+/** 手动阀沿用模块身份，自动阀关联到唯一的地图口。两侧始终分开参与电位计算。 */
+@Parcelize
+data class WorldValveView(
+    val id: Long,
+    val input: WorldPort,
+    val output: WorldPort,
+    val mapPort: WorldPort?,
+    val limit: Int?,
+) : Parcelable
+
+@Parcelize
 data class WorldPotentialView(
     val id: String,
     val ports: List<WorldPort>,
-    val types: List<FlowType>,
-)
+    val belts: List<WorldCell>,
+    val flows: List<WorldBeltFlow>,
+) : Parcelable {
+    val types get() = flows.map { it.type }.distinct().sorted()
+}
 
 @Parcelize
 data class WorldCorePlacement(
     val x: Int,
     val y: Int,
     val turns: Int,
-) : Parcelable
+) : Parcelable {
+    /** 编辑器和物理图共用核心的六个出口及上下两排输入口。 */
+    fun sockets(): List<WorldSocketView> = buildList {
+        fun socket(side: WorldPortSide, index: Int, dx: Int, dy: Int, edge: WorldBeltEdge) {
+            val port = WorldPort(0, side, index)
+            val output = side == WorldPortSide.RIGHT
+            val cell = when (turns and 3) {
+                1 -> WorldCell(x - dy, y + dx)
+                2 -> WorldCell(x - dx, y - dy)
+                3 -> WorldCell(x + dy, y - dx)
+                else -> WorldCell(x + dx, y + dy)
+            }
+            add(WorldSocketView(port, port, port, (if (output) "P" else "I") + (index + 1),
+                if (output) WorldModulePortDirection.OUTPUT else WorldModulePortDirection.INPUT,
+                cell, edge.rotated(turns)))
+        }
+        for (side in 0..1) {
+            val sign = 2 * side - 1
+            repeat(3) { row ->
+                socket(WorldPortSide.RIGHT, side * 3 + row, sign * 4, 3 * (row - 1),
+                    if (side == 0) WorldBeltEdge.WEST else WorldBeltEdge.EAST)
+            }
+            repeat(7) { column ->
+                socket(WorldPortSide.LEFT, side * 7 + column, column - 3, sign * 4,
+                    if (side == 0) WorldBeltEdge.NORTH else WorldBeltEdge.SOUTH)
+            }
+        }
+    }
+}
 
 @Parcelize
 data class WorldSnapshot(
@@ -175,71 +232,14 @@ data class WorldSnapshot(
     val coreSources: List<WorldCoreSource> = emptyList(),
     val interfaces: List<String> = emptyList(),
     val paused: Boolean = false,
+    val sockets: List<WorldSocketView> = emptyList(),
+    val valves: List<WorldValveView> = emptyList(),
+    val connections: List<WorldPotentialView> = emptyList(),
 ) : Parcelable {
     val errors: Map<Long, String> get() = modules.mapNotNull { module ->
         module.error?.let { module.id to it }
     }.toMap()
 
-    /** 供只读界面按电位取得标准端口集合；真实拓扑由逐格传送带和物理连接组成。 */
-    val connections: List<WorldPotentialView> get() {
-        val adjacent = linkedMapOf<WorldPhysicalEndpoint, MutableSet<WorldPhysicalEndpoint>>()
-        fun link(first: WorldPhysicalEndpoint, second: WorldPhysicalEndpoint) {
-            adjacent.getOrPut(first) { linkedSetOf() }.add(second)
-            adjacent.getOrPut(second) { linkedSetOf() }.add(first)
-        }
-        physicalConnections.forEach { link(it.first, it.second) }
-        modules.forEach { module ->
-            val contract = worldModuleContract(module.kind)
-            val portsById = buildMap {
-                contract.leftPorts.forEach { port ->
-                    put(port.id, WorldPhysicalEndpoint.Port(WorldPort(
-                        module.id, port.side, contract.physicalPortIndex(port.id),
-                    )))
-                }
-                contract.rightPorts.forEach { port ->
-                    put(port.id, WorldPhysicalEndpoint.Port(WorldPort(
-                        module.id, port.side, contract.physicalPortIndex(port.id),
-                    )))
-                }
-            }
-            contract.ports.forEach { port ->
-                val endpoints = contract.physicalPortIndices(port.id).map { index ->
-                    WorldPhysicalEndpoint.Port(WorldPort(module.id, port.side, index))
-                }
-                endpoints.drop(1).forEach { link(endpoints.first(), it) }
-            }
-            for (group in contract.map.internalPortGroups) {
-                val endpoints = group.mapNotNull(portsById::get)
-                endpoints.firstOrNull()?.let { first -> endpoints.drop(1).forEach { link(first, it) } }
-            }
-        }
-        val flowTypes = beltFlows.associate { item -> item.cell to item.flows.map { it.type }.distinct() }
-        val unvisited = adjacent.keys.toMutableSet()
-        return buildList {
-            for (start in adjacent.keys) {
-                if (!unvisited.remove(start)) continue
-                val pending = ArrayDeque<WorldPhysicalEndpoint>().apply { add(start) }
-                val component = linkedSetOf<WorldPhysicalEndpoint>()
-                while (pending.isNotEmpty()) {
-                    val endpoint = pending.removeFirst()
-                    component.add(endpoint)
-                    adjacent[endpoint].orEmpty().forEach { neighbor ->
-                        if (unvisited.remove(neighbor)) pending.add(neighbor)
-                    }
-                }
-                val ports = component.filterIsInstance<WorldPhysicalEndpoint.Port>().map { it.port }
-                val beltEndpoints = component.filterIsInstance<WorldPhysicalEndpoint.Belt>()
-                    .sortedWith(compareBy({ it.cell.x }, { it.cell.y }, WorldPhysicalEndpoint.Belt::lane))
-                val beltCells = beltEndpoints.map { it.cell }.distinct()
-                add(WorldPotentialView(
-                    id = beltEndpoints.joinToString("|") { "${it.cell.x},${it.cell.y}:${it.lane}" }
-                        .ifEmpty { ports.joinToString("|") },
-                    ports = ports,
-                    types = beltCells.flatMap { flowTypes[it].orEmpty() }.distinct().sorted(),
-                ))
-            }
-        }
-    }
 }
 
 @Parcelize

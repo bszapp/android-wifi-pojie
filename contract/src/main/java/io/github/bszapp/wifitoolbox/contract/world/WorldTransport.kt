@@ -68,6 +68,24 @@ object WorldTransport {
             snapshot.coreSources.forEachIndexed { index, source ->
                 item(source, "核心来源[${index + 1}/${snapshot.coreSources.size}] 槽位=${source.slot}")
             }
+            out.writeInt(snapshot.sockets.size)
+            snapshot.sockets.forEach { item(it, "地图口") }
+            out.writeInt(snapshot.valves.size)
+            snapshot.valves.forEach { item(it, "单向阀") }
+            // 一个电位可能包含整张地图，按端点和流分条传输。
+            out.writeInt(snapshot.connections.size)
+            for (potential in snapshot.connections) {
+                out.writeUTF(potential.id)
+                out.writeInt(potential.ports.size)
+                potential.ports.forEach { item(it, "电位端口") }
+                out.writeInt(potential.belts.size)
+                for (cell in potential.belts) {
+                    out.writeInt(cell.x)
+                    out.writeInt(cell.y)
+                }
+                out.writeInt(potential.flows.size)
+                potential.flows.forEach { item(it, "电位数据流") }
+            }
             out.size()
         }.also { size ->
             Log.i(TAG, "$trace 写入完成 字节数=$size")
@@ -152,10 +170,24 @@ object WorldTransport {
                         add(item(WorldCoreSource::class.java, "核心来源[${index + 1}/$coreSourceCount]"))
                     }
                 }
+                stage = "地图口"
+                val sockets = List(input.readInt()) { item(WorldSocketView::class.java, "地图口") }
+                stage = "单向阀"
+                val valves = List(input.readInt()) { item(WorldValveView::class.java, "单向阀") }
+                stage = "电位"
+                val potentials = List(input.readInt()) {
+                    WorldPotentialView(
+                        id = input.readUTF(),
+                        ports = List(input.readInt()) { item(WorldPort::class.java, "电位端口") },
+                        belts = List(input.readInt()) { WorldCell(input.readInt(), input.readInt()) },
+                        flows = List(input.readInt()) { item(WorldBeltFlow::class.java, "电位数据流") },
+                    )
+                }
                 stage = "流结尾"
                 check(input.read() == -1) { "世界快照含有多余数据" }
                 Log.i(TAG, "$trace 读取完成 字节数=${counted.offset}")
-                WorldSnapshot(revision, modules, belts, beltFlows, connections, corePlacement, coreSources, interfaces, paused)
+                WorldSnapshot(revision, modules, belts, beltFlows, connections, corePlacement, coreSources,
+                    interfaces, paused, sockets, valves, potentials)
             }
         } catch (error: Exception) {
             Log.e(TAG, "$trace 读取失败 阶段=$stage 已读字节数=${counted.offset}", error)

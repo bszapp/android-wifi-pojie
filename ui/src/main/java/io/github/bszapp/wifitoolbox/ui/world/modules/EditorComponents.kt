@@ -4,10 +4,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.state.ToggleableState
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
-import io.github.bszapp.wifitoolbox.contract.world.ModuleStatus
 import io.github.bszapp.wifitoolbox.contract.world.WorldModule
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Checkbox
@@ -18,13 +16,7 @@ internal fun standardEditorPresentation(
     recipeName: String?,
 ): WorldModuleEditorPresentation {
     val caption = if (recipeName == null) module.status.label else module.status.label + "/" + recipeName
-    val color = when (module.status) {
-        ModuleStatus.IDLE -> Color(0xff64748b)
-        ModuleStatus.WORKING -> Color(0xff16815d)
-        ModuleStatus.BLOCKED -> Color(0xffb55d00)
-        ModuleStatus.ERROR -> Color(0xffc23a3a)
-    }
-    return WorldModuleEditorPresentation(module.kind.label, caption, color)
+    return WorldModuleEditorPresentation(module.kind.label, caption)
 }
 
 @Composable
@@ -62,4 +54,3 @@ internal fun ModuleEditorTypeSelection(
         )
     }
 }
-

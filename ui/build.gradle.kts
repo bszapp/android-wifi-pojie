@@ -6,6 +6,11 @@ plugins {
 
 android {
     namespace = "io.github.bszapp.wifitoolbox.ui"
+    // 地图与设备由Compose绘制，只保留原有的图标许可。
+    androidResources {
+        val plannerImages = project.fileTree("src/main/assets/industrial-planner") { include("**/*.webp") }
+        ignoreAssetsPatterns.addAll(plannerImages.files.map { it.name }.distinct())
+    }
     compileSdk {
         version = release(37) {
             minorApiLevel = 2
@@ -34,8 +39,11 @@ android {
     }
 }
 
+val plannerMath = "dev.romainguy:kotlin-math:1.8.0"
+
 dependencies {
     implementation(project(":contract"))
+    implementation(plannerMath)
     implementation(project(":scripta"))
     implementation(libs.core)
 
@@ -71,7 +79,7 @@ dependencies {
 
 // ───────────────────────── UI QA 生图（qbsg 方式，不新增模块）─────────────────────────
 // ui/qa/*.kt 作为渲染器源文件（qa 包），用 :ui 内置 Kotlin 输出 + JetBrains CMP 桌面工件组装
-// JVM 运行时，headless Skia 软件光栅化出 PNG；产物位于 ui/build/ui-qa/<场景>/<变体>.png。
+// JVM 运行时，headless Skia 软件光栅化出 PNG；产物位于 ui/build/ui-qa/qa-out/<场景>-<变体>/frame-0000.png。
 val uiQaRuntime = configurations.create("uiQaRuntime") {
     isCanBeConsumed = false
     isCanBeResolved = true
@@ -93,6 +101,7 @@ val uiQaIcons = configurations
 dependencies {
     val cmp = "1.12.0" // 渲染运行时跟随 CMP 1.12.0（与 ui 模块编译期对齐）
     val coroutines = libs.versions.coroutines.get()
+    "uiQaRuntime"("dev.romainguy:kotlin-math-jvm:${plannerMath.substringAfterLast(':')}")
     "uiQaCompiler"("org.jetbrains.kotlin:kotlin-compiler-embeddable:${libs.versions.kotlin.get()}")
     "uiQaCompiler"("org.jetbrains.kotlin:kotlin-compose-compiler-plugin-embeddable:${libs.versions.kotlin.get()}")
     "uiQaCompiler"("org.jetbrains.kotlin:kotlin-parcelize-compiler:${libs.versions.kotlin.get()}")
@@ -120,22 +129,27 @@ dependencies {
     "uiQaRuntime"("com.materialkolor:material-kolor-jvm:5.0.0")
 }
 
-val uiQaDir = layout.buildDirectory.dir("ui-qa")
+val uiQaArgs = providers.gradleProperty("qaArgs").orElse("skeleton")
+    .map { spec -> spec.split(' ').filter { it.isNotBlank() } }.get()
+// 单独请求主页时，只编译其桌面渲染所需的源码，不加载 Android 业务层与其他页面的假数据。
+val uiQaHomeOnly = uiQaArgs.firstOrNull() == "page-home" ||
+    (uiQaArgs.firstOrNull() == "matrix" && uiQaArgs.getOrNull(1) == "page-home")
+val uiQaDir = layout.buildDirectory.dir(if (uiQaHomeOnly) "ui-qa/home" else "ui-qa")
+val uiQaOutputDir = layout.buildDirectory.dir("ui-qa/qa-out")
 
 // 已编译 Kotlin 产出的运行时目录（AGP9 内置 kotlinc 输出位置 + KMP desktop 目标）。
 
 val uiQaPrepareClasspath = tasks.register("uiQaPrepareClasspath") {
-    dependsOn("compileDebugKotlin", ":contract:compileDebugKotlin", ":scripta:compileKotlinDesktop")
+    dependsOn(":contract:compileDebugKotlin")
+    if (!uiQaHomeOnly) dependsOn("compileDebugKotlin", ":scripta:compileKotlinDesktop")
     val outDir = uiQaDir.get().asFile
     outputs.file(outDir.resolve("runtime-classpath.txt"))
+    outputs.file(outDir.resolve("compile-runtime-classpath.txt"))
     outputs.file(outDir.resolve("compiler-classpath.txt"))
     doLast {
         outDir.mkdirs()
-        val uiClasses = tasks.named("compileDebugKotlin").get().outputs.files
         val contractClasses =
             project(":contract").tasks.named("compileDebugKotlin").get().outputs.files.filter { it.isDirectory }
-        val scriptaClasses =
-            project(":scripta").tasks.named("compileKotlinDesktop").get().outputs.files
         // 不带 scripta 的 runtimeDependencyFiles：由 uiQaRuntime 统一提供 CMP 桌面运行时，避免两套版本混载。
         // 深度扫描：built_in_kotlinc 直出类根；KMP 目标（scripta）在 classes/kotlin/<target>/main 下。
         fun visit(dir: File, depth: Int, into: LinkedHashSet<File>) {
@@ -150,9 +164,13 @@ val uiQaPrepareClasspath = tasks.register("uiQaPrepareClasspath") {
         val uiRoots = LinkedHashSet<File>()
         val contractRoots = LinkedHashSet<File>()
         val scriptaRoots = LinkedHashSet<File>()
-        uiClasses.filter { it.isDirectory }.forEach { visit(it, 0, uiRoots) }
+        if (!uiQaHomeOnly) {
+            val uiClasses = tasks.named("compileDebugKotlin").get().outputs.files
+            val scriptaClasses = project(":scripta").tasks.named("compileKotlinDesktop").get().outputs.files
+            uiClasses.filter { it.isDirectory }.forEach { visit(it, 0, uiRoots) }
+            scriptaClasses.filter { it.isDirectory }.forEach { visit(it, 0, scriptaRoots) }
+        }
         contractClasses.filter { it.isDirectory }.forEach { visit(it, 0, contractRoots) }
-        scriptaClasses.filter { it.isDirectory }.forEach { visit(it, 0, scriptaRoots) }
         val classRoots = LinkedHashSet<File>().apply {
             addAll(uiRoots)
             addAll(contractRoots)
@@ -219,21 +237,42 @@ private val uiQaExcludeMarkers = listOf(
     "/ui/screen/CaptureFavicon.kt",
     "/ui/screen/ListScreen.kt",
     "/ui/model/CaptureViewModel.kt",
-    "/ui/component/FloatingBottomBar.kt",
-    "/ui/component/bottombar/BottomBarMiuix.kt",
-    "/ui/component/miuix/animation/InteractiveHighlight.kt",
-    "/ui/component/miuix/animation/DampedDragAnimation.kt",
 )
 
-val uiProductionSources: List<File> =
+val uiProductionSources: List<File> = if (uiQaHomeOnly) {
+    fileTree("src/main/java/io/github/bszapp/wifitoolbox/ui") {
+        include(
+            "component/FloatingBottomBar.kt",
+            "component/ImmediateVisibility.kt",
+            "component/PreviewSheetHost.kt",
+            "component/SingleSheet.kt",
+            "component/bottombar/BottomBarMiuix.kt",
+            "component/liquid/*.kt",
+            "component/miuix/animation/*.kt",
+            "component/miuix/modifier/DragGestureInspector.kt",
+            "model/MainScreenState.kt",
+            "navigation/Navigator.kt",
+            "screen/HomeScreenContent.kt",
+            "screen/settings/ServiceStatusDialog.kt",
+            "util/BlurExt.kt",
+        )
+    }.files.toList()
+} else {
     projectDir.resolve("src/main/java").walkTopDown()
         .onEnter { it.name != "build" }
         .filter { it.isFile && it.extension == "kt" }
-        .filter { f -> uiQaExcludeMarkers.none { f.invariantSeparatorsPath.contains(it) } }
+        .filter { f -> f.name == "ServiceStatusDialog.kt" || uiQaExcludeMarkers.none { f.invariantSeparatorsPath.contains(it) } }
         .toList()
+}
 
-val uiQaSources: List<File> =
-    projectDir.resolve("qa").listFiles { f -> f.extension == "kt" }?.toList().orEmpty()
+val uiQaSources: List<File> = fileTree("qa") {
+    if (uiQaHomeOnly) {
+        include("QaHome.kt", "QaRenderer.kt", "QaAndroidStubs.kt", "QaAssetStub.kt", "QaComposeStub.kt",
+            "QaContextStub.kt", "QaThemeStub.kt")
+    } else {
+        include("*.kt")
+    }
+}.files.toList()
 
 val uiQaCompile = tasks.register("uiQaCompile", org.gradle.api.tasks.JavaExec::class) {
     dependsOn(uiQaPrepareClasspath)
@@ -267,16 +306,16 @@ val uiQaCompile = tasks.register("uiQaCompile", org.gradle.api.tasks.JavaExec::c
 val uiQaRender = tasks.register("uiQaRender", org.gradle.api.tasks.JavaExec::class) {
     dependsOn(uiQaCompile)
     val qaDir = uiQaDir.get().asFile
-    mainClass = "qa.RenderListUiKt"
+    mainClass = if (uiQaHomeOnly) "qa.QaHome" else "qa.RenderListUiKt"
     workingDir(qaDir)
     jvmArgs(
         "-Djava.awt.headless=true",
         "-Dskiko.renderApi=SOFTWARE",
-        "-Dqa.outDir=${qaDir.resolve("qa-out").absolutePath}",
+        "-Dqa.outDir=${uiQaOutputDir.get().asFile.absolutePath}",
         "-Xmx2g",
     )
-    args = providers.gradleProperty("qaArgs").orElse("skeleton")
-        .map { spec -> spec.split(' ').filter { it.isNotBlank() } }.get()
+    args = uiQaArgs
+    // 主页液态玻璃：:ui:uiQaRender -PqaArgs="page-home" 或 -PqaArgs="matrix page-home light,dark"
     // 默认骨架渲染：qa.PrintMatrix -- / :ui:uiQaRender -PqaArgs="matrix"
     // 范围渲染：-PqaArgs="matrix sheet-hashcat-* light,dark"；场景支持通配与!排除，变体为主题名或尺寸，逗号分隔。
     doFirst {

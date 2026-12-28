@@ -35,10 +35,11 @@ import io.github.bszapp.wifitoolbox.contract.world.flow.WorldNetwork
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldScan
 import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.conflate
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import io.github.bszapp.wifitoolbox.ui.model.WifiDeviceRiskCatalog
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiListContent
@@ -80,13 +81,16 @@ internal fun WorldAuditPanel(
         }
     }
     DisposableEffect(taskController) { onDispose(taskController::close) }
-    val scanResults = remember { kotlinx.coroutines.flow.MutableStateFlow<List<android.net.wifi.ScanResult>>(emptyList()) }
-    val savedNetworks = remember { kotlinx.coroutines.flow.MutableStateFlow<SavedWifiList?>(null) }
+    val readMutex = remember(client) { Mutex() }
+    val scanResultsFlow = remember { kotlinx.coroutines.flow.MutableStateFlow<List<android.net.wifi.ScanResult>>(emptyList()) }
+    val savedNetworksFlow = remember { kotlinx.coroutines.flow.MutableStateFlow<SavedWifiList?>(null) }
     val managedSources = remember {
         kotlinx.coroutines.flow.MutableStateFlow<List<String>>(emptyList())
     }
+    val scanResults by scanResultsFlow.collectAsStateWithLifecycle()
+    val savedNetworks by savedNetworksFlow.collectAsStateWithLifecycle()
     val model = remember(taskController, module.id) {
-        PskSecurityAuditUiState(application, taskController, scanResults, savedNetworks, managedSources, scope)
+        PskSecurityAuditUiState(application, taskController, scanResultsFlow, savedNetworksFlow, managedSources, scope)
     }
     var scan by remember { mutableStateOf<WorldScan?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -101,11 +105,17 @@ internal fun WorldAuditPanel(
     var showTask by rememberSaveable { mutableStateOf(false) }
     var displayedTaskId by rememberSaveable { mutableStateOf<Long?>(null) }
 
-    suspend fun readState() {
-        scan = client.scan()
-        scanResults.value = scan?.results.orEmpty().map(WorldNetwork::asScanResult)
-        managedSources.value = client.managedInputs().map { it.name }
-        savedNetworks.value = SavedWifiList(client.savedNetworks())
+    suspend fun readState() = readMutex.withLock {
+        val (nextScan, sources, saved) = withContext(Dispatchers.IO) {
+            val current = client.scan()
+            val managed = client.managedInputs().map { it.name }
+            val configured = SavedWifiList(client.savedNetworks())
+            Triple(current, managed, configured)
+        }
+        scan = nextScan
+        scanResultsFlow.value = nextScan.results.orEmpty().map(WorldNetwork::asScanResult)
+        managedSources.value = sources
+        savedNetworksFlow.value = saved
         error = null
     }
 
@@ -114,17 +124,13 @@ internal fun WorldAuditPanel(
             port.moduleId == module.id && port.side == WorldPortSide.LEFT
         }
     }
-    LaunchedEffect(active, module.id, inputs) {
+    LaunchedEffect(client, inputs, active) {
         if (!active) return@LaunchedEffect
-        controller.moduleChanges
-            .filter { it.moduleId == module.id }
-            .map { Unit }
-            .onStart { emit(Unit) }
-            .conflate()
-            .collect {
+        while (true) {
             try { readState() }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) { error = failure.message ?: "读取安全测试状态失败" }
+            delay(850)
         }
     }
 
@@ -148,7 +154,7 @@ internal fun WorldAuditPanel(
     fun refresh() = commands.runScan {
         scanRequested = true
         try {
-            val failure = client.requestScan()
+            val failure = withContext(Dispatchers.IO) { client.requestScan() }
             readState()
             failure
         } finally {
@@ -194,10 +200,10 @@ internal fun WorldAuditPanel(
     }, snackbarHostState = commands.snackbarHostState) { modifier, padding ->
         WifiListContent(
             state = WifiListPageState(
-                wifiState = WifiState.Underlying(UnderlyingScanData(scanResults.value,
+                wifiState = WifiState.Underlying(UnderlyingScanData(scanResults,
                     scanRequested || scan?.scanning == true, null)),
                 deviceAssessments = assessments,
-                savedWifiList = savedNetworks.value,
+                savedWifiList = savedNetworks,
                 extension = securityAuditWifiListExtension(model, auditTasks, history),
             ),
             actions = actions,

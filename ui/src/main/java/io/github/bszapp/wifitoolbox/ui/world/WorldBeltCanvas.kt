@@ -7,6 +7,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -27,7 +28,6 @@ import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.parcelize.Parcelize
 import kotlin.math.abs
@@ -45,11 +45,13 @@ internal fun Offset.turn(quarters: Int) = when (quarters and 3) {
 internal fun Modifier.beltInput(
     editor: BeltEditorState,
     enabled: Boolean,
+    view: PlannerScene3D,
     shortcuts: Map<PlannerShortcut, String>,
     numericKinds: List<io.github.bszapp.wifitoolbox.contract.world.ModuleKind>,
 ): Modifier {
     if (!enabled) return this
     return composed {
+        val current by rememberUpdatedState(view)
         val focus = remember { FocusRequester() }
         var rotating by remember(editor) { mutableStateOf(false) }
         var panActions by remember(editor) { mutableStateOf(emptySet<PlannerShortcut>()) }
@@ -57,7 +59,7 @@ internal fun Modifier.beltInput(
         LaunchedEffect(rotating) {
             if (rotating) {
                 delay(2000L)
-                editor.camera = editor.camera.copy(turns = 0)
+                editor.camera = editor.camera.copy(turns = editor.camera.turns - ((editor.camera.turns + 2) and 3) + 2)
                 rotating = false
             }
         }
@@ -77,9 +79,9 @@ internal fun Modifier.beltInput(
                 val direction = Offset(x, y)
                 if (direction != Offset.Zero) {
                     val normalized = direction / direction.getDistance().coerceAtLeast(1f)
-                    editor.camera = editor.camera.centered(
-                        editor.camera.center + normalized.turn(-editor.camera.turns) * speed * seconds,
-                    )
+                    val at = current.activeArea.center
+                    val mapDirection = current.grid(at + normalized * current.cell) - current.camera.center
+                    editor.camera = editor.camera.centered(editor.camera.center + mapDirection * speed * seconds)
                 }
                 previous = frame
             }
@@ -104,7 +106,7 @@ internal fun Modifier.beltInput(
                     }
                     key.action == KeyEvent.ACTION_UP && rotating && rotationReleased -> {
                         rotating = false
-                        if (!key.isCanceled) editor.camera = editor.camera.copy(turns = (editor.camera.turns + 1) and 3)
+                        if (!key.isCanceled) editor.camera = editor.camera.copy(turns = editor.camera.turns - 1)
                         true
                     }
                     key.action == KeyEvent.ACTION_DOWN && panAction != null -> {
@@ -116,9 +118,9 @@ internal fun Modifier.beltInput(
                 }
             }
             .focusable()
-            .pointerInput(editor, focus) {
+            .pointerInput(editor, focus, view.activeArea, numericKinds) {
                 try {
-                    awaitPointerEventScope { handleBeltInput(editor, focus) }
+                    awaitPointerEventScope { handleBeltInput(editor, focus) { current } }
                 } finally {
                     editor.pressing = null
                     editor.hover = null
@@ -184,10 +186,10 @@ private fun BeltEditorState.exactShortcut(
             build(kind)
         }
         key.keyCode == KeyEvent.KEYCODE_ESCAPE -> resetTools()
-        shortcuts.matches(PlannerShortcut.Placement, key) -> openPanel(PlannerPanel.Placement)
-        shortcuts.matches(PlannerShortcut.Blueprint, key) -> openPanel(PlannerPanel.Blueprint)
-        shortcuts.matches(PlannerShortcut.History, key) -> openPanel(PlannerPanel.History)
-        shortcuts.matches(PlannerShortcut.Base, key) -> openPanel(PlannerPanel.Base)
+        shortcuts.matches(PlannerShortcut.Placement, key) -> resetTools()
+        shortcuts.matches(PlannerShortcut.Blueprint, key) -> openMenu(PlannerMenu.Blueprint)
+        shortcuts.matches(PlannerShortcut.History, key) -> openMenu(PlannerMenu.History)
+        shortcuts.matches(PlannerShortcut.Base, key) -> locateCore()
         shortcuts.matches(PlannerShortcut.Marquee, key) -> toggleMarquee()
         shortcuts.matches(PlannerShortcut.Move, key) -> if (previewCenter == null && !wiring) moveSelection() else return false
         shortcuts.matches(PlannerShortcut.Delete, key) -> removeSelection()
@@ -203,21 +205,23 @@ internal data class BeltCamera(
     val y: Float = 0f,
     val zoom: Float = 1f,
     val turns: Int = 0,
+    val oblique: Boolean = false,
+    val orbit: Float = 30f,
+    val pitch: Float = 42f,
 ) : Parcelable {
     val center get() = Offset(x, y)
     fun centered(at: Offset) = copy(x = at.x, y = at.y)
-    fun grid(relativePixel: Offset, unit: Float) = center + relativePixel.turn(-turns) / (unit * zoom)
-
-    fun transform(pivot: Offset, pan: Offset, unit: Float, scale: Float = 1f, rotate: Int = 0): BeltCamera {
-        val anchor = grid(pivot, unit)
-        val next = copy(zoom = (zoom * scale).coerceIn(.5f, 8f), turns = (turns + rotate) and 3)
-        return next.centered(anchor - (pivot + pan).turn(-next.turns) / (unit * next.zoom))
+    fun orbitBy(delta: Offset, density: Float): BeltCamera {
+        val yaw = (orbit + delta.x * .37f / density) % 360f
+        return copy(orbit = when {
+            yaw > 180f -> yaw - 360f
+            yaw < -180f -> yaw + 360f
+            else -> yaw
+        }, pitch = (pitch - delta.y * .22f / density).coerceIn(10f, 57f))
     }
 }
 
-private enum class BeltDrag { Pending, Pan, Device, Marquee, LeavingDevice, Wire, Transform, Ignore }
-
-private fun AwaitPointerEventScope.centered(pixel: Offset) = pixel - Offset(size.width / 2f, size.height / 2f)
+private enum class BeltDrag { Pending, Pan, Orbit, Device, Marquee, LeavingDevice, Wire, Transform, Ignore }
 
 private fun BeltEditorState.mouseMove(point: Offset) {
     val hit = if (wiring && stroke == null) startSocket(point) else socketAt(point, .55f)
@@ -229,8 +233,7 @@ private fun BeltEditorState.mouseMove(point: Offset) {
     }
 }
 
-private suspend fun AwaitPointerEventScope.handleBeltInput(editor: BeltEditorState, focus: FocusRequester) {
-    val unit = 16.dp.toPx()
+private suspend fun AwaitPointerEventScope.handleBeltInput(editor: BeltEditorState, focus: FocusRequester, current: () -> PlannerScene3D) {
     var wheel = 0f
     while (true) {
         val event = awaitPointerEvent()
@@ -247,8 +250,8 @@ private suspend fun AwaitPointerEventScope.handleBeltInput(editor: BeltEditorSta
             wheel += delta
             if (abs(wheel) >= 1f) {
                 val scale = 2f.pow(-wheel.coerceIn(-2f, 2f) / 4f)
-                editor.camera = editor.camera.transform(centered(pointer.position), Offset.Zero, unit, scale)
-                keepPreviewVisible(editor, unit)
+                editor.camera = current().transform(editor.camera, pointer.position, Offset.Zero, scale)
+                keepPreviewVisible(editor, current())
                 wheel = 0f
             }
             pointer.consume()
@@ -256,7 +259,7 @@ private suspend fun AwaitPointerEventScope.handleBeltInput(editor: BeltEditorSta
         }
         if (!pointer.pressed && !pointer.previousPressed && pointer.type == PointerType.Mouse) {
             editor.mouse = true
-            editor.mouseMove(editor.camera.grid(centered(pointer.position), unit))
+            editor.mouseMove(editor.pickMapPoint(pointer.position, current()))
             continue
         }
         if (!pointer.pressed || pointer.previousPressed || pointer.isConsumed) continue
@@ -267,11 +270,11 @@ private suspend fun AwaitPointerEventScope.handleBeltInput(editor: BeltEditorSta
             editor.hoverCell = null
             editor.hover = null
         }
-        trackBeltGesture(editor, event, pointer, unit)
+        trackBeltGesture(editor, event, pointer, current)
     }
 }
 
-private fun BeltCamera.transformFingers(event: PointerEvent, viewCenter: Offset, unit: Float): BeltCamera {
+private fun BeltCamera.transformFingers(event: PointerEvent, view: PlannerScene3D): BeltCamera {
     val fingers = event.changes.filter { it.pressed }
     val first = fingers[0]
     val second = fingers[1]
@@ -280,20 +283,19 @@ private fun BeltCamera.transformFingers(event: PointerEvent, viewCenter: Offset,
     val after = second.position - first.position
     val oldDistance = before.getDistance()
     val distance = after.getDistance()
-    val scale = if (oldDistance > 0f && distance > 0f && abs(distance - oldDistance) >= 2f) {
+    val scale = if (oldDistance > 0f && distance > 0f) {
         distance / oldDistance
     } else 1f
     val angle = atan2(before.x * after.y - before.y * after.x, before.x * after.x + before.y * after.y)
     val turn = when {
+        oblique -> 0
         angle >= Math.PI / 12 -> 1
         angle <= -Math.PI / 12 -> -1
         else -> 0
     }
     val oldCenter = (first.previousPosition + second.previousPosition) / 2f
     val center = (first.position + second.position) / 2f
-    val delta = center - oldCenter
-    val pan = if (delta.getDistance() >= 2f) delta else Offset.Zero
-    return transform(oldCenter - viewCenter, pan, unit, scale, turn)
+    return view.transform(this, oldCenter, center - oldCenter, scale, turn)
 }
 
 private fun BeltEditorState.previewBounds(): Rect? {
@@ -323,17 +325,24 @@ private fun BeltEditorState.previewBounds(): Rect? {
 private fun BeltEditorState.previewContains(point: Offset): Boolean {
     val bounds = previewBounds() ?: return false
     val nearest = Offset(point.x.coerceIn(bounds.left, bounds.right), point.y.coerceIn(bounds.top, bounds.bottom))
-    // 预览边缘向外扩展16dp，恰好等于未缩放时的一格。
+    // 预览边缘向外扩展一个未缩放的格子。
     return (point - nearest).getDistance() * camera.zoom <= 1f
 }
 
-private fun AwaitPointerEventScope.keepPreviewVisible(editor: BeltEditorState, unit: Float) {
+private fun keepPreviewVisible(editor: BeltEditorState, view: PlannerScene3D) {
     val center = editor.previewCenter ?: return
     val bounds = editor.previewBounds() ?: return
+    val area = view.activeArea
     val camera = editor.camera
-    val span = Offset(size.width.toFloat(), size.height.toFloat()).turn(-camera.turns) / (unit * camera.zoom)
-    val dx = previewShift(bounds.left, bounds.right, camera.x, abs(span.x))
-    val dy = previewShift(bounds.top, bounds.bottom, camera.y, abs(span.y))
+    val corners = listOf(area.topLeft, area.topRight, area.bottomLeft, area.bottomRight).map {
+        camera.center + (view.grid(it, editor.preview?.deck ?: railHeight) - view.camera.center) * (view.camera.zoom / camera.zoom)
+    }
+    val left = corners.minOf { it.x }
+    val right = corners.maxOf { it.x }
+    val top = corners.minOf { it.y }
+    val bottom = corners.maxOf { it.y }
+    val dx = previewShift(bounds.left, bounds.right, (left + right) * .5f, right - left)
+    val dy = previewShift(bounds.top, bounds.bottom, (top + bottom) * .5f, bottom - top)
     if (dx != 0 || dy != 0) editor.movePreview(center + BeltCell(dx, dy))
 }
 
@@ -396,6 +405,7 @@ private fun BeltEditorState.beginDrag(
         if (source != null) return BeltDrag.LeavingDevice
         return if (startWireAt(start.beltCell())) BeltDrag.Wire else BeltDrag.Pan
     }
+    if (camera.oblique && !mouse && !selecting && !held) return BeltDrag.Orbit
     if (!right && beginMoveAt(start, usePivot = !mouse)) {
         return if (previewCenter != null) BeltDrag.Device else BeltDrag.Ignore
     }
@@ -416,12 +426,12 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
     editor: BeltEditorState,
     initial: PointerEvent,
     down: PointerInputChange,
-    unit: Float,
+    current: () -> PlannerScene3D,
 ) {
     val mouse = down.type == PointerType.Mouse
     val right = initial.buttons.isSecondaryPressed
     val middle = initial.buttons.isTertiaryPressed
-    val start = editor.camera.grid(centered(down.position), unit)
+    val start = editor.pickMapPoint(down.position, current())
     val source = if (!mouse && editor.wiring && editor.stroke == null) editor.startSocket(start) else null
     val mayHold = !right && !middle && !editor.wiring && editor.previewCenter == null
     val previousReverse = editor.reverse
@@ -438,7 +448,7 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                 withTimeoutOrNull((deadline - elapsed).coerceAtLeast(1L)) { awaitPointerEvent() }
             } else awaitPointerEvent()
             if (event == null) {
-                val at = editor.camera.grid(centered(lastPixel), unit)
+                val at = editor.pickMapPoint(lastPixel, current())
                 if (!indicator) {
                     indicator = true
                     elapsed = 200L
@@ -470,8 +480,8 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                     editor.marquee = null
                 }
                 drag = BeltDrag.Transform
-                editor.camera = editor.camera.transformFingers(event, Offset(size.width / 2f, size.height / 2f), unit)
-                keepPreviewVisible(editor, unit)
+                editor.camera = editor.camera.transformFingers(event, current())
+                keepPreviewVisible(editor, current())
                 continue
             }
             if (fingers == 0) {
@@ -480,7 +490,7 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                     BeltDrag.Pending -> when {
                         right -> editor.cancel()
                         !middle && !held && pointer != null -> {
-                            val point = editor.camera.grid(centered(pointer.position), unit)
+                            val point = editor.pickMapPoint(pointer.position, current())
                             editor.finishTap(point, mouse, event.keyboardModifiers.isCtrlPressed, event.keyboardModifiers.isShiftPressed)
                         }
                         else -> Unit
@@ -490,7 +500,7 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                 break
             }
             if (pointer == null || drag == BeltDrag.Transform || drag == BeltDrag.Ignore) continue
-            val point = editor.camera.grid(centered(pointer.position), unit)
+            val point = editor.pickMapPoint(pointer.position, current())
             if (mouse) {
                 val inCanvas = pointer.position.x >= 0f && pointer.position.x < size.width &&
                     pointer.position.y >= 0f && pointer.position.y < size.height
@@ -500,7 +510,7 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
             if (drag == BeltDrag.Pending) {
                 elapsed = pointer.uptimeMillis - down.uptimeMillis
                 val distance = (pointer.position - down.position).getDistance()
-                val pending = if (mouse) distance < 8f else distance <= 8f
+                val pending = if (mouse) distance < 8f else distance <= viewConfiguration.touchSlop
                 if (pending && !held) {
                     if (indicator) editor.pressing = point.beltCell()
                     lastPixel = pointer.position
@@ -521,9 +531,10 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                 BeltDrag.Device -> editor.movePreview(point.beltCell() - anchor)
                 BeltDrag.Marquee -> editor.marquee?.let { editor.marquee = it.first to point.beltCell().point }
                 BeltDrag.Wire -> editor.route(point, editor.socketAt(point, .75f), addCorner = true, freehand = true)
+                BeltDrag.Orbit -> editor.camera = editor.camera.orbitBy(pointer.position - lastPixel, density)
                 BeltDrag.Pan -> {
-                    editor.camera = editor.camera.transform(Offset.Zero, pointer.position - lastPixel, unit)
-                    keepPreviewVisible(editor, unit)
+                    editor.camera = current().transform(editor.camera, lastPixel, pointer.position - lastPixel)
+                    keepPreviewVisible(editor, current())
                 }
                 else -> Unit
             }

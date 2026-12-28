@@ -29,7 +29,7 @@ internal class WorldRuntime(
     private var closing = false
     private var containerAvailable: Boolean? = null
     private var interfaces = emptyList<String>()
-    private var connectionFlows = emptyMap<WorldCell, List<WorldBeltFlow>>()
+    private var connectionFlows = emptyList<WorldPotentialView>()
     private val router = WorldRouter()
     private val moduleFactories = worldServiceModuleFactories.associateBy { it.contract.kind }
     private val modules = linkedMapOf<Long, ModuleHost>()
@@ -201,6 +201,7 @@ internal class WorldRuntime(
         synchronized(lock) {
             for (id in modules.keys - next.modules.keys) modules.remove(id)?.dispose(removed = true)
             router.commit(next)
+            flowRuntime.syncValves(next)
             for (host in added) {
                 modules[host.moduleId] = host
                 if (started) host.start()

@@ -1,401 +1,162 @@
 package io.github.bszapp.wifitoolbox.ui.world
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.sizeIn
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.ImageShader
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.ShaderBrush
-import androidx.compose.ui.graphics.TileMode
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import io.github.bszapp.wifitoolbox.contract.world.WorldModule
-import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
-import io.github.bszapp.wifitoolbox.contract.world.WorldBeltFlow
-import io.github.bszapp.wifitoolbox.contract.world.recipes
+import io.github.bszapp.wifitoolbox.contract.world.*
 import io.github.bszapp.wifitoolbox.ui.world.modules.ModuleEditorSummary
 import io.github.bszapp.wifitoolbox.ui.world.modules.worldModuleUis
-import kotlin.math.roundToInt
 
-private val Ink = Color(0xff334155)
-private val Muted = Color(0xff64748b)
-private val Line = Color(0xffd4dce7)
-private val Outline = Color(0xffbdc8d9)
-private val Surface = Color(0xfff4f6f9)
-private val Danger = Color(0xffc23a3a)
-private val Accent = Color(0xff1f7fb3)
-private val PortGold = Color(0xffb88a2f)
-private val PanelShape = RoundedCornerShape(8.dp)
-private val FieldShape = RoundedCornerShape(6.dp)
+// 只依赖场景给出的屏幕坐标。滚动和编辑留在操作层，不随相机倾斜。
+@Composable
+private fun MapBubble(at: Offset, desiredWidth: Dp, content: @Composable ColumnScope.() -> Unit) {
+    val p = plannerPaint()
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val width = minOf(desiredWidth, (maxWidth - 16.dp).coerceAtLeast(1.dp))
+        val x = with(LocalDensity.current) { at.x.toDp() }
+        val y = with(LocalDensity.current) { at.y.toDp() }
+        if (x !in 0.dp..maxWidth || y !in 0.dp..maxHeight) return@BoxWithConstraints
+        val gap = (plannerCellSize * .8f).coerceAtMost(maxHeight / 12)
+        val above = y > maxHeight / 2
+        val left = (x - width / 2).coerceIn(8.dp, (maxWidth - width - 8.dp).coerceAtLeast(8.dp))
+        val tip = x.coerceIn(left + width * .09f, left + width * .91f)
+        val edge = if (above) y - gap else y + gap
+        val available = (if (above) edge else maxHeight - edge) - 6.dp
+        val h = available.coerceIn(1.dp, 444.dp)
+        Canvas(Modifier.matchParentSize()) {
+            val end = Offset(tip.toPx(), edge.toPx())
+            drawLine(p.paper, at, end, 4.dp.toPx())
+            drawLine(p.accent, at, end, 1.8.dp.toPx())
+            drawCircle(p.paper, 4.5.dp.toPx(), at)
+            drawCircle(p.accent, 2.8.dp.toPx(), at)
+        }
+        val align = if (above) Alignment.BottomStart else Alignment.TopStart
+        Column(Modifier.align(align).offset(left, if (above) edge - maxHeight else edge)
+            .width(width).heightIn(max = h).panel(p, 18.dp, 9.dp)
+            .pointerInput(Unit) { detectTapGestures {} }.verticalScroll(rememberScrollState())
+            .padding(11.dp, 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp), content = content)
+    }
+}
 
 @Composable
-internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot, busy: Boolean) {
-    if (!editor.configuring) return
-    val hit = editor.selected ?: return
-    val cell = hit.cell
-    if (cell != null) {
-        WorldBeltInspector(editor, editor.draft.beltFlows[cell].orEmpty(), cell, busy)
+internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot, at: Offset,
+    busy: Boolean, browse: () -> Unit) {
+    if (editor.previewActive || editor.wiring || editor.selecting && editor.candidates.isEmpty()) return
+    val p = plannerPaint()
+    if (editor.candidates.isNotEmpty()) {
+        Box(Modifier.fillMaxSize().pointerInput(editor) { detectTapGestures { editor.dismissCandidates() } })
+        MapBubble(at, 204.dp) {
+            for (choice in editor.candidates) {
+                Row(Modifier.fillMaxWidth().clickable { editor.chooseCandidate(choice) }.padding(7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
+                    PlannerGlyph(choice.device?.kind, belt = choice.cell != null)
+                    Caption(choice.device?.label ?: "传送带")
+                }
+            }
+        }
         return
     }
-    val device = hit.device ?: return
-    val module = world.modules.singleOrNull { it.id == device.id }
-    fun close() {
-        editor.sourceIndex = null
-        editor.configuring = false
+    val hit = editor.selected ?: return
+    val cell = hit.cell
+    val device = hit.device
+    val index = editor.sourceIndex
+    val socket = editor.activeSocket
+    val module = world.modules.find { it.id == device?.id }
+    val width = when {
+        index != null -> 234.dp
+        cell != null -> 308.dp
+        editor.configuring -> 352.dp
+        else -> 280.dp
     }
-
-    key(device.id) {
-        var maximized by remember { mutableStateOf(false) }
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Box(Modifier.matchParentSize().pointerInput(editor) { detectTapGestures { close() } })
-            val size = if (maximized) Modifier.fillMaxSize() else {
-                Modifier.padding(8.dp).sizeIn(maxWidth = 1180.dp, maxHeight = 760.dp).fillMaxSize()
-            }
-            Column(size.inspectorWindow()) {
-                Row(
-                    Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    InspectorText("设备属性", Modifier.weight(1f), 15, bold = true)
-                    WindowButton(if (maximized) "copy" else "square", if (maximized) "还原" else "最大化") {
-                        maximized = !maximized
-                    }
-                    WindowButton("x", "关闭", ::close)
-                }
-                Spacer(Modifier.fillMaxWidth().height(1.dp).background(Line))
-                BoxWithConstraints(Modifier.fillMaxSize().padding(10.dp)) {
-                    if (maxWidth >= 640.dp) {
-                        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            DeviceBlueprint(device, Modifier.weight(5f).fillMaxHeight()) { editor.sourceIndex = it }
-                            DeviceProperties(editor, device, module, Modifier.weight(4f).fillMaxHeight(), ::close)
-                        }
-                    } else {
-                        val previewHeight = minOf(maxWidth, 320.dp)
-                        Column(
-                            Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            DeviceBlueprint(device, Modifier.fillMaxWidth().height(previewHeight)) {
-                                editor.sourceIndex = it
-                            }
-                            DeviceProperties(editor, device, module, Modifier.fillMaxWidth(), ::close)
-                        }
-                    }
-                }
-            }
-            if (device.isCore) editor.sourceIndex?.let { SourceChooser(editor, it, world.interfaces) }
-        }
-    }
-}
-
-@Composable
-private fun WorldBeltInspector(
-    editor: BeltEditorState,
-    flows: List<WorldBeltFlow>,
-    cell: BeltCell?,
-    busy: Boolean,
-) {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Box(Modifier.matchParentSize().pointerInput(editor) { detectTapGestures { editor.configuring = false } })
-        Column(
-            Modifier.padding(12.dp).widthIn(max = 420.dp).fillMaxWidth().inspectorWindow().padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+    key(cell, device?.id, socket?.port, editor.configuring) {
+        MapBubble(at, width) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                InspectorText("传送带", Modifier.weight(1f), 16, bold = true)
-                WindowButton("x", "关闭") { editor.configuring = false }
+                PlannerGlyph(device?.kind, belt = cell != null, side = 23.dp)
+                Spacer(Modifier.width(7.dp))
+                val title = when {
+                    cell != null -> "传送带"
+                    index != null -> "选择出口P${index + 1}来源"
+                    socket != null -> "${device?.label}出口${socket.label ?: (socket.port.index + 1)}"
+                    else -> device?.label.orEmpty()
+                }
+                Caption(title, Modifier.weight(1f), 14, bold = true)
+                if (cell != null) Caption("共${editor.selectedRoute.size}节", Modifier.padding(end = 4.dp), 12, p.muted)
+                ToolIcon("topology", "查看拓扑结构", size = 34.dp, tint = p.accent, onClick = browse)
+                ToolIcon("x", "关闭", size = 34.dp) { editor.select(null) }
             }
-            InspectorSection("当前数据流") {
-                if (flows.isEmpty()) {
-                    InspectorText("暂无数据流", color = Muted)
-                } else {
-                    flows.forEach { flow ->
-                        InspectorText("${flow.name}（${flow.type.label}，数据流${flow.id}）")
+            when {
+                cell != null -> {
+                    val flows = editor.draft.beltFlows[cell].orEmpty()
+                    FlowContents(flows)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ToolIcon("move", "移动本块传送带", !busy, size = 34.dp) { editor.moveSelection() }
+                        Action("删除本块传送带", Modifier.weight(1f), p.error, !busy) { editor.removeSelectedBelt() }
+                        Action("删除整条传送带", Modifier.weight(1f), p.error, !busy) { editor.removeSelectedBeltComponent() }
                     }
                 }
-            }
-            cell?.let { InspectorText("选中坐标${it.x},${it.y}", color = Muted) }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(Modifier.weight(1f)) {
-                    InspectorAction("收纳传送带", "trash-2", compact = false, enabled = !busy && cell != null) {
-                        editor.removeSelectedBelt()
+                device != null -> {
+                    if (socket != null) {
+                        val port = world.sockets.find { it.mapPort == socket.port }?.external
+                        val flows = world.connections.firstOrNull { port in it.ports }?.flows.orEmpty().filter { it.owner == port }
+                        FlowContents(flows)
                     }
-                }
-                Box(Modifier.weight(1f)) {
-                    InspectorAction("收纳整条产线", "trash-2", compact = false, enabled = !busy) {
-                        editor.removeSelectedBeltComponent()
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun Modifier.inspectorWindow() = shadow(18.dp, PanelShape).background(Color.White)
-    .border(1.dp, Line, PanelShape).pointerInput(Unit) { detectTapGestures {} }
-
-@Composable
-private fun InspectorText(
-    text: String,
-    modifier: Modifier = Modifier,
-    size: Int = 13,
-    color: Color = Ink,
-    bold: Boolean = false,
-    centered: Boolean = false,
-) {
-    BasicText(
-        text, modifier, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        style = TextStyle(
-            color = color, fontSize = size.sp,
-            fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal,
-            textAlign = if (centered) TextAlign.Center else TextAlign.Start,
-        ),
-    )
-}
-
-@Composable
-private fun WindowButton(icon: String, label: String, onClick: () -> Unit) {
-    Box(
-        Modifier.size(30.dp).clip(CircleShape).background(Surface).border(1.dp, Outline, CircleShape)
-            .semantics { contentDescription = label }.clickable(role = Role.Button, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) { PlannerIcon(icon, 16.dp) }
-}
-
-@Composable
-private fun DeviceBlueprint(device: BeltDevice, modifier: Modifier, onPort: (Int) -> Unit) {
-    val image = rememberPlannerImage("blueprint-view/sprites/${plannerSprite(device.kind)}.webp")
-    val texture = rememberPlannerImage("textures/scanline-45deg-50opacity.webp")
-    val stripes = remember(texture) { ShaderBrush(ImageShader(texture, TileMode.Repeated, TileMode.Repeated)) }
-    BoxWithConstraints(
-        modifier.background(Surface, PanelShape).border(1.dp, Line, PanelShape).padding(8.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        // 核心占九格，四周各留四格放置端口引线和编号。
-        val extent = minOf(maxWidth, maxHeight)
-        val cell = extent / 17
-        val labelDistance = minOf(cell * 5.9f, extent / 2 - 19.dp)
-        Box(Modifier.size(extent).clip(FieldShape).background(Color(0xffeef3f8)), contentAlignment = Alignment.Center) {
-            Canvas(Modifier.matchParentSize()) {
-                val step = size.width / 17f
-                val side = step * 9
-                val factor = side / maxOf(image.width, image.height)
-                val bounds = Size(image.width * factor, image.height * factor)
-                val origin = Offset(center.x - bounds.width / 2, center.y - bounds.height / 2)
-                drawRect(stripes, origin, bounds, alpha = .45f, colorFilter = ColorFilter.tint(Color(0xff7dd3fc)))
-                drawImage(
-                    image,
-                    dstOffset = IntOffset(origin.x.roundToInt(), origin.y.roundToInt()),
-                    dstSize = IntSize(bounds.width.roundToInt(), bounds.height.roundToInt()),
-                    filterQuality = FilterQuality.Medium,
-                )
-                val grid = Color(0x385c6773)
-                repeat(18) { index ->
-                    val at = step * index
-                    drawLine(grid, Offset(at, 0f), Offset(at, size.height), 1.dp.toPx())
-                    drawLine(grid, Offset(0f, at), Offset(size.width, at), 1.dp.toPx())
-                }
-                if (device.isCore) repeat(6) { index ->
-                    val direction = if (index < 3) -1 else 1
-                    val y = center.y + (index % 3 - 1) * 3 * step
-                    val start = Offset(center.x + direction * step * 4.58f, y)
-                    drawLine(PortGold, start, Offset(center.x + direction * labelDistance.toPx(), y), 1.5.dp.toPx())
-                    drawCircle(PortGold, 4.5.dp.toPx(), start)
-                    drawCircle(Color.White, 3.dp.toPx(), start)
-                }
-            }
-            if (device.isCore) repeat(6) { index ->
-                val x = if (index < 3) -labelDistance else labelDistance
-                val y = cell * ((index % 3 - 1) * 3)
-                Box(
-                    Modifier.offset(x, y).size(36.dp, 23.dp).clip(FieldShape).background(Color.White)
-                        .border(1.dp, PortGold, FieldShape).clickable { onPort(index) },
-                    contentAlignment = Alignment.Center,
-                ) { InspectorText("P${index + 1}", size = 12, bold = true) }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DeviceProperties(
-    editor: BeltEditorState,
-    device: BeltDevice,
-    module: WorldModule?,
-    modifier: Modifier,
-    close: () -> Unit,
-) {
-    BoxWithConstraints(modifier.border(1.dp, Outline).background(Color(0xfffafafa)).padding(10.dp)) {
-        val compact = maxWidth < 340.dp
-        val scroll = if (constraints.hasBoundedHeight) Modifier.verticalScroll(rememberScrollState()) else Modifier
-        Column(Modifier.fillMaxWidth().then(scroll), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(
-                Modifier.fillMaxWidth().background(Surface, FieldShape).border(1.dp, Outline, FieldShape)
-                    .padding(horizontal = 12.dp, vertical = 11.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    InspectorText(device.label, size = 15, bold = true)
-                    BasicText(
-                        "设备编号${device.id}",
-                        style = TextStyle(fontSize = 10.sp, color = Color(0xff8795a8), fontFamily = FontFamily.Monospace),
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                InspectorAction("移动", "move", compact = compact) {
-                    close()
-                    editor.move(device)
-                }
-                InspectorAction("删除", "trash-2", compact = compact, enabled = !device.isCore) {
-                    close()
-                    editor.removeSelection()
-                }
-            }
-            if (device.isCore) {
-                InspectorSection("出口网卡") {
-                    val avatar = rememberPlannerImage("3d-top-view/avatar/${plannerSprite(device.kind)}.webp")
-                    repeat(6) { index ->
-                        val source = editor.draft.sources[index]
-                        Row(
-                            Modifier.fillMaxWidth().heightIn(min = 52.dp).clip(FieldShape).background(Surface)
-                                .border(1.dp, Outline, FieldShape).clickable { editor.sourceIndex = index }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(
-                                Modifier.size(56.dp, 32.dp).background(Color.White, FieldShape)
-                                    .border(1.dp, PortGold.copy(alpha = .55f), FieldShape),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Image(avatar, null, Modifier.size(22.dp))
-                                InspectorText("P${index + 1}", size = 12, bold = true)
+                    if (index != null) {
+                        val sources = listOf(null, "") + world.interfaces.filter(String::isNotEmpty).distinct().sorted()
+                        for (source in sources) {
+                            val current = editor.draft.sources[index] == source
+                            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp))
+                                .background(if (current) p.selected else p.paper)
+                                .clickable(enabled = !busy) { editor.chooseSource(index, source) }.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Caption(source.sourceLabel(), Modifier.weight(1f), 13, if (current) p.accent else p.ink, current)
+                                if (current) PlannerIcon("check", 16.dp, p.accent)
                             }
-                            if (source == null) {
-                                Canvas(Modifier.size(22.dp)) {
-                                    val dash = PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 2.dp.toPx()))
-                                    drawCircle(Muted, 9.dp.toPx(), style = Stroke(1.6.dp.toPx(), pathEffect = dash))
+                        }
+                        return@MapBubble
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Action(if (editor.configuring) "收起" else if (device.isCore) "选择出口" else "设备属性",
+                            Modifier.weight(1f), p.accent) { editor.configuring = !editor.configuring }
+                        Action("移动", Modifier.weight(.7f), p.ink, !busy) { editor.move(device) }
+                        if (!device.isCore) Action("删除", Modifier.weight(.7f), p.error, !busy) { editor.removeSelection() }
+                    }
+                    if (editor.configuring) {
+                        if (device.isCore) {
+                            for (output in device.sockets().filter(BeltSocket::output)) {
+                                val slot = output.port.index
+                                Action("P${slot + 1}，${editor.draft.sources[slot].sourceLabel()}", Modifier.fillMaxWidth(), p.ink) {
+                                    editor.sourceIndex = slot
+                                    editor.configuring = false
                                 }
-                            } else PlannerIcon("check", 22.dp, Accent)
-                            InspectorText(source.sourceLabel(), Modifier.weight(1f))
-                            InspectorAction("清除", "trash-2", compact, source != null, small = true) {
-                                editor.chooseSource(index, null)
                             }
+                        } else if (module != null && !module.kind.external) {
+                            val ui = worldModuleUis[module.kind]
+                            ui?.EditorPresentation(module)?.let { ModuleEditorSummary(it) }
+                            ui?.EditorProperties(module) { if (!busy) editor.configure(device, it) }
+                            val recipes = module.kind.recipes
+                            if (recipes.isNotEmpty()) Caption("配方", size = 13, color = p.muted, bold = true)
+                            for (recipe in recipes) WorldRecipeRow(recipe, active = module.recipe == recipe)
                         }
                     }
                 }
-            } else if (module != null && !module.kind.external) {
-                val ui = worldModuleUis[module.kind]
-                ui?.EditorPresentation(module)?.let { ModuleEditorSummary(it) }
-                val recipes = module.kind.recipes
-                if (recipes.isNotEmpty()) {
-                    InspectorText("配方", size = 14, bold = true)
-                    recipes.forEach { recipe ->
-                        WorldRecipeRow(recipe, active = module.recipe == recipe)
-                    }
-                }
-                ui?.EditorProperties(module) { editor.configure(device, it) }
-            }
-        }
-    }
-}
-
-@Composable
-private fun InspectorAction(
-    label: String,
-    icon: String,
-    compact: Boolean,
-    enabled: Boolean = true,
-    small: Boolean = false,
-    onClick: () -> Unit,
-) {
-    val color = if (icon == "trash-2") Danger else Ink
-    val height = if (small) 32.dp else 36.dp
-    val width = if (compact) height else if (small) 61.dp else 82.dp
-    Row(
-        Modifier.size(width, height).alpha(if (enabled) 1f else .58f).clip(FieldShape)
-            .background(if (small) Color.White else Color(0xfff0f3f7))
-            .border(1.dp, if (small) Color(0xffceadb5) else Outline, FieldShape)
-            .semantics { if (compact) contentDescription = label }
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
-        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        PlannerIcon(icon, 14.dp, color)
-        if (!compact) InspectorText(label, size = 12, color = color)
-    }
-}
-
-@Composable
-private fun InspectorSection(title: String, content: @Composable () -> Unit) {
-    var expanded by remember { mutableStateOf(true) }
-    Column(Modifier.fillMaxWidth().clip(PanelShape).background(Color.White).border(1.dp, Outline, PanelShape)) {
-        Row(
-            Modifier.fillMaxWidth().height(40.dp).clickable { expanded = !expanded }.padding(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
-        ) {
-            PlannerIcon(if (expanded) "chevron-down" else "chevron-right", 14.dp, Muted)
-            InspectorText(title, size = 14, bold = true)
-        }
-        if (expanded) {
-            Spacer(Modifier.fillMaxWidth().height(1.dp).background(Line))
-            Column(Modifier.fillMaxWidth().padding(9.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                content()
             }
         }
     }
@@ -408,40 +169,32 @@ private fun String?.sourceLabel() = when (this) {
 }
 
 @Composable
-private fun SourceChooser(editor: BeltEditorState, index: Int, interfaces: List<String>) {
-    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .38f)), contentAlignment = Alignment.Center) {
-        Box(Modifier.matchParentSize().pointerInput(editor) { detectTapGestures { editor.sourceIndex = null } })
-        Column(
-            Modifier.padding(8.dp).widthIn(max = 340.dp).fillMaxWidth()
-                .shadow(18.dp, PanelShape).background(Color.White).border(1.dp, Line, PanelShape).padding(14.dp),
-        ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                InspectorText("P${index + 1}选择网卡", Modifier.weight(1f), 15, bold = true)
-                WindowButton("x", "关闭") { editor.sourceIndex = null }
-            }
-            val choices = listOf(null, "") + interfaces.filter(String::isNotEmpty).distinct().sorted()
-            Column(
-                Modifier.fillMaxWidth().padding(top = 10.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                for (choice in choices) {
-                    val selected = choice == editor.draft.sources[index]
-                    Row(
-                        Modifier.fillMaxWidth().heightIn(min = 40.dp).clip(FieldShape)
-                            .background(if (selected) Color(0xffe3f1fb) else Surface)
-                            .border(1.dp, if (selected) Accent else Line, FieldShape)
-                            .clickable(role = Role.RadioButton) {
-                                editor.chooseSource(index, choice)
-                            }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        InspectorText(choice.sourceLabel(), Modifier.weight(1f))
-                        if (selected) PlannerIcon("check", 16.dp, Accent)
-                    }
+private fun Action(label: String, modifier: Modifier, color: Color, enabled: Boolean = true, click: () -> Unit) {
+    Box(modifier.clip(RoundedCornerShape(10.dp)).background(color.copy(alpha = .085f))
+        .clickable(enabled = enabled, onClick = click).heightIn(min = 38.dp).padding(4.dp),
+        contentAlignment = Alignment.Center) {
+        Caption(label, size = 12, color = if (enabled) color else plannerPaint().rim, bold = true, lines = 2, center = true)
+    }
+}
+
+@Composable
+internal fun FlowContents(flows: List<WorldBeltFlow>) {
+    val p = plannerPaint()
+    Column(Modifier.fillMaxWidth().background(p.board, RoundedCornerShape(12.dp)).padding(9.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        if (flows.isEmpty()) Caption("暂无数据流", size = 12, color = p.muted)
+        for (flow in flows) {
+            val tint = if (flow.supplyCount > 0) p.live else p.accent
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                Box(Modifier.width(4.dp).height(30.dp).background(tint, CircleShape))
+                Column(Modifier.weight(1f)) {
+                    Caption(flow.name.ifBlank { flow.type.label }, size = 13, bold = true, lines = 2)
+                    Caption("${flow.type.label}#${flow.id}", size = 11, color = p.muted)
                 }
+                Caption("需求${flow.demandCount}", size = 11, color = p.muted)
+                Caption("供给${flow.supplyCount}", size = 11, color = tint, bold = true)
             }
         }
     }
 }
-

@@ -38,7 +38,7 @@ import io.github.bszapp.wifitoolbox.ui.world.modules.oneWayValve.OneWayValveModu
 data class WorldModuleEditorPresentation(
     val name: String?,
     val caption: String?,
-    val captionColor: Color = Color(0xff64748b),
+    val captionColor: Color = Color.Unspecified,
 )
 
 interface WorldModuleUi {

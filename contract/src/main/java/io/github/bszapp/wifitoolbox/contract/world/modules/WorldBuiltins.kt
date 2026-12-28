@@ -28,7 +28,6 @@ object JunctionModule : BuiltinContract("junction", "分汇流器") {
         ),
         internalPortGroups = listOf(junctionPorts.map(WorldModulePort::id)),
         fixedRotation = true,
-        directSocketConnection = true,
     )
 }
 
@@ -53,9 +52,10 @@ object FilterModule : BuiltinContract("filter", "过滤器") {
 }
 
 object OneWayValveModule : BuiltinContract("oneWayValve", "单向阀") {
-    override val ports = listOf(WorldModulePort("in", LINE, LEFT), WorldModulePort("out", LINE, RIGHT))
+    override val ports = listOf(WorldModulePort("in", INPUT), WorldModulePort("out", OUTPUT))
     override val map = WorldModuleMap(
         sprite = "item_log_admission",
+        inlineValve = true,
         ports = mapOf(
             "in" to listOf(WorldModuleMapSocket(0, 0, WorldBeltEdge.NORTH)),
             "out" to listOf(WorldModuleMapSocket(0, 0, WorldBeltEdge.SOUTH)),
@@ -77,4 +77,3 @@ object ControlValveModule : BuiltinContract("controlValve", "逻辑控制阀") {
         ),
     )
 }
-

@@ -98,6 +98,7 @@ internal class WorldRouter {
             coreSources = coreSources,
             corePlacement = corePlacement,
             paused = patch.paused ?: topology.paused,
+            previous = topology,
         )
         return PreparedPatch(candidate, addedModuleIds)
     }
@@ -108,14 +109,17 @@ internal class WorldRouter {
 
     fun snapshot(
         interfaces: List<String>,
-        flows: Map<WorldCell, List<WorldBeltFlow>>,
+        potentials: List<WorldPotentialView>,
         display: (WorldModule) -> WorldModule = { it },
     ): WorldSnapshot {
         val current = WorldSnapshot(
             revision = published.revision,
             modules = topology.modules.values.map(display),
             belts = topology.belts.values.toList(),
-            beltFlows = topology.belts.keys.map { cell -> WorldBeltFlows(cell, flows[cell].orEmpty()) },
+            beltFlows = potentials.flatMap { p -> p.belts.map { WorldBeltFlows(it, p.flows) } },
+            sockets = topology.sockets,
+            valves = topology.valves.values.toList(),
+            connections = potentials,
             physicalConnections = topology.physicalConnections.values.toList(),
             corePlacement = topology.corePlacement,
             coreSources = topology.coreSources.entries.sortedBy { it.key }.map { WorldCoreSource(it.key, it.value) },

@@ -112,6 +112,7 @@ internal class WorldFlowRuntime(
         val port: WorldPort,
         override val type: FlowType,
         val name: String,
+        val copiedFrom: Long?,
     ) : WorldPublishedFlow {
         val id = nextFlow++
         val supplies = mutableMapOf<String, Supply>()
@@ -180,8 +181,9 @@ internal class WorldFlowRuntime(
         type: FlowType,
         contributors: Set<Long>,
         name: String,
+        copiedFrom: Long? = null,
     ): Publication {
-        val publication = Publication(port, type, name)
+        val publication = Publication(port, type, name, copiedFrom)
         flows[publication.id] = publication
         references.getOrPut(port) { mutableMapOf() }[publication.id] = contributors
         return publication
@@ -267,28 +269,39 @@ internal class WorldFlowRuntime(
         val outputs = contract.outputPorts.mapTo(mutableSetOf()) { it.id }
         val access = Access(item.id, ports, outputs, changed)
         modules[item.id] = access
-        for (port in contract.inputPorts) {
-            val physical = ports.getValue(port.id)
-            inputs[physical] = Input(physical)
+        if (!contract.map.inlineValve) {
+            for (port in contract.inputPorts) {
+                val logical = ports.getValue(port.id)
+                inputs[logical] = Input(logical)
+            }
         }
-        when (contract) {
-            OneWayValveModule -> {
-                val input = Input(ports.getValue("in"))
-                inputs[input.port] = input
-                valves[item.id] = Valve(input, ports.getValue("out"))
-                propagation[input.port] = emptyMap()
-            }
-            FilterModule, ControlValveModule -> {
-                propagation[ports.getValue("a")] = emptyMap()
-                propagation[ports.getValue("b")] = emptyMap()
-            }
+        if (contract == FilterModule || contract == ControlValveModule) {
+            propagation[ports.getValue("a")] = emptyMap()
+            propagation[ports.getValue("b")] = emptyMap()
         }
         access
     }
 
+    /** 仅在补丁提交时同步阀。保留下来的阀继续持有复制流、需求配对和最近交付的观察。 */
+    fun syncValves(topology: WorldTopology) = synchronized(lock) {
+        for (id in valves.keys - topology.valves.keys) {
+            val valve = valves.remove(id)!!
+            inputs.remove(valve.input.port)
+            propagation.remove(valve.input.port)
+            references.remove(valve.output)
+            valve.close()
+        }
+        for ((id, node) in topology.valves) {
+            if (id in valves) continue
+            val input = Input(node.input)
+            inputs[node.input] = input
+            propagation[node.input] = emptyMap()
+            valves[id] = Valve(input, node.output)
+        }
+    }
+
     fun removeModule(id: Long) = synchronized(lock) {
         val module = modules.remove(id) ?: return@synchronized
-        valves.remove(id)
         for (port in module.ports.values) {
             inputs.remove(port)
             propagation.remove(port)
@@ -309,13 +322,19 @@ internal class WorldFlowRuntime(
         return result
     }
 
-    fun connectionFlows(): Map<WorldCell, List<WorldBeltFlow>> = synchronized(lock) {
-        router.topology.belts.values.associate { belt ->
-            val visible = linkedMapOf<Long, Observation>()
-            router.topology.beltPotential(belt.cell).forEach { port -> visible.putAll(observe(port)) }
-            belt.cell to visible.entries.sortedBy { it.key }.map { (id, observation) ->
-                WorldBeltFlow(id, observation.type, observation.name)
-            }
+    /** 每个真实电位只合并一次。供给取当下公布集合，不能用需求或模块工作状态推断。 */
+    fun connectionFlows(): List<WorldPotentialView> = synchronized(lock) {
+        val views = mutableMapOf<Long, WorldBeltFlow>()
+        router.topology.potentials.map { potential ->
+            val ids = sortedSetOf<Long>()
+            for (port in potential.ports) references[port]?.let { ids.addAll(it.keys) }
+            if (ids.isEmpty()) potential else potential.copy(flows = ids.map { id ->
+                views.getOrPut(id) {
+                    val flow = flows.getValue(id)
+                    WorldBeltFlow(id, flow.type, flow.name, flow.port, flow.demands.value.size,
+                        flow.supplies.size, flow.copiedFrom)
+                }
+            })
         }
     }
 
@@ -336,6 +355,11 @@ internal class WorldFlowRuntime(
     private inner class Valve(val input: Input, val output: WorldPort) {
         private val copies = linkedMapOf<Long, CopyFlow>()
 
+        fun close() {
+            copies.values.forEach { it.publication.close() }
+            copies.clear()
+        }
+
         fun propagate() {
             val eligible = propagation.getValue(input.port).filterValues { output.moduleId !in it.contributors }
             for (original in copies.keys - eligible.keys) {
@@ -346,7 +370,7 @@ internal class WorldFlowRuntime(
             for ((original, observation) in eligible) {
                 val contributors = observation.contributors + output.moduleId
                 val copy = copies.getOrPut(original) {
-                    CopyFlow(publish(output, observation.type, contributors, observation.name))
+                    CopyFlow(publish(output, observation.type, contributors, observation.name, original))
                 }
                 references.getValue(output)[copy.publication.id] = contributors
                 updateSupplies(copy)
@@ -385,14 +409,12 @@ internal class WorldFlowRuntime(
     }
 
     fun configure(id: Long) = synchronized(lock) {
-        val configuration = router.topology.modules.getValue(id).configuration
-        if (configuration is WorldConfiguration.Valve) valves.getValue(id).select(configuration.limit)
+        router.topology.valves[id]?.let { valves.getValue(id).select(it.limit) }
     }
 
     private fun propagate(module: WorldModule) {
         val ports = modules.getValue(module.id).ports
         val allowed: (FlowType) -> Boolean = when (worldModuleContract(module.kind)) {
-            OneWayValveModule -> return valves.getValue(module.id).propagate()
             FilterModule -> (module.configuration as WorldConfiguration.Filter).types::contains
             ControlValveModule -> {
                 val open = isOpen(module.id)
@@ -440,7 +462,7 @@ internal class WorldFlowRuntime(
 
         // 3. 两个方向只读已交付的观察记录。
         for (id in observations.keys.mapTo(linkedSetOf()) { it.moduleId }) {
-            synchronized(lock) { propagate(topology.modules.getValue(id)) }
+            synchronized(lock) { valves[id]?.propagate() ?: propagate(topology.modules.getValue(id)) }
         }
 
         // 4. 先分别汇总所有流，避免本轮单向阀选取影响其他汇总。
@@ -460,7 +482,14 @@ internal class WorldFlowRuntime(
     }
 
     override fun close() {
-        synchronized(lock) { modules.keys.toList().forEach(::removeModule) }
+        synchronized(lock) {
+            modules.keys.toList().forEach(::removeModule)
+            valves.values.forEach { it.close() }
+            valves.clear()
+            inputs.clear()
+            references.clear()
+            propagation.clear()
+        }
         adapters.close()
         backends.close()
     }

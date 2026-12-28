@@ -169,7 +169,7 @@ private fun BeltDevice.lineSockets(): List<BeltSocket> {
     val kind = kind ?: return emptyList()
     val contract = worldModuleContract(kind)
     val sockets = sockets()
-    return contract.ports.filter { it.direction == LINE }.mapNotNull { definition ->
+    return contract.ports.filter { contract.map.inlineValve || it.direction == LINE }.mapNotNull { definition ->
         val index = contract.physicalPortIndex(definition.id)
         sockets.find { it.port.side == definition.side && it.port.index == index }
     }
@@ -179,6 +179,10 @@ private fun BeltDraft.beltPlacement(device: BeltDevice): BeltPlacement {
     val affected = belts.keys.filterTo(linkedSetOf(), device::contains)
     if (affected.isEmpty()) return BeltPlacement.Clear
     if (device.junction) return BeltPlacement.Insert(affected, emptyList())
+    // 单格器件可以直接替换两端都紧贴模块的末节传送带，无需再补一格引线。
+    if (device.singleCell && device.lineSockets().size == 2 && device.sockets().all { socket ->
+            belts.getValue(device.center).connects(socket.outward.x, socket.outward.y)
+        }) return BeltPlacement.Insert(affected, emptyList())
 
     val lineSockets = device.lineSockets()
     if (lineSockets.size < 2) return BeltPlacement.Blocked
@@ -340,11 +344,16 @@ internal class BeltEditorState(session: BeltSession) {
         private set
     var candidateAnchor by mutableStateOf<BeltCell?>(null)
         private set
-    var palette by mutableStateOf(false)
-    var panel by mutableStateOf(PlannerPanel.Placement)
-        private set
+    var menu by mutableStateOf<PlannerMenu?>(null)
+    var outlet by mutableStateOf<WorldPort?>(null)
+    val selectedRoute by derivedStateOf {
+        if (previewActive || selecting) emptySet() else selected?.cell?.let(draft::beltComponent).orEmpty()
+    }
     var configuring by mutableStateOf(false)
     var sourceIndex by mutableStateOf<Int?>(null)
+    val activeSocket get() = outlet?.let(sockets::get) ?: sourceIndex?.let { index ->
+        sockets.values.find { it.port.moduleId == 0L && it.output && it.port.index == index }
+    }
     var mouse by mutableStateOf(false)
     var selecting by mutableStateOf(false)
     var marquee by mutableStateOf<Pair<Offset, Offset>?>(null)
@@ -536,12 +545,24 @@ internal class BeltEditorState(session: BeltSession) {
             hit.device?.id?.let { id -> draft.devices.find { it.id == id }?.let { BeltHit(device = it) } }
                 ?: hit.cell?.takeIf { it in draft.belts }?.let { BeltHit(cell = it) }
         }
-        if (selected == null) configuring = false
+        if (selected == null) clearInspector()
+        selection = selection.intersect(draft.devices.mapTo(mutableSetOf()) { it.id })
+        selectedBelts = selectedBelts.intersect(draft.belts.keys)
     }
 
-    fun openPanel(target: PlannerPanel) {
-        palette = panel != target || !palette
-        panel = target
+    private fun clearInspector() {
+        configuring = false
+        sourceIndex = null
+        outlet = null
+    }
+
+    fun openMenu(target: PlannerMenu) {
+        menu = if (menu == target) null else target
+    }
+
+    fun locateCore() {
+        menu = null
+        draft.devices.find { it.isCore }?.let { camera = camera.centered(it.center.point) }
     }
 
     fun undo() { if (canUndo) submit(BeltIntent.Undo) }
@@ -561,8 +582,8 @@ internal class BeltEditorState(session: BeltSession) {
         stroke = null
         hover = null
         wiring = false
-        configuring = false
-        sourceIndex = null
+        menu = null
+        clearInspector()
         selecting = false
         reverse = false
         marquee = null
@@ -748,11 +769,12 @@ internal class BeltEditorState(session: BeltSession) {
     private fun snapPreviewRotation(device: BeltDevice): BeltDevice {
         if (device.junction) return device.copy(turns = 0)
         if (device.id >= 0) return device
-        val otherSockets = draft.devices.filter { it.id != device.id }.flatMap(BeltDevice::sockets)
+        val otherSockets = draft.devices.filter { it.id != device.id && (device.singleCell || it.singleCell) }
+            .flatMap(BeltDevice::sockets)
         fun score(candidate: BeltDevice): Int = candidate.sockets().sumOf { socket ->
             val belt = draft.belts[socket.outside]
             val beltScore = if (belt?.connects(-socket.outward.x, -socket.outward.y) == true) 2 else 0
-            val deviceScore = if (otherSockets.any { it.outside == socket.outside || it.cell == socket.outside }) 1 else 0
+            val deviceScore = if (otherSockets.any { it.cell == socket.outside && it.outside == socket.cell }) 1 else 0
             beltScore + deviceScore
         }
         val candidates = (0..3).map { turns -> device.copy(turns = turns) }
@@ -1108,8 +1130,9 @@ internal class BeltEditorState(session: BeltSession) {
             }
             return
         }
-        if (hit == null) return
-        if (hit == selected) {
+        if (selecting) return
+        clearInspector()
+        if (hit == selected && hit != null) {
             if (openInspectorOnSecondClick) configuring = true else selected = null
             return
         }
@@ -1139,14 +1162,19 @@ internal class BeltEditorState(session: BeltSession) {
             }
             return
         }
-        val socketDevice = hit?.let { socket -> devices.find { it.id == socket.port.moduleId } }
-        if (!selecting && hit?.output == true && socketDevice?.isCore == true) {
-            selected = BeltHit(device = socketDevice)
-            configuring = true
-            sourceIndex = hit.port.index
-            return
-        }
         val hits = hitsAt(point)
+        // 只有布线时允许吸附到口外一格，点选时该格属于实际放在那里的物件。
+        val device = hits.singleOrNull()?.device
+        if (!selecting && device != null) {
+            val socket = device.sockets().filter { it.output && it.cell == point.beltCell() }
+                .minByOrNull { (it.outside.point - point).getDistanceSquared() }
+            if (socket != null && (!device.singleCell || (socket.outside.point - point).getDistance() < .8f)) {
+                resetTools()
+                selected = BeltHit(device = device)
+                if (device.isCore) sourceIndex = socket.port.index else outlet = socket.port
+                return
+            }
+        }
         if (hits.size > 1) showCandidates(hits, point.beltCell(), BeltCandidateAction.Select)
         else select(hits.singleOrNull())
     }
@@ -1233,6 +1261,7 @@ private fun inverseAction(
 internal fun WorldBeltEditor(
     world: WorldSnapshot,
     commands: WorldCommands,
+    bottom: androidx.compose.ui.unit.Dp,
     applyPatch: suspend (WorldPatch) -> WorldPatchResult,
 ) {
     val editor = rememberSaveable(saver = Saver<BeltEditorState, BeltSession>(
@@ -1371,7 +1400,7 @@ internal fun WorldBeltEditor(
                 if (intent.value == null && current == null ||
                     intent.value != null && reusable != null && reusable == current
                 ) {
-                    editor.sourceIndex = null
+                    editor.select(null)
                     return@submit
                 }
                 val add = intent.value != null && reusable == null
@@ -1395,7 +1424,7 @@ internal fun WorldBeltEditor(
                     addModules = additions,
                     removeModules = if (removeOld) listOf(current) else emptyList(),
                     coreSources = listOf(WorldCoreSourceChange(intent.index, targetRef)),
-                ), onSuccess = { editor.sourceIndex = null })
+                ), onSuccess = { editor.select(null) })
             }
         }
     }
@@ -1410,17 +1439,15 @@ internal fun WorldBeltEditor(
         projectedMap = nextMap
         if (acceptedRevision == world.revision) acceptedRevision = null
     }
-    BackHandler(enabled = editor.sourceIndex != null || editor.configuring || editor.candidates.isNotEmpty() ||
-        editor.palette || editor.toolActive) {
+    BackHandler(enabled = editor.menu != null || editor.candidates.isNotEmpty() || editor.toolActive) {
         when {
-            editor.sourceIndex != null -> editor.sourceIndex = null
-            editor.configuring -> editor.configuring = false
+            editor.menu != null -> editor.menu = null
             editor.candidates.isNotEmpty() -> editor.dismissCandidates()
-            editor.palette -> editor.palette = false
-            editor.toolActive -> editor.cancel()
+            editor.configuring -> editor.configuring = false
+            else -> editor.cancel()
         }
     }
-    WorldPlannerWorkbench(editor, world, commands.busy) {
+    WorldPlannerWorkbench(editor, world, commands.busy, bottom) {
         execute(WorldPatch(paused = !world.paused))
     }
 }

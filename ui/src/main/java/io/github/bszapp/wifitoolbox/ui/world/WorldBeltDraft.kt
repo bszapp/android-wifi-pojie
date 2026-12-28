@@ -4,12 +4,13 @@ import android.os.Parcelable
 import androidx.compose.ui.geometry.Offset
 import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import io.github.bszapp.wifitoolbox.contract.world.WorldConfiguration
+import io.github.bszapp.wifitoolbox.contract.world.WorldCorePlacement
+import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
 import io.github.bszapp.wifitoolbox.contract.world.WorldBeltType
 import io.github.bszapp.wifitoolbox.contract.world.WorldBeltEdge
 import io.github.bszapp.wifitoolbox.contract.world.WorldCell
 import io.github.bszapp.wifitoolbox.contract.world.WorldBeltFlow
 import io.github.bszapp.wifitoolbox.contract.world.WorldPort
-import io.github.bszapp.wifitoolbox.contract.world.WorldPortSide
 import io.github.bszapp.wifitoolbox.contract.world.modules.mappedSockets
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import kotlinx.parcelize.Parcelize
@@ -53,9 +54,10 @@ internal data class BeltSocket(
     val outward: BeltCell,
     val flexible: Boolean,
     val label: String? = null,
+    val direction: WorldModulePortDirection,
 ) {
     val outside get() = cell + outward
-    val output get() = port.side == WorldPortSide.RIGHT
+    val output get() = direction == WorldModulePortDirection.OUTPUT
 }
 
 @Parcelize
@@ -69,7 +71,8 @@ internal data class BeltDevice(
 ) : Parcelable {
     val isCore get() = kind == null
     private val map get() = kind?.let(::worldModuleContract)?.map
-    val junction get() = map?.directSocketConnection == true
+    val singleCell get() = map?.singleCell == true
+    val junction get() = singleCell && map?.fixedRotation == true
     val label get() = name
     val halfWidth get() = when {
         isCore -> 4
@@ -94,37 +97,21 @@ internal data class BeltDevice(
 
     fun sockets(): List<BeltSocket> = buildList {
         val socketTurns = effectiveTurns
-        fun socket(side: WorldPortSide, index: Int, local: BeltCell, normal: BeltCell, flexible: Boolean = false, label: String? = null) {
-            add(BeltSocket(
-                WorldPort(id, side, index),
-                center + local.rotated(socketTurns),
-                normal.rotated(socketTurns),
-                flexible,
-                label,
-            ))
-        }
         if (isCore) {
-            for (side in 0..1) {
-                val sign = 2 * side - 1
-                repeat(3) { row ->
-                    socket(WorldPortSide.RIGHT, side * 3 + row, BeltCell(sign * 4, 3 * (row - 1)), BeltCell(sign, 0))
-                }
-                repeat(7) { column ->
-                    socket(WorldPortSide.LEFT, side * 7 + column, BeltCell(column - 3, sign * 4), BeltCell(0, sign))
-                }
+            for (socket in WorldCorePlacement(center.x, center.y, socketTurns).sockets()) {
+                add(BeltSocket(socket.mapPort, socket.cell.beltCell(), BeltCell(socket.outward.dx, socket.outward.dy),
+                    false, socket.portId.takeIf { socket.direction == WorldModulePortDirection.OUTPUT }, socket.direction))
             }
         } else {
             val contract = worldModuleContract(checkNotNull(kind))
             contract.mappedSockets().forEach { mapped ->
                 val value = mapped.socket
-                socket(
-                    mapped.port.side,
-                    mapped.index,
-                    BeltCell(value.x, value.y),
-                    BeltCell(value.outward.dx, value.outward.dy),
-                    value.flexible,
-                    value.label,
-                )
+                add(BeltSocket(
+                    WorldPort(id, mapped.port.side, mapped.index),
+                    center + BeltCell(value.x, value.y).rotated(socketTurns),
+                    BeltCell(value.outward.dx, value.outward.dy).rotated(socketTurns),
+                    value.flexible, value.label, mapped.port.direction,
+                ))
             }
         }
     }
@@ -286,4 +273,3 @@ internal data class BeltDraft(
         return null
     }
 }
-

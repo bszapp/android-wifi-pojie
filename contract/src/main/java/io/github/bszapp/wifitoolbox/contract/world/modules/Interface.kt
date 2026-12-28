@@ -43,8 +43,10 @@ data class WorldModuleMap(
     val ports: Map<String, List<WorldModuleMapSocket>>,
     val internalPortGroups: List<List<String>> = emptyList(),
     val fixedRotation: Boolean = false,
-    val directSocketConnection: Boolean = false,
-)
+    val inlineValve: Boolean = false,
+) {
+    val singleCell: Boolean = ports.values.all { sockets -> sockets.all { it.x == 0 && it.y == 0 } }
+}
 
 data class WorldMappedSocket(
     val port: WorldModulePort,

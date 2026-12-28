@@ -1,6 +1,5 @@
 package io.github.bszapp.wifitoolbox.ui.world
 
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
@@ -8,35 +7,27 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
-import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 
-@Composable
-internal fun rememberPlannerImage(path: String): ImageBitmap {
-    val assets = LocalContext.current.assets
-    return remember(assets, path) {
-        assets.open("industrial-planner/$path").use { stream ->
-            requireNotNull(BitmapFactory.decodeStream(stream)).asImageBitmap()
-        }
-    }
-}
-
-internal fun plannerSprite(kind: ModuleKind?): String =
-    kind?.let { worldModuleContract(it).map.sprite } ?: "item_port_sp_hub_1"
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 // WorkbenchIcon所使用的Lucide、MDI与Material Symbols路径。许可随资源提供。
 private val iconPaths = mapOf(
+    "more" to "M5 12h.2M12 12h.2M19 12h.2M5 11.5v1M12 11.5v1M19 11.5v1",
+    "locate" to "M12 4a8 8 0 1 1 0 16a8 8 0 1 1 0 -16M12 1v5M12 18v5M1 12h5M18 12h5M12 10a2 2 0 1 1 0 4a2 2 0 1 1 0 -4",
+    "help" to "M12 2a10 10 0 1 1 0 20a10 10 0 1 1 0 -20M9 9a3 3 0 1 1 4 3c-1 .5 -1 1 -1 2M12 17v.2",
+    "plus" to "M5 12h14M12 5v14",
+    "minus" to "M5 12h14",
+    "cube" to "M12 2l9 5v10l-9 5l-9 -5V7ZM3 7l9 5l9 -5M12 12v10",
+    "back" to "M4 12h16M11 5l-7 7l7 7",
+    "topology" to "M3 9h6v6H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3m3-6h-3v12h3",
     "drafting-compass" to "m12.99 6.74l1.93 3.44M19.136 12a10 10 0 0 1-14.271 0M21 21l-2.16-3.84M3 21l8.02-14.26 M10 5a2 2 0 1 0 4 0a2 2 0 1 0 -4 0",
     "square" to "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2Z",
     "package-2" to "M12 3v6m4.76-6a2 2 0 0 1 1.8 1.1l2.23 4.479a2 2 0 0 1 .21.891V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9.472a2 2 0 0 1 .211-.894L5.45 4.1A2 2 0 0 1 7.24 3zM3.054 9.013h17.893",
@@ -67,7 +58,7 @@ private val iconPaths = mapOf(
 )
 
 @Composable
-internal fun PlannerIcon(name: String, size: Dp = 20.dp, color: Color = Color(0xff334155)) {
+internal fun PlannerIcon(name: String, size: Dp = 20.dp, color: Color = MiuixTheme.colorScheme.onSurfaceSecondary) {
     val icon = remember(name) { PathParser().parsePathString(iconPaths.getValue(name)).toPath() }
     val filled = name == "selection" || name.endsWith("-rounded")
     Canvas(Modifier.size(size)) {

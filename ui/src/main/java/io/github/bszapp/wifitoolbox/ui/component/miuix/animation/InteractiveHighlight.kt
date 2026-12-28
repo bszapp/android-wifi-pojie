@@ -1,6 +1,5 @@
 package io.github.bszapp.wifitoolbox.ui.component.miuix.animation
 
-import android.graphics.RuntimeShader
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.Animatable
@@ -13,14 +12,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ShaderBrush
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.util.fastCoerceIn
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import io.github.bszapp.wifitoolbox.ui.component.miuix.modifier.inspectDragGestures
 import org.intellij.lang.annotations.Language
+import top.yukonga.miuix.kmp.shader.RuntimeShader
+import top.yukonga.miuix.kmp.shader.asBrush
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 class InteractiveHighlight(
@@ -68,7 +67,7 @@ class InteractiveHighlight(
                 shader.apply {
                     val position = position(size, positionAnimation.value)
                     setFloatUniform("size", size.width, size.height)
-                    setColorUniform("color", Color.White.copy(0.12f * progress).toArgb())
+                    setColorUniform("color", Color.White.copy(0.12f * progress))
                     setFloatUniform("radius", size.minDimension * 1.2f)
                     setFloatUniform(
                         "position",
@@ -77,7 +76,7 @@ class InteractiveHighlight(
                     )
                 }
                 drawRect(
-                    ShaderBrush(shader),
+                    shader.asBrush(),
                     blendMode = BlendMode.Plus
                 )
             }

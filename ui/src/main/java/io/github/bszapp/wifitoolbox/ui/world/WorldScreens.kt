@@ -25,7 +25,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
+
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -66,13 +66,12 @@ internal fun WorldRoutesScreen(controller: IWorldController, bottom: Dp) {
         }
         return
     }
-    Box(Modifier.fillMaxSize().statusBarsPadding().padding(bottom = bottom)) {
-        WorldBeltEditor(
-            world = state,
-            commands = commands,
-            applyPatch = controller::patch,
-        )
-    }
+    WorldBeltEditor(
+        world = state,
+        commands = commands,
+        bottom = bottom,
+        applyPatch = controller::patch,
+    )
     commands.FailureDialog()
 }
 
@@ -292,4 +291,3 @@ internal fun rememberWorldCommands(): WorldCommands {
 }
 
 internal fun WorldModule.title() = if (kind.external) name else "$name（$id）"
-
