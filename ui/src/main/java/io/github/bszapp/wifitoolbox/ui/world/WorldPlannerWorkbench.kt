@@ -55,7 +55,7 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.capture.CaptureModule
 import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.SecurityAuditModule
 import kotlin.math.roundToInt
 
-internal enum class PlannerMenu { More, Blueprint, History, Help }
+internal enum class PlannerMenu { More, Blueprint, SaveBlueprint, History, Help }
 
 private fun placementGroups(): Map<String, List<ModuleKind>> {
     val logistics = listOf(JunctionModule.kind, LogisticsBridgeModule.kind, FilterModule.kind, OneWayValveModule.kind)
@@ -116,6 +116,10 @@ internal fun WorldPlannerWorkbench(editor: BeltEditorState, world: WorldSnapshot
     val safe = WindowInsets.safeDrawing.asPaddingValues()
     val insets = PaddingValues(start = safe.calculateStartPadding(direction), top = safe.calculateTopPadding(),
         end = safe.calculateEndPadding(direction), bottom = maxOf(bottom, safe.calculateBottomPadding()))
+    if (editor.menu == PlannerMenu.Blueprint || editor.menu == PlannerMenu.SaveBlueprint) {
+        WorldBlueprintLibrary(editor, insets)
+        return
+    }
     if (browsing) {
         WorldTopologyBrowser(world, editor.selected?.device?.id, editor.selected?.cell?.worldCell(),
             editor.activeSocket?.port, insets) { browsing = false }
@@ -273,21 +277,37 @@ private fun BoxScope.PlacementTools(editor: BeltEditorState, busy: Boolean) {
     val message = error ?: when {
         moving -> if (editor.mouse) "左键放置，R旋转" else "拖动到目标位置"
         wire -> if (editor.stroke == null) "点选起点或拖动铺设" else "点选终点或添加拐点"
+        0L in editor.selection -> "选中协议核心，无法复制或保存蓝图"
+        !editor.hasSelection -> "长按空地框选，轻点增减选择"
         else -> "已选${editor.selection.size}台，${editor.selectedBelts.size}节"
     }
-    Row(Modifier.align(Alignment.BottomCenter).padding(horizontal = 10.dp).padding(bottom = 62.dp)
-        .panel(p).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+    val position = Modifier.align(Alignment.BottomCenter).padding(horizontal = 10.dp).padding(bottom = 62.dp).panel(p)
+    if (!moving && multi) {
+        Column(position.padding(5.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Caption(message, Modifier.padding(8.dp, 3.dp), 12, if (0L in editor.selection) p.error else p.muted)
+            Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                ToolIcon("x", "退出批量操作") { editor.resetTools() }
+                ToolIcon("selection", "反向框选", active = editor.reverse) { editor.reverse = !editor.reverse }
+                ToolIcon("move", "移动", !busy && editor.hasSelection) { editor.moveSelection() }
+                ToolIcon("copy", "复制", !busy && editor.canDuplicate) { editor.copySelection() }
+                val enabled = !busy && editor.canDuplicate
+                Row(Modifier.clip(CircleShape).background(if (enabled) p.selected else p.paper)
+                    .clickable(enabled = enabled) { editor.menu = PlannerMenu.SaveBlueprint }
+                    .height(40.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Caption("保存蓝图", size = 13, color = if (enabled) p.accent else p.rim, bold = true)
+                }
+                ToolIcon("trash-2", "删除选择", !busy && editor.hasSelection, tint = p.error) { editor.removeSelection() }
+            }
+        }
+        return
+    }
+    Row(position.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
         ToolIcon("x", "取消", tint = p.error) { editor.cancel() }
         Caption(message, Modifier.padding(horizontal = 6.dp), 12, if (error != null) p.error else p.muted)
         if (moving || editor.stroke != null) {
             if (editor.preview?.junction != true) ToolIcon(if (wire) "repeat-2" else "rotate-ccw",
                 if (wire) "切换折向" else "旋转设备") { editor.rotate() }
             ToolIcon("check", "确认", !busy && error == null, tint = p.accent) { editor.confirm() }
-        } else if (multi) {
-            ToolIcon("selection", "反向框选", active = editor.reverse) { editor.reverse = !editor.reverse }
-            ToolIcon("move", "移动", editor.hasSelection) { editor.moveSelection() }
-            ToolIcon("copy", "复制蓝图", editor.hasSelection && 0L !in editor.selection) { editor.copySelection() }
-            ToolIcon("trash-2", "删除选择", !busy && editor.hasSelection, tint = p.error) { editor.removeSelection() }
         }
     }
 }
@@ -316,17 +336,12 @@ private fun BoxScope.Menu(editor: BeltEditorState, menu: PlannerMenu, busy: Bool
                     if (editor.selecting) editor.resetTools() else editor.toggleMarquee()
                 }
                 if (editor.selectedBelts.isNotEmpty()) item("trash-2", "删除选中整条带", !busy) { editor.removeSelectedBeltComponents() }
-                item("package-2", "蓝图") { editor.menu = PlannerMenu.Blueprint }
+                item("package-2", "蓝图管理") { editor.menu = PlannerMenu.Blueprint }
                 item("topology", "拓扑结构", click = browse)
                 Spacer(Modifier.fillMaxWidth().padding(8.dp, 4.dp).height(1.dp).background(p.line))
                 item("help", "帮助与教程") { editor.menu = PlannerMenu.Help }
             }
-            PlannerMenu.Blueprint -> {
-                item("selection", "批量选择") { if (!editor.selecting) editor.toggleMarquee() }
-                val copy = (editor.hasSelection || editor.selected != null) && 0L !in editor.selection && editor.selected?.device?.isCore != true
-                item("copy", "复制蓝图", copy) { editor.copySelection() }
-                item("package-2", "放置蓝图", editor.clipboard != null) { editor.paste() }
-            }
+            PlannerMenu.Blueprint, PlannerMenu.SaveBlueprint -> Unit
             PlannerMenu.History -> {
                 item("undo-2", "撤销", !busy && editor.canUndo) { editor.undo() }
                 item("redo-2", "重做", !busy && editor.canRedo) { editor.redo() }
@@ -336,7 +351,8 @@ private fun BoxScope.Menu(editor: BeltEditorState, menu: PlannerMenu, busy: Bool
                 for (line in listOf("轻点选择，长按拖动设备。单指平移，双指拖动和旋转，捏合缩放。",
                     "切换三维视角保留朝向，双指上下拖动调节俯仰。返回俯视时自动对齐最近的直角。",
                     "点设备放置，点协议核心的出口选择来源。点传送带查看整条线路。",
-                    "点击圆规，从端口或已有传送带开始绘制。批量操作时点选多个设备或线路。",
+                    "点击圆规，从端口或已有传送带开始绘制。批量操作时长按空地框选，点选增减设备或线路。",
+                    "复制后直接拖动放置。保存蓝图后可在蓝图管理中再次放置。",
                     "在拓扑结构中拖动、缩放，点击节点查看端口和流。")) {
                     Caption(line, Modifier.padding(9.dp, 5.dp), 13, p.muted, lines = 4)
                 }

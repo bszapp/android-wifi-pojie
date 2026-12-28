@@ -20,6 +20,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.bszapp.wifitoolbox.contract.world.*
+import io.github.bszapp.wifitoolbox.contract.world.modules.logicCalculator.LogicCalculatorConfiguration
+import io.github.bszapp.wifitoolbox.contract.world.modules.logicGenerator.LogicGeneratorConfiguration
+import io.github.bszapp.wifitoolbox.contract.world.modules.logicGenerator.LogicMatch
 import io.github.bszapp.wifitoolbox.ui.world.modules.ModuleEditorSummary
 import io.github.bszapp.wifitoolbox.ui.world.modules.worldModuleUis
 
@@ -97,8 +100,12 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
                 }
                 Caption(title, Modifier.weight(1f), 14, bold = true)
                 if (cell != null) Caption("共${editor.selectedRoute.size}节", Modifier.padding(end = 4.dp), 12, p.muted)
-                ToolIcon("topology", "查看拓扑结构", size = 34.dp, tint = p.accent, onClick = browse)
+                if (!editor.readOnly) ToolIcon("topology", "查看拓扑结构", size = 34.dp, tint = p.accent, onClick = browse)
                 ToolIcon("x", "关闭", size = 34.dp) { editor.select(null) }
+            }
+            if (editor.readOnly) {
+                if (device != null) BlueprintProperties(device)
+                return@MapBubble
             }
             when {
                 cell != null -> {
@@ -110,6 +117,7 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
                         Action("删除本块传送带", Modifier.weight(1f), p.error, !busy) { editor.removeSelectedBelt() }
                         Action("删除整条传送带", Modifier.weight(1f), p.error, !busy) { editor.removeSelectedBeltComponent() }
                     }
+                    CopyActions(editor, busy)
                 }
                 device != null -> {
                     if (socket != null) {
@@ -138,6 +146,7 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
                         Action("移动", Modifier.weight(.7f), p.ink, !busy) { editor.move(device) }
                         if (!device.isCore) Action("删除", Modifier.weight(.7f), p.error, !busy) { editor.removeSelection() }
                     }
+                    if (!device.isCore && !editor.configuring && socket == null) CopyActions(editor, busy)
                     if (editor.configuring) {
                         if (device.isCore) {
                             for (output in device.sockets().filter(BeltSocket::output)) {
@@ -159,6 +168,46 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun BlueprintProperties(device: BeltDevice) {
+    val p = plannerPaint()
+    Caption("朝向${device.turns * 90}度", size = 12, color = p.muted)
+    fun Set<FlowType>.labels() = joinToString("，") { it.label }.ifEmpty { "未选择类型" }
+    when (val config = device.configuration) {
+        is WorldConfiguration.Filter -> Caption("允许通过，" + config.types.labels(), lines = 4)
+        is WorldConfiguration.Valve -> Caption(config.limit?.let { "需求限额$it" } ?: "不限需求")
+        is LogicGeneratorConfiguration -> {
+            val match = when (config.match) {
+                LogicMatch.ANY -> "任意"
+                LogicMatch.ALL -> "全部"
+                LogicMatch.EXACT -> "严格"
+            }
+            Caption("${match}匹配，" + config.types.labels(), lines = 4)
+        }
+        is LogicCalculatorConfiguration -> {
+            for ((index, row) in config.rows.withIndex()) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    Caption("A${index / 2}", color = p.muted)
+                    Caption("B${index % 2}", color = p.muted)
+                    Caption(if (row.c) "C1" else "C0", color = if (row.c) p.accent else p.ink, bold = row.c)
+                    Caption(if (row.d) "D1" else "D0", color = if (row.d) p.accent else p.ink, bold = row.d)
+                }
+            }
+        }
+        else -> Unit
+    }
+}
+
+@Composable
+private fun CopyActions(editor: BeltEditorState, busy: Boolean) {
+    val p = plannerPaint()
+    val enabled = !busy && editor.canDuplicate
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Action("复制", Modifier.weight(1f), p.ink, enabled) { editor.copySelection() }
+        Action("保存蓝图", Modifier.weight(1f), p.accent, enabled) { editor.menu = PlannerMenu.SaveBlueprint }
     }
 }
 

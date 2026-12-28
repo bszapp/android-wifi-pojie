@@ -213,13 +213,13 @@ internal class WorldRuntime(
         }
         synchronized(lock) {
             for (id in modules.keys - next.modules.keys) modules.remove(id)?.dispose(removed = true)
-            router.commit(next)
+            router.commit(prepared)
             flowRuntime.syncValves(next)
             for (host in added) {
                 modules[host.moduleId] = host
                 if (started) host.start()
             }
-            for (change in patch.configureModules) {
+            for (change in prepared.patch.configureModules) {
                 flowRuntime.configure(change.moduleId)
                 modules.getValue(change.moduleId).configure(change.configuration)
             }

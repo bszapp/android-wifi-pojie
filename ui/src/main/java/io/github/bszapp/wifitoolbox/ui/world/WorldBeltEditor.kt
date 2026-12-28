@@ -7,13 +7,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import io.github.bszapp.wifitoolbox.contract.settings.WorldLayout
 import io.github.bszapp.wifitoolbox.contract.world.*
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection.LINE
 import io.github.bszapp.wifitoolbox.contract.world.modules.*
@@ -41,20 +41,12 @@ internal data class BeltSession(
     val previewBelts: Map<BeltCell, WorldBeltType>? = null,
     val previewAnchor: BeltCell? = null,
     val previewSourceBelts: List<BeltCell> = emptyList(),
-    val clipboard: BeltGroup? = null,
     val continuous: Boolean = false,
     val copyWhileMoving: Boolean = false,
     val fixedSource: Boolean = true,
-    val immediateMarquee: Boolean = false,
     val allowEmptyEndpoints: Boolean = false,
     val autoJunctions: Boolean = true,
     val openInspectorOnSecondClick: Boolean = false,
-) : Parcelable
-
-@Parcelize
-internal data class BeltGroup(
-    val devices: List<BeltDevice>,
-    val belts: Map<BeltCell, WorldBeltType>,
 ) : Parcelable
 
 internal data class BeltHit(
@@ -319,9 +311,10 @@ internal sealed interface BeltIntent {
     data object Redo : BeltIntent
 }
 
-internal class BeltEditorState(session: BeltSession) {
+internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = null) {
+    val readOnly = blueprint != null
     private var nextPreviewId = -1L
-    var draft by mutableStateOf(BeltDraft())
+    var draft by mutableStateOf(blueprint ?: BeltDraft())
         private set
     var camera by mutableStateOf(if (session.camera.oblique) session.camera else session.camera.copy(yaw = session.camera.alignedYaw))
     // 仅过渡时使用。两种视角共享同一个实际角度，恢复会话也只读取相机。
@@ -342,8 +335,6 @@ internal class BeltEditorState(session: BeltSession) {
     private var previewBelts by mutableStateOf(session.previewBelts)
     private var previewAnchor by mutableStateOf(session.previewAnchor)
     private var previewSourceBelts by mutableStateOf(session.previewSourceBelts)
-    var clipboard by mutableStateOf(session.clipboard)
-        private set
     var wiring by mutableStateOf(session.wiring)
     var stroke by mutableStateOf(session.stroke)
     var cursor by mutableStateOf(session.cursor)
@@ -372,7 +363,6 @@ internal class BeltEditorState(session: BeltSession) {
     var reverse by mutableStateOf(false)
     var continuous by mutableStateOf(session.continuous)
     var copyWhileMoving by mutableStateOf(session.copyWhileMoving)
-    var immediateMarquee by mutableStateOf(session.immediateMarquee)
     var allowEmptyEndpoints by mutableStateOf(session.allowEmptyEndpoints)
     var autoJunctions by mutableStateOf(session.autoJunctions)
     var openInspectorOnSecondClick by mutableStateOf(session.openInspectorOnSecondClick)
@@ -548,8 +538,8 @@ internal class BeltEditorState(session: BeltSession) {
     val hasSelection get() = selection.isNotEmpty() || selectedBelts.isNotEmpty()
 
     fun saved() = BeltSession(camera, preview, wiring, stroke, cursor, previewGroup, previewBelts,
-        previewAnchor, previewSourceBelts, clipboard, continuous, copyWhileMoving, fixedSource,
-        immediateMarquee, allowEmptyEndpoints, autoJunctions, openInspectorOnSecondClick)
+        previewAnchor, previewSourceBelts, continuous, copyWhileMoving, fixedSource,
+        allowEmptyEndpoints, autoJunctions, openInspectorOnSecondClick)
 
     fun sync(world: WorldSnapshot) {
         draft = world.toBeltDraft()
@@ -727,41 +717,45 @@ internal class BeltEditorState(session: BeltSession) {
         startGroupPreview(group, belts, belts.keys.toList(), pivot)
     }
 
-    fun copySelection(cut: Boolean = false) {
-        if (cut && (0L in selection || selected?.device?.isCore == true)) return
-        val group = draft.devices.filter { !it.isCore && (it.id in selection || it == selected?.device) }
-        val belts = (selectedBelts + listOfNotNull(selected?.cell)).associateWith { checkNotNull(draft.belts[it]) }
-        if (group.isEmpty() && belts.isEmpty()) return
-        val ids = group.mapTo(mutableSetOf()) { it.id }
-        clipboard = BeltGroup(group, belts)
-        if (cut) submit(BeltIntent.Remove(ids, belts.keys))
-        resetTools()
+    val canDuplicate get() = !previewActive && !wiring && (hasSelection || selected != null) &&
+        0L !in selection && selected?.device?.isCore != true
+
+    fun selectedLayout(): WorldLayout? {
+        if (!canDuplicate) return null
+        val devices = draft.devices.filter { it.id in selection || it.id == selected?.device?.id }
+        val cells = selectedBelts + listOfNotNull(selected?.cell)
+        val layout = WorldLayout(
+            devices.map { device ->
+                WorldModuleAddition(checkNotNull(device.kind), device.center.x, device.center.y,
+                    device.turns, device.name, device.configuration)
+            },
+            cells.map { WorldBelt(it.worldCell(), draft.belts.getValue(it)) },
+        )
+        return layout.takeIf { it.portable }
     }
 
-    fun paste() {
-        val group = clipboard ?: return
-        val ids = group.devices.associate { device -> device.id to nextPreviewId-- }
+    fun copySelection() {
+        selectedLayout()?.let(::placeCopy)
+    }
+
+    fun placeCopy(layout: WorldLayout) {
+        if (!layout.portable) return
+        val target = hoverCell ?: camera.center.beltCell()
+        resetTools()
         startGroupPreview(
-            group.devices.map { it.copy(id = ids.getValue(it.id)) },
-            group.belts,
+            layout.modules.map {
+                BeltDevice(nextPreviewId--, it.kind, BeltCell(it.x, it.y), it.turns, it.configuration, it.name)
+            },
+            layout.belts.associate { it.cell.beltCell() to it.type },
             emptyList(),
         )
-        movePreview(hoverCell ?: camera.center.beltCell())
+        movePreview(target)
     }
 
     private fun transformGroup(turns: Int, center: BeltCell) {
         val anchor = previewAnchor ?: return
-        val points = previewGroup.flatMap { device -> listOf(
-            BeltCell(device.center.x - device.radiusX, device.center.y - device.radiusY),
-            BeltCell(device.center.x + device.radiusX, device.center.y + device.radiusY),
-        ) } + previewBelts.orEmpty().keys
-        val pivotX2 = points.minOfOrNull(BeltCell::x)?.plus(points.maxOf(BeltCell::x)) ?: anchor.x * 2
-        val pivotY2 = points.minOfOrNull(BeltCell::y)?.plus(points.maxOf(BeltCell::y)) ?: anchor.y * 2
-        fun transform(cell: BeltCell): BeltCell {
-            if (turns == 0) return center + (cell - anchor)
-            val doubled = BeltCell(cell.x * 2 - pivotX2, cell.y * 2 - pivotY2).rotated(turns)
-            return BeltCell((pivotX2 + doubled.x) / 2, (pivotY2 + doubled.y) / 2)
-        }
+        // 围绕同一个整格锚点旋转，跨越零坐标也不舍入，四次旋转回到原位。
+        fun transform(cell: BeltCell) = center + (cell - anchor).rotated(turns)
         previewGroup = previewGroup.map {
             it.copy(
                 center = transform(it.center),
@@ -769,7 +763,7 @@ internal class BeltEditorState(session: BeltSession) {
             )
         }
         previewBelts = previewBelts?.map { (cell, type) -> transform(cell) to type.rotated(turns) }?.toMap()
-        previewAnchor = if (turns == 0) center else transform(anchor)
+        previewAnchor = center
     }
 
     fun movePreview(center: BeltCell) {
@@ -811,7 +805,7 @@ internal class BeltEditorState(session: BeltSession) {
             val adding = moving.any { it.id < 0 }
             val copy = copyWhileMoving && copyMoving && !adding && moving.none(BeltDevice::isCore)
             val keepSingle = adding && device != null && (repeat || continuous)
-            val keepBlueprint = adding && device == null && (previewGroup.isNotEmpty() || previewBelts != null)
+            val keepBlueprint = (repeat || continuous) && device == null && previewSourceBelts.isEmpty() && (adding || previewBelts != null)
             val templateDevices = moving
             val templateBelts = previewBelts.orEmpty()
             val anchor = previewAnchor
@@ -1192,8 +1186,6 @@ internal class BeltEditorState(session: BeltSession) {
     }
 }
 
-private data class WorldEditorHistoryAction(val patch: WorldPatch)
-
 private data class WorldMapModule(
     val id: Long,
     val kind: ModuleKind,
@@ -1223,52 +1215,6 @@ private fun WorldSnapshot.mapState() = WorldMapState(
     paused = paused,
 )
 
-private fun inverseAction(
-    before: WorldSnapshot,
-    patch: WorldPatch,
-    result: WorldPatchResult,
-): WorldEditorHistoryAction {
-    val removedModules = patch.removeModules.map { id ->
-        requireNotNull(before.modules.find { it.id == id }) { "撤销所需模块不存在" }
-    }
-    val beforeBelts = before.belts.associateBy { it.cell }
-    val afterBelts = result.snapshot.belts.associateBy { it.cell }
-    val changedBeltCells = (beforeBelts.keys + afterBelts.keys).filter { cell ->
-        beforeBelts[cell] != afterBelts[cell]
-    }
-    val moduleIndices = removedModules.mapIndexed { index, module -> module.id to index }.toMap()
-    val beforeCore = before.coreSources.associate { it.slot to it.moduleId }
-    val afterCore = result.snapshot.coreSources.associate { it.slot to it.moduleId }
-    val restoredCore = (beforeCore.keys + afterCore.keys).filter { beforeCore[it] != afterCore[it] }.map { slot ->
-        WorldCoreSourceChange(slot, beforeCore[slot]?.let { id ->
-            moduleIndices[id]?.let(WorldModuleReference::Added) ?: WorldModuleReference.Existing(id)
-        })
-    }
-    val inverse = WorldPatch(
-        addModules = removedModules.map {
-            WorldModuleAddition(
-                kind = it.kind, x = it.x, y = it.y, turns = it.turns,
-                name = it.name, configuration = it.configuration, coreOwned = it.coreOwned,
-            )
-        },
-        removeModules = result.addedModuleIds,
-        moveModules = patch.moveModules.mapNotNull { move ->
-            before.modules.find { it.id == move.moduleId }?.let { WorldModuleMove(it.id, it.x, it.y, it.turns) }
-        },
-        configureModules = patch.configureModules.mapNotNull { change ->
-            before.modules.find { it.id == change.moduleId }?.configuration?.let {
-                WorldModuleConfiguration(change.moduleId, it)
-            }
-        },
-        addBelts = changedBeltCells.mapNotNull(beforeBelts::get),
-        removeBelts = changedBeltCells.filter { it in afterBelts },
-        corePlacement = patch.corePlacement?.let { before.corePlacement },
-        coreSources = restoredCore,
-        paused = patch.paused?.let { before.paused },
-    )
-    return WorldEditorHistoryAction(inverse)
-}
-
 @Composable
 internal fun WorldBeltEditor(
     world: WorldSnapshot,
@@ -1279,19 +1225,12 @@ internal fun WorldBeltEditor(
     val editor = rememberSaveable(saver = Saver<BeltEditorState, BeltSession>(
         save = { it.saved() }, restore = { BeltEditorState(it) },
     )) { BeltEditorState(BeltSession()) }
-    val past = remember { mutableStateListOf<WorldEditorHistoryAction>() }
-    val future = remember { mutableStateListOf<WorldEditorHistoryAction>() }
     var projectedMap by remember { mutableStateOf<WorldMapState?>(null) }
-    var acceptedRevision by remember { mutableStateOf<Long?>(null) }
-
-    fun updateHistory() {
-        editor.canUndo = past.isNotEmpty()
-        editor.canRedo = future.isNotEmpty()
-    }
+    editor.canUndo = world.canUndo
+    editor.canRedo = world.canRedo
 
     fun execute(
         patch: WorldPatch,
-        record: Boolean = true,
         onSuccess: () -> Unit = {},
     ) {
         if (commands.busy) {
@@ -1306,37 +1245,20 @@ internal fun WorldBeltEditor(
             Log.i(EDITOR_TAG, "调用世界补丁 修订=${before.revision}")
             val result = applyPatch(patch)
             Log.i(EDITOR_TAG, "世界补丁成功 修订=${result.snapshot.revision}")
-            if (record) {
-                past.add(inverseAction(before, patch, result))
-                future.clear()
-            }
-            acceptedRevision = result.snapshot.revision
             projectedMap = result.snapshot.mapState()
             editor.sync(result.snapshot)
-            updateHistory()
             onSuccess()
         }
     }
 
-    fun applyHistory(source: MutableList<WorldEditorHistoryAction>, target: MutableList<WorldEditorHistoryAction>) {
-        if (commands.busy || source.isEmpty()) return
-        val action = source.last()
-        val before = world
-        commands.run {
-            val result = applyPatch(action.patch)
-            source.removeAt(source.lastIndex)
-            target.add(inverseAction(before, action.patch, result))
-            acceptedRevision = result.snapshot.revision
-            projectedMap = result.snapshot.mapState()
-            editor.sync(result.snapshot)
-            updateHistory()
-        }
+    fun applyHistory(mode: WorldEditMode) {
+        execute(WorldPatch(mode = mode)) { editor.resetTools() }
     }
 
     editor.submit = submit@{ intent ->
         when (intent) {
-            BeltIntent.Undo -> applyHistory(past, future)
-            BeltIntent.Redo -> applyHistory(future, past)
+            BeltIntent.Undo -> applyHistory(WorldEditMode.UNDO)
+            BeltIntent.Redo -> applyHistory(WorldEditMode.REDO)
             is BeltIntent.Configure -> execute(
                 WorldPatch(configureModules = listOf(WorldModuleConfiguration(intent.moduleId, intent.configuration))),
             )
@@ -1442,16 +1364,10 @@ internal fun WorldBeltEditor(
     }
     LaunchedEffect(world.revision) {
         val nextMap = world.mapState()
-        if (!commands.busy && projectedMap != null && nextMap != projectedMap && world.revision != acceptedRevision) {
-            past.clear()
-            future.clear()
-            updateHistory()
-        }
         if (nextMap != projectedMap) {
             editor.sync(world)
             projectedMap = nextMap
         }
-        if (acceptedRevision == world.revision) acceptedRevision = null
     }
     BackHandler(enabled = editor.menu != null || editor.candidates.isNotEmpty() || editor.toolActive) {
         when {

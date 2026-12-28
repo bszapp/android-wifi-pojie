@@ -112,6 +112,7 @@ internal class PlannerScene3D(
     private val bank: Float = 0f,
     private val blend: Float = if (camera.oblique) 1f else 0f,
     flatLabels: Boolean = false,
+    private val minimumZoom: Float = .5f,
 ) {
     val viewport = Rect(Offset.Zero, size)
     private val origin = activeArea.center
@@ -140,7 +141,7 @@ internal class PlannerScene3D(
     fun transform(target: BeltCamera, pivot: Offset, pan: Offset, scale: Float = 1f,
         twist: Float = 0f, tilt: Float = 0f, height: Float = 0f): BeltCamera {
         val next = target.copy(
-            zoom = (target.zoom * scale).coerceIn(.5f, 8f),
+            zoom = (target.zoom * scale).coerceIn(minimumZoom, 8f),
             yaw = (target.yaw + twist) % 360f,
             pitch = (target.pitch + tilt).coerceIn(10f, 57f),
         )

@@ -44,11 +44,13 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.*
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection.*
 import kotlin.math.*
 
-private enum class Shape { Module, Valve, Potential, Port, Terminal }
+private enum class Shape { Module, Valve, Potential, Port, Terminal, Belt }
 private data class Node(
     val key: String, val shape: Shape, val name: String, val caption: String,
     val info: String, val flows: List<WorldBeltFlow> = emptyList(),
+    val valve: ValveEnds? = null,
 )
+private data class ValveEnds(val input: WorldPotentialView, val output: WorldPotentialView)
 private data class Link(val from: String, val to: String, val directed: Boolean, val signal: Signal) {
     fun other(key: String) = if (from == key) to else from
 }
@@ -67,11 +69,18 @@ private class Diagram {
 
 private fun WorldCell.at() = "($x,$y)"
 private fun WorldPort.pin() = (if (side == WorldPortSide.LEFT) "L" else "R") + (index + 1)
+private fun portLabel(id: String) = when (id) {
+    "north" -> "上"
+    "south" -> "下"
+    "west" -> "左"
+    "east" -> "右"
+    else -> id.uppercase()
+}
 private fun WorldSocketView.pin() = when (direction) {
     INPUT -> "输入"
     OUTPUT -> "输出"
     LINE -> "无向"
-} + portId.uppercase()
+} + portLabel(portId)
 
 /** 图上只使用世界给出的电位、阀两端及物理边。无向口保留无箭头线，桥的两路各自成图。 */
 private class Topology(val world: WorldSnapshot) {
@@ -81,6 +90,7 @@ private class Topology(val world: WorldSnapshot) {
     private val byPort = buildMap { for (p in world.connections) for (port in p.ports) put(port, p) }
     private val byCell = buildMap { for (p in world.connections) for (cell in p.belts) put(cell, p) }
     val network = Diagram()
+    private val internalPotentials = mutableSetOf<String>()
     val potentials = world.connections.associateBy { it.id }
     private val firstByModule = mutableMapOf<Long, String>()
     private val terminals = mutableMapOf<WorldPort, String>()
@@ -120,33 +130,49 @@ private class Topology(val world: WorldSnapshot) {
             val a = byPort.getValue(v.input)
             val b = byPort.getValue(v.output)
             val socket = sockets[v.mapPort]
+            if (socket != null) internalPotentials += byPort.getValue(socket.logical).id
             val key = "V${v.id}"
             val title = if (socket == null) "手动阀#${v.id}" else "自动阀#${v.id}"
-            val caption = socket?.let { it.pin() + "/" + it.mapPort.pin() } ?: "输入IN/输出OUT"
+            val caption = if (socket == null) v.limit?.let { "每条流限额$it" } ?: "不限需求" else {
+                val direction = if (socket.direction == INPUT) "输入" else "输出"
+                direction + if (socket.mapPort.moduleId == 0L) socket.portId else socket.mapPort.pin()
+            }
             val origin = socket?.let { "${name(it.mapPort.moduleId)}的${it.pin()}${it.cell.at()}" } ?: (v.limit?.let { "每条流限额$it" } ?: "不限需求")
             val output = b.flows.filter { it.owner == v.output }
-            network.add(Node(key, Shape.Valve, title, caption, "$origin，${a.id}到${b.id}", output))
+            network.add(Node(key, Shape.Valve, title, caption, "$origin，${a.id}到${b.id}", output,ValveEnds(a,b)))
             network.connect(a.id, key, true, a.flows.signal())
             network.connect(key, b.id, true, output.signal())
             if (socket == null) firstByModule[v.id] = key
         }
         val groups = world.sockets.groupBy { it.logical.moduleId }
+        val assigned = world.sockets.filter { it.mapPort.moduleId == 0L && it.logical.moduleId != 0L }
         for (id in listOf(0L) + modules.keys) {
             if (id in gates) continue
             val module = modules[id]
             val pins = groups[id].orEmpty()
             val at = module?.let { WorldCell(it.x, it.y) } ?: world.corePlacement.let { WorldCell(it.x, it.y) }
             val bridge = module?.kind == LogisticsBridgeModule.kind
+            val sources = assigned.filter { it.logical.moduleId == id }.joinToString("、") { it.portId }
             val parts = if (bridge) pins.groupBy { if (it.outward.dx != 0) "横向" else "纵向" } else mapOf("" to pins)
             for ((lane, part) in parts) {
                 val key = "M$id$lane"
                 firstByModule.getOrPut(id) { key }
                 val label = when {
-                    module?.coreOwned == true -> "核心来源"
+                    module?.coreOwned == true -> "核心来源" + sources
+                    id == 0L -> "已分配${assigned.size}个出口"
                     bridge -> lane + at.at()
                     else -> at.at()
                 }
-                network.add(Node(key, Shape.Module, name(id), label, "$label，${part.size}个地图口"))
+                val info = when {
+                    id == 0L -> {
+                        val count = world.sockets.count { it.mapPort.moduleId == id }
+                        val slots = assigned.joinToString("、") { it.portId }
+                        "${at.at()}，${count}个地图口" + if (slots.isEmpty()) "，未分配出口" else "，已分配$slots"
+                    }
+                    module?.coreOwned == true -> "协议核心出口$sources"
+                    else -> "$label，${part.size}个地图口"
+                }
+                network.add(Node(key, Shape.Module, name(id), label, info))
                 val contract = module?.let { worldModuleContract(it.kind) }
                 val definitions = contract?.ports?.associateBy { WorldPort(id, it.side, contract.physicalPortIndex(it.id)) }.orEmpty()
                 val logical = part.groupBy { it.logical }.toMutableMap()
@@ -158,13 +184,7 @@ private class Topology(val world: WorldSnapshot) {
                     val direction = definition.direction
                     val type = types(module, definition)
                     val tag = when (direction) { INPUT -> "输入"; OUTPUT -> "输出"; LINE -> "无向" }
-                    val label = tag + when (definition.id) {
-                        "north" -> "上"
-                        "south" -> "下"
-                        "west" -> "左"
-                        "east" -> "右"
-                        else -> definition.id.uppercase()
-                    }
+                    val label = tag + portLabel(definition.id)
                     val pin = "T$id/${port.pin()}"
                     terminals[port] = pin
                     val markers = physical.joinToString("、") { if (it.mapPort.moduleId == 0L) it.portId else it.mapPort.pin() }
@@ -219,6 +239,39 @@ private class Topology(val world: WorldSnapshot) {
         return result
     }
 
+    // 从模块追到外侧电位，从自动阀追到所属逻辑口。经过内侧电位时不串到并列的地图口。
+    fun trace(diagram: Diagram, start: String): Set<Link> {
+        val result = linkedSetOf<Link>()
+        val seen = mutableSetOf<String>()
+        val queue = ArrayDeque<String>()
+        queue.add(start)
+        while (queue.isNotEmpty()) {
+            val key = queue.removeFirst()
+            if (!seen.add(key)) continue
+            for (link in diagram.adjacent[key].orEmpty()) {
+                val next = link.other(key)
+                result.add(link)
+                when (diagram.nodes[next]?.shape) {
+                    Shape.Port, Shape.Valve, Shape.Terminal, Shape.Belt -> queue.add(next)
+                    Shape.Potential -> if (next in internalPotentials) {
+                        if (diagram.nodes[key]?.shape == Shape.Valve) {
+                            for (branch in diagram.adjacent[next].orEmpty()) {
+                                val port = branch.other(next)
+                                if (diagram.nodes[port]?.shape == Shape.Port) {
+                                    result.add(branch)
+                                    queue.add(port)
+                                }
+                            }
+                            if (next != start) seen.add(next)
+                        } else queue.add(next)
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        return result
+    }
+
     fun initial(id: Long?, cell: WorldCell?, port: WorldPort?): String? {
         val socket = sockets[port]
         if (socket != null) {
@@ -230,16 +283,22 @@ private class Topology(val world: WorldSnapshot) {
 
     // 展开单个电位时显示每条真实物理边，包括模块内合并的口和相邻带格。
     fun physical(p: WorldPotentialView): Diagram {
+        val passive = p.ports.mapNotNull { terminals[it] }.filter { pin ->
+            network.adjacent[pin].orEmpty().none { it.directed }
+        }.toSet()
         val diagram = Diagram()
         for (node in network.nodes.values) if (node.key != p.id) diagram.add(node)
         for (edge in network.links) if (p.id != edge.from && p.id != edge.to) {
-            diagram.connect(edge.from, edge.to, edge.directed, edge.signal)
+            if (edge.to in passive) diagram.connect(edge.to,edge.from,false,edge.signal)
+            else diagram.connect(edge.from, edge.to, edge.directed, edge.signal)
         }
+        val seeds = linkedSetOf<String>()
         val keys = mutableMapOf<WorldPhysicalEndpoint, String>()
         fun add(endpoint: WorldPhysicalEndpoint, title: String, sub: String) {
             val key = "E${keys.size}"
             keys[endpoint] = key
-            diagram.add(Node(key, Shape.Terminal, title, sub, "$title，$sub，电位${p.id}", p.flows))
+            val shape = if (endpoint is WorldPhysicalEndpoint.Belt) Shape.Belt else Shape.Terminal
+            diagram.add(Node(key, shape, title, sub, "$title，$sub，电位${p.id}", p.flows))
         }
         for (port in p.ports) {
             val socket = sockets[port] ?: sockets[gates[port.moduleId]?.mapPort]
@@ -251,15 +310,38 @@ private class Topology(val world: WorldSnapshot) {
             val terminal = keys.getValue(WorldPhysicalEndpoint.Port(port))
             for (link in network.adjacent[p.id].orEmpty()) if (link.other(p.id) == owner) {
                 if (gate != null && (gate.input == port) != (link.to == owner)) continue
-                if (link.from == owner) diagram.connect(owner, terminal, link.directed, link.signal)
-                else diagram.connect(terminal, owner, link.directed, link.signal)
+                if (link.directed && link.from == owner) {
+                    seeds.add(terminal)
+                    diagram.connect(owner, terminal, true, link.signal)
+                } else diagram.connect(terminal, owner, link.directed, link.signal)
             }
         }
         for (tile in p.belts) add(WorldPhysicalEndpoint.Belt(tile), "传送带", tile.at())
-        for (edge in world.physicalConnections) {
-            val a = keys[edge.first] ?: continue
-            val b = keys[edge.second] ?: continue
-            diagram.connect(a, b, false, p.flows.signal())
+        // 物理边在快照内按端点编号规范化，排序与传输无关。仅为排版从最近的输出端向外分层。
+        val neighbors = keys.values.associateWith { mutableListOf<String>() }
+        val pairs = world.physicalConnections.mapNotNull { edge ->
+            val a = keys[edge.first] ?: return@mapNotNull null
+            val b = keys[edge.second] ?: return@mapNotNull null
+            neighbors.getValue(a).add(b)
+            neighbors.getValue(b).add(a)
+            a to b
+        }
+        if (seeds.isEmpty()) {
+            val end = neighbors.entries.firstOrNull { it.value.size == 1 }?.key ?: keys.values.firstOrNull()
+            if (end != null) seeds.add(end)
+        }
+        val distance = seeds.associateWith { 0 }.toMutableMap()
+        val pending = ArrayDeque(seeds)
+        while (pending.isNotEmpty()) {
+            val at = pending.removeFirst()
+            for (next in neighbors.getValue(at)) if (next !in distance) {
+                distance[next] = distance.getValue(at) + 1
+                pending.add(next)
+            }
+        }
+        for ((a,b) in pairs) {
+            if (distance.getValue(a) > distance.getValue(b)) diagram.connect(b,a,false,p.flows.signal())
+            else diagram.connect(a,b,false,p.flows.signal())
         }
         return diagram
     }
@@ -267,28 +349,97 @@ private class Topology(val world: WorldSnapshot) {
 
 private val Node.size: Size get() = when (shape) {
     Shape.Module -> Size(134f, 48f)
-    Shape.Port -> Size(136f, if (caption.length > 11) 60f else 42f)
-    Shape.Valve -> Size(116f, 38f)
-    Shape.Potential -> Size(88f, 34f)
-    Shape.Terminal -> Size(142f, 44f)
+    Shape.Port -> {
+        val width = when {
+            name.length <= 6 && caption == "未分配" -> 84f
+            name.length <= 6 && caption.length <= 6 -> 100f
+            else -> 136f
+        }
+        Size(width, 42f + 16f * caption.count { it == '、' })
+    }
+    Shape.Valve -> Size(if (name.length < 8 && caption.length < 7) 102f else 122f, 38f)
+    Shape.Potential -> Size(if (key.length <= 4) 76f else 94f, 34f)
+    Shape.Terminal -> Size(130f, 40f)
+    Shape.Belt -> Size(64f, 28f)
 }
-private fun Node.box(at: Offset) = Rect(at - Offset(size.width, size.height) * .5f, size)
-private data class Route(val points: List<Offset>, val bounds: Rect)
+private data class Part(val size: Offset, val points: Map<String,Offset>, val routes: Map<Pair<String,String>,List<Offset>>)
+private class Elbow(val from: String, val to: String, val a: Float, val b: Float, var lane: Int = -1)
+
+// 一条拐弯通道可供互不重叠的线段复用。先排外侧支线，内侧线不会绕到它的另一边。
+private fun assignLanes(steps: List<Elbow>, layer: Map<String,Int>): Int {
+    val occupied = mutableListOf<MutableList<ClosedFloatingPointRange<Float>>>()
+    val groups = steps.groupBy { it.from to it.a }.values.sortedBy { group ->
+        val first = group.first()
+        val forward = layer.getValue(first.from) <= layer.getValue(first.to)
+        val delta = if (forward) first.b - first.a else first.a - first.b
+        if (delta > 0) -first.a else first.a
+    }
+    for (group in groups) {
+        val lo = group.minOf { min(it.a,it.b) }
+        val hi = group.maxOf { max(it.a,it.b) }
+        var index = occupied.indexOfFirst { lane -> lane.none { it.start < hi + 7f && it.endInclusive > lo - 7f } }
+        if (index < 0) {
+            index = occupied.size
+            occupied.add(mutableListOf())
+        }
+        occupied[index].add(lo..hi)
+        group.forEach { it.lane = index }
+    }
+    return occupied.size
+}
+
+private class Route(val points: List<Offset>) {
+    val bounds = Rect(points.minOf { it.x },points.minOf { it.y },points.maxOf { it.x },points.maxOf { it.y }).inflate(6f)
+    val path = Path().apply {
+        moveTo(points.first().x, points.first().y)
+        for (i in 1 until points.lastIndex) {
+            val q = points[i]
+            val left = points[i-1] - q
+            val right = points[i+1] - q
+            val r = minOf(5f, left.getDistance() * .36f, right.getDistance() * .36f)
+            val before = q + left * (r / left.getDistance().coerceAtLeast(.001f))
+            val after = q + right * (r / right.getDistance().coerceAtLeast(.001f))
+            lineTo(before.x,before.y)
+            quadraticTo(q.x,q.y,after.x,after.y)
+        }
+        lineTo(points.last().x,points.last().y)
+    }
+}
 
 /** 实际电位只排一次。长边在途经的每一层占一个窄通道，不让线穿过节点。 */
-private class Chart(diagram: Diagram, val vertical: Boolean) {
+private class Chart(diagram: Diagram, val vertical: Boolean, aspect: Float) {
     val points = linkedMapOf<String, Offset>()
     val paths = mutableMapOf<Pair<String,String>, Route>()
+    val pins = mutableMapOf<String,MutableList<Pair<Offset,String>>>()
     val bounds: Rect
+    private val sizes = diagram.nodes.mapValues { (key,node) ->
+        val size = node.size
+        val edges = diagram.adjacent[key].orEmpty()
+        val inputs = edges.count { it.to == key }
+        val count = max(inputs,edges.size-inputs)
+        val extra = when (node.shape) {
+            Shape.Module -> if (vertical) 24f + 54f*(count-1) else 20f + 28f*(count-1)
+            Shape.Potential -> 18f + 13f*(inputs-1)
+            else -> 0f
+        }
+        val span = max(extra,if (vertical) size.width else size.height)
+        val hasPins = node.shape == Shape.Module && span >= 165f
+        val length = if (vertical) size.height + (if (hasPins) 28f else 0f)
+            else size.width + (if (hasPins) 52f else 0f)
+        axes(length,span)
+    }
+    fun box(key: String, at: Offset): Rect {
+        val half = sizes.getValue(key) * .5f
+        return Rect(at - half, at + half)
+    }
     private fun axes(a: Float, b: Float) = if (vertical) Offset(b, a) else Offset(a, b)
     private fun Offset.along() = if (vertical) y else x
     private fun Offset.cross() = if (vertical) x else y
 
     init {
-        val sizes = diagram.nodes.mapValues { it.value.size.let { size -> Offset(size.width,size.height) } }
         fun half(key: String) = (sizes[key]?.cross() ?: 4f) * .5f
         val pending = diagram.nodes.keys.toMutableSet()
-        val parts = mutableListOf<Pair<Offset,Map<String,Offset>>>()
+        val parts = mutableListOf<Part>()
         val tracks = mutableMapOf<Pair<String,String>,List<String>>()
         var serial = 0
         while (pending.isNotEmpty()) {
@@ -382,84 +533,138 @@ private class Chart(diagram: Diagram, val vertical: Boolean) {
                     seen.addAll(column)
                 }
             }
-            var a = 0f
+            val layer = mutableMapOf<String,Int>()
+            for ((i,column) in columns.withIndex()) for (key in column) layer[key] = i
+            // 把跨层线拆成相邻两层之间的线段。模块的各个端口不能借用另一端口的出线点。
+            val sockets = mutableMapOf<Pair<String,String>,Float>()
+            for (key in component) {
+                val node = diagram.nodes.getValue(key)
+                if (node.shape != Shape.Module && node.shape != Shape.Potential) continue
+                val rank = ranks.getValue(key)
+                val links = diagram.adjacent[key].orEmpty()
+                val sides = links.groupBy { edge ->
+                    val path = tracks.getValue(edge.from to edge.to)
+                    val next = if (key == edge.from) path[1] else path[path.lastIndex - 1]
+                    layer.getValue(next) >= rank
+                }
+                for (side in sides.values) {
+                    // 同一电位向外分支共用起点，汇入的阀可能有不同状态，保留独立接点。
+                    val groups = side.groupBy { edge ->
+                        if (node.shape == Shape.Potential && edge.from == key) key else edge.other(key)
+                    }.values.sortedBy { group ->
+                        group.map { edge ->
+                            val path = tracks.getValue(edge.from to edge.to)
+                            offsets.getValue(if (key == edge.from) path[1] else path[path.lastIndex - 1])
+                        }.average()
+                    }
+                    val spacing = min(if (vertical) 76f else 36f, (half(key)*2 - 18f) / max(1,groups.size-1))
+                    for ((i,group) in groups.withIndex()) for (edge in group) {
+                        sockets[key to edge.other(key)] = (i - (groups.size-1)*.5f) * spacing
+                    }
+                }
+            }
+            val lanes = List(columns.size) { mutableListOf<Elbow>() }
+            val pathsHere = linkedMapOf<Pair<String,String>,List<Elbow>>()
+            for (edge in edges) {
+                val key = edge.from to edge.to
+                val chain = tracks.getValue(key)
+                pathsHere[key] = chain.zipWithNext { from,to ->
+                    val a = offsets.getValue(from) + if (from == edge.from) sockets[key] ?: 0f else 0f
+                    val b = offsets.getValue(to) + if (to == edge.to) sockets[edge.to to edge.from] ?: 0f else 0f
+                    val elbow = Elbow(from,to,a,b)
+                    val left = layer.getValue(from)
+                    val right = layer.getValue(to)
+                    if (left == right || abs(a-b) > .05f) lanes[min(left,right)].add(elbow)
+                    elbow
+                }
+            }
+            val widths = columns.map { column -> column.maxOfOrNull { sizes[it]?.along() ?: 0f } ?: 0f }
+            val turnAt = FloatArray(columns.size)
+            val local = mutableMapOf<String,Offset>()
             val lo = offsets.minOf { it.value - half(it.key) }
             val hi = offsets.maxOf { it.value + half(it.key) }
-            val local = mutableMapOf<String,Offset>()
-            for (column in columns) {
-                if (column.isEmpty()) continue
-                val w = column.maxOf { sizes[it]?.along() ?: 0f }
-                for (key in column) local[key] = axes(a + w/2, offsets.getValue(key) - lo)
-                a += w + if (vertical) 38f else 52f
+            var cursor = 0f
+            for ((i,column) in columns.withIndex()) {
+                for (key in column) local[key] = axes(cursor + widths[i]/2, offsets.getValue(key) - lo)
+                cursor += widths[i]
+                val count = assignLanes(lanes[i],layer)
+                val gap = max(if (vertical) 34f else 40f, 30f + max(0,count-1)*9f)
+                turnAt[i] = cursor + (gap - max(0,count-1)*9f)*.5f
+                if (i < columns.lastIndex || count > 0) cursor += gap
             }
-            parts += axes(a, hi-lo) to local
+            val routes = linkedMapOf<Pair<String,String>,List<Offset>>()
+            for ((key,segments) in pathsHere) {
+                val route = mutableListOf<Offset>()
+                for (step in segments) {
+                    val i = layer.getValue(step.from)
+                    val j = layer.getValue(step.to)
+                    val start = local.getValue(step.from).along() + (if (j >= i) 1f else -1f) * (sizes[step.from]?.along() ?: 0f)/2
+                    val end = local.getValue(step.to).along() + (if (i >= j) 1f else -1f) * (sizes[step.to]?.along() ?: 0f)/2
+                    if (route.isEmpty()) route += axes(start,step.a-lo)
+                    if (step.lane >= 0) {
+                        val turn = turnAt[min(i,j)] + step.lane * 9f
+                        route += axes(turn,step.a-lo)
+                        route += axes(turn,step.b-lo)
+                    }
+                    route += axes(end, step.b-lo)
+                }
+                routes[key] = route
+            }
+            parts += Part(axes(cursor,hi-lo),local,routes)
         }
-        val all = mutableMapOf<String,Offset>()
-        val limit = parts.maxOfOrNull { it.first.along() } ?: 0f
-        var along = 0f
+        // 多个独立电路按可用画布的长宽比排成行或列。只平移整块，不改变图内顺序和连线。
+        val panels = parts.sortedByDescending { it.points.size }
+        val shortest = panels.maxOfOrNull { it.size.along() } ?: 0f
+        val total = panels.sumOf { it.size.along().toDouble() + 48.0 }.toFloat()
+        class Band {
+            var length = 0f
+            var breadth = 0f
+            val blocks = mutableListOf<Part>()
+        }
+        fun pack(limit: Float): List<Band> {
+            val rows = mutableListOf<Band>()
+            for (part in panels) {
+                val size = part.size.along()
+                if (rows.isEmpty() || rows.last().length + 48f + size > limit) rows.add(Band())
+                val row = rows.last()
+                if (row.blocks.isNotEmpty()) row.length += 48f
+                row.blocks.add(part)
+                row.length += size
+                row.breadth = max(row.breadth,part.size.cross())
+            }
+            return rows
+        }
+        val bands = (0..16).asSequence().map { pack(shortest + (total-shortest)*it/16f) }.minBy { rows ->
+            val length = rows.maxOfOrNull { it.length } ?: 0f
+            val breadth = rows.sumOf { it.breadth.toDouble() }.toFloat() + max(0,rows.size-1)*54f
+            val extent = axes(length,breadth)
+            max(extent.x/aspect,extent.y)
+        }
+        val widest = bands.maxOfOrNull { it.length } ?: 0f
         var cross = 0f
-        var band = 0f
-        for ((size,local) in parts.sortedByDescending { it.second.size }) {
-            if (along > 0f && along + size.along() > limit) {
-                cross += band + 64f
-                along = 0f
-                band = 0f
+        for (band in bands) {
+            var along = (widest - band.length)*.5f
+            for ((size,local,routes) in band.blocks) {
+                val shift = axes(along,cross + (band.breadth - size.cross())*.5f)
+                for ((key,at) in local) if (key in sizes) points[key] = at + shift
+                for ((key,route) in routes) {
+                    val line = Route(route.map { it + shift })
+                    paths[key] = line
+                    fun mark(module: String, pin: String, at: Offset) {
+                        if (diagram.nodes[module]?.shape != Shape.Module || sizes.getValue(module).cross() < 165f) return
+                        val label = diagram.nodes.getValue(pin).name.removePrefix("输入").removePrefix("输出").removePrefix("无向")
+                        pins.getOrPut(module) { mutableListOf() }.add(at to label)
+                    }
+                    mark(key.first,key.second,line.points.first())
+                    mark(key.second,key.first,line.points.last())
+                }
+                along += size.along() + 48f
             }
-            for ((key,at) in local) {
-                val pos = at + axes(along,cross)
-                all[key] = pos
-                if (key in sizes) points[key] = pos
-            }
-            along += size.along() + 24f
-            band = max(band,size.cross())
+            cross += band.breadth + 54f
         }
-        val boxes = points.map { (key,at) -> diagram.nodes.getValue(key).box(at) }
+        val boxes = points.map { (key,at) -> box(key,at) } + paths.values.map { it.bounds }
         bounds = if (boxes.isEmpty()) Rect(0f,0f,1f,1f) else Rect(boxes.minOf { it.left },boxes.minOf { it.top },
             boxes.maxOf { it.right },boxes.maxOf { it.bottom }).inflate(18f)
-        // 线段在层间拐弯。同一源的多个目的地共享出线，所有中继位置只用于绘制。
-        val levels = points.entries.groupBy { it.value.along() }.mapValues { (_,entries) ->
-            entries.maxOf { sizes.getValue(it.key).along() } * .5f
-        }
-        // 一个模块的不同端口各占独立接点，只有同一电位的支线共用出线位置。
-        val sockets = mutableMapOf<Pair<String,String>,Float>()
-        for ((key,pos) in points) {
-            if (diagram.nodes[key]?.shape != Shape.Module) continue
-            val connected = diagram.adjacent[key].orEmpty().map { it.other(key) }
-            for (side in connected.groupBy { points.getValue(it).along() > pos.along() }.values) {
-                val span = sizes.getValue(key).cross() - 16f
-                val spacing = min(38f, span / max(1,side.size-1))
-                for ((i,next) in side.sortedBy { points.getValue(it).cross() }.withIndex()) {
-                    sockets[key to next] = (i - (side.size - 1) * .5f) * spacing
-                }
-            }
-        }
-        val lanes = mutableMapOf<Pair<Float,Float>,MutableList<Triple<Float,Float,String>>>()
-        for ((key,chain) in tracks.entries.sortedByDescending { it.value.size }) {
-            val route = mutableListOf<Offset>()
-            for (i in 1 until chain.size) {
-                val x = all.getValue(chain[i-1]) + axes(0f, if (i == 1) sockets[key] ?: 0f else 0f)
-                val y = all.getValue(chain[i]) + axes(0f, if (i == chain.lastIndex) sockets[key.second to key.first] ?: 0f else 0f)
-                val dir = if (x.along() <= y.along()) 1f else -1f
-                val start = x + axes(dir * (sizes[chain[i-1]]?.along() ?: 0f)/2,0f)
-                val end = y + axes((if (x.along() == y.along()) dir else -dir) * (sizes[chain[i]]?.along() ?: 0f)/2,0f)
-                if (i == 1) route += start
-                if (abs(start.cross()-end.cross()) > .1f || start.along() == end.along()) {
-                    val a = x.along() + dir * (levels[x.along()] ?: 0f)
-                    val b = y.along() - dir * (levels[y.along()] ?: 0f)
-                    val list = lanes.getOrPut(min(a,b) to max(a,b)) { mutableListOf() }
-                    val lo = min(x.cross(),y.cross())
-                    val hi = max(x.cross(),y.cross())
-                    val count = list.count { (l,h,source) -> l < hi && h > lo && source != chain[i-1] }
-                    list += Triple(lo,hi,chain[i-1])
-                    val turn = if (x.along() == y.along()) a + 16f else
-                        (a+b)*.5f + listOf(0f,-6f,6f,-11f,11f)[count % 5]
-                    route += axes(turn,x.cross())
-                    route += axes(turn,y.cross())
-                }
-                route += end
-            }
-            paths[key] = Route(route, Rect(route.minOf { it.x },route.minOf { it.y },route.maxOf { it.x },route.maxOf { it.y }).inflate(6f))
-        }
     }
 }
 
@@ -470,30 +675,17 @@ private data class Viewport(val position: Offset, val scale: Float) {
     }
 }
 
-private fun DrawScope.drawLink(route: Route, link: Link, p: PlannerPaint, focus: Boolean, backdrop: Boolean) {
+private fun DrawScope.drawLink(route: Route, link: Link, p: PlannerPaint, focus: Boolean, backdrop: Boolean, tracing: Boolean) {
     val points = route.points
     val a = points.first()
     val b = points.last()
     val incoming = b - points[points.lastIndex-1]
     val normal = incoming / incoming.getDistance().coerceAtLeast(.001f)
-    val path = Path().apply {
-        moveTo(a.x, a.y)
-        for (i in 1 until points.lastIndex) {
-            val q = points[i]
-            val left = points[i-1] - q
-            val right = points[i+1] - q
-            val r = minOf(6f, left.getDistance() * .42f, right.getDistance() * .42f)
-            val before = q + left * (r / left.getDistance().coerceAtLeast(.001f))
-            val after = q + right * (r / right.getDistance().coerceAtLeast(.001f))
-            lineTo(before.x,before.y)
-            quadraticTo(q.x,q.y,after.x,after.y)
-        }
-        lineTo(b.x,b.y)
-    }
-    val color = p.color(link.signal)
-    val w = if (focus) 3f else 1.75f
+    val path = route.path
+    val color = if (tracing && !focus) lerp(p.color(link.signal),p.board,.43f) else p.color(link.signal)
+    val w = if (focus) 2.8f else 1.75f
     val dash = if (link.signal == Signal.Idle) PathEffect.dashPathEffect(floatArrayOf(5f, 4f)) else null
-    if (backdrop) return drawPath(path, p.board, style = Stroke(w + 3f))
+    if (backdrop) return drawPath(path, p.board, style = Stroke(w + 4.5f))
     drawPath(path, color, style = Stroke(w, cap = StrokeCap.Round, pathEffect = dash))
     if (link.directed) {
         val base = b - normal * 8f
@@ -510,12 +702,13 @@ private fun DrawScope.drawLink(route: Route, link: Link, p: PlannerPaint, focus:
     }
 }
 
-private fun DrawScope.drawNode(at: Offset, node: Node, selected: Boolean, p: PlannerPaint, measurer: TextMeasurer, vertical: Boolean) {
-    val box = node.box(at)
+private fun DrawScope.drawNode(box: Rect, node: Node, selected: Boolean, p: PlannerPaint, measurer: TextMeasurer, vertical: Boolean) {
+    val at = box.center
     val potential = node.shape == Shape.Potential
     val valve = node.shape == Shape.Valve
     val module = node.shape == Shape.Module
     val pin = node.shape == Shape.Port
+    val belt = node.shape == Shape.Belt
     val fill = when {
         module -> lerp(p.paper, p.accent, .23f)
         selected -> lerp(p.paper, p.accent, .13f)
@@ -524,7 +717,7 @@ private fun DrawScope.drawNode(at: Offset, node: Node, selected: Boolean, p: Pla
         else -> p.paper
     }
     val edge = if (node.flows.isEmpty()) p.rim else p.color(node.flows.signal())
-    val radius = CornerRadius(when { valve -> 18f; module -> 9f; potential -> 4f; else -> 6f })
+    val radius = CornerRadius(when { valve -> 18f; belt -> 14f; module -> 9f; potential -> 4f; else -> 6f })
     if (selected) drawRoundRect(p.accent, box.topLeft - Offset(4f, 4f), Size(box.width + 8f, box.height + 8f),
         CornerRadius(radius.x + 4f), style = Stroke(2.4f))
     drawRoundRect(fill, box.topLeft, box.size, radius)
@@ -542,28 +735,28 @@ private fun DrawScope.drawNode(at: Offset, node: Node, selected: Boolean, p: Pla
             lineTo(c.x, c.y)
             close()
         }, edge)
+    } else if (belt) {
+        drawCircle(edge,3.2f,box.centerLeft + Offset(9f,0f))
     } else if (pin) {
         drawCircle(p.accent, 4f, box.centerLeft + Offset(10f, 0f), style = Stroke(2f))
     } else if (!module) drawRoundRect(edge, box.topLeft + Offset(5f, 7f), Size(3f, box.height - 14f), CornerRadius(2f))
     fun line(text: String, y: Float, size: Float, color: Color, bold: Boolean) {
         val layout = measurer.measure(text, TextStyle(color = color, fontSize = size.toSp(),
             fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal),
-            maxLines = if (pin && !bold) 2 else 1, softWrap = pin && !bold, overflow = TextOverflow.Ellipsis,
+            maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
             constraints = Constraints(maxWidth = box.width.toInt() - if (valve) 34 else if (pin) 21 else 14))
         val center = at + Offset(if (valve) 10f else if (module) 0f else 3f, y)
         drawText(layout, topLeft = center - Offset(layout.size.width / 2f, layout.size.height / 2f))
     }
-    val title = when {
-        potential -> "电位" + node.key
-        else -> node.name
-    }
+    if (belt) return line(node.caption,0f,11.8f,p.ink,true)
+    val title = node.name
     val sub = when {
-        valve -> node.caption.substringAfterLast('/').let { if (it == "输出OUT") "单向阀" else "地图口$it" }
         potential -> node.caption.replace("个端口","口").replace("节带","带").replace("条流","流")
         else -> node.caption
     }
-    line(title, if (pin && box.height > 50f) -16f else -8f, if (valve) 11.7f else 13.2f, p.ink, true)
-    line(sub, 8f, if (valve || potential) 10.6f else 11.4f, p.muted, false)
+    val rows = if (pin) sub.split('、') else listOf(sub)
+    line(title, -8f*rows.size, if (valve) 11.7f else 13.2f, p.ink, true)
+    for ((i,row) in rows.withIndex()) line(row, 16f*(i+1) - 8f*rows.size, if (valve || potential) 10.6f else 11.4f, p.muted, false)
 }
 
 @Composable
@@ -574,11 +767,17 @@ internal fun WorldTopologyBrowser(world: WorldSnapshot, selectedId: Long?, cell:
     val initial = topology.initial(selectedId, cell, selectedPort)
     var picked by remember { mutableStateOf(initial) }
     var expanded by remember { mutableStateOf<String?>(null) }
+    var overview by remember { mutableStateOf<Viewport?>(null) }
     val potential = topology.potentials[expanded]
     val diagram = remember(topology, potential) { topology.grouped(if (potential == null) topology.network else topology.physical(potential)) }
     val selected = picked?.takeIf { it in diagram.nodes }
     val node = diagram.nodes[selected]
-    val measurer = rememberTextMeasurer(cacheSize = 120)
+    val measurer = rememberTextMeasurer(cacheSize = 240)
+    val highlight = remember(diagram,selected) {
+        selected?.let { topology.trace(diagram,it) } ?: if (potential != null) {
+            diagram.links.filterTo(mutableSetOf()) { it.from.startsWith("E") || it.to.startsWith("E") }
+        } else emptySet()
+    }
     fun goBack() {
         if (expanded == null) close() else {
             picked = expanded
@@ -587,7 +786,17 @@ internal fun WorldTopologyBrowser(world: WorldSnapshot, selectedId: Long?, cell:
     }
     BoxWithConstraints(Modifier.fillMaxSize().background(p.board)) {
         val vertical = maxHeight > maxWidth
-        val graph = remember(diagram.nodes.map { it.key to it.value.size }, diagram.links.map { it.from to it.to }, vertical) { Chart(diagram, vertical) }
+        val aspect = (maxWidth.value / (maxHeight.value-140f).coerceAtLeast(1f)).coerceIn(.2f,5f)
+        val graph = remember(diagram.nodes.map { it.key to it.value.size }, diagram.links.map { it.from to it.to }, vertical, aspect) {
+            Chart(diagram, vertical, aspect)
+        }
+        // 共用同一个出线点的支线一组绘制。不同组交叉处留白，避免看成电气接点。
+        val bundles = remember(diagram,graph,highlight) {
+            diagram.links.groupBy { edge ->
+                val path = graph.paths.getValue(edge.from to edge.to)
+                Triple(edge in highlight,edge.from,path.points.first())
+            }.entries.sortedBy { it.key.first }
+        }
         val density = androidx.compose.ui.platform.LocalDensity.current
         val direction = androidx.compose.ui.platform.LocalLayoutDirection.current
         val width = maxWidth - insets.calculateLeftPadding(direction) - insets.calculateRightPadding(direction)
@@ -597,8 +806,31 @@ internal fun WorldTopologyBrowser(world: WorldSnapshot, selectedId: Long?, cell:
         val framed = Viewport(graph.bounds.center, minOf(1.26f, (width.value - 30f) / graph.bounds.width,
             (height.value - 198f) / graph.bounds.height).coerceAtLeast(.025f))
         var camera by remember(graph.points, width, height, vertical) {
-            val anchor = if (potential != null) graph.points["E0"] else graph.points[selected]
-            mutableStateOf(if (anchor == null) framed else Viewport(anchor, if (width < 500.dp) .82f else 1f))
+            val anchors = if (potential == null) emptyList() else graph.points.filterKeys { it.startsWith("E") }
+                .map { (key,at) -> graph.box(key,at) }
+            val focus = when {
+                anchors.isNotEmpty() -> {
+                    val rect = Rect(anchors.minOf { it.left },anchors.minOf { it.top },
+                        anchors.maxOf { it.right },anchors.maxOf { it.bottom })
+                    val scale = minOf(1.15f, (width.value - 48f)/rect.width, (height.value - 150f)/rect.height)
+                    Viewport(rect.center,scale.coerceAtLeast(.52f))
+                }
+                overview != null -> overview!!
+                selected != null -> {
+                    val at = graph.points.getValue(selected)
+                    val normal = if (width < 500.dp) .82f else 1f
+                    val span = diagram.adjacent[selected].orEmpty().maxOfOrNull { edge ->
+                        val key = edge.other(selected)
+                        val box = graph.box(key,graph.points.getValue(key))
+                        if (vertical) abs(box.center.x - at.x) + box.width/2 else abs(box.center.y - at.y) + box.height/2
+                    } ?: 0f
+                    val space = if (vertical) width.value - 32f else height.value - 228f
+                    val scale = if (selected in graph.pins && span > 0f) (space/(2f*span)).coerceIn(.52f,normal) else normal
+                    Viewport(at,scale)
+                }
+                else -> framed
+            }
+            mutableStateOf(focus)
         }
         val factorPx = density.density
         fun zoom(point: Offset, pan: Offset, factor: Float) {
@@ -614,9 +846,9 @@ internal fun WorldTopologyBrowser(world: WorldSnapshot, selectedId: Long?, cell:
                 camera = if (camera.scale > 1.4f) framed else Viewport(hit, 1.45f)
             }) { at ->
                 val hit = camera.position + (at - center) / (factorPx * camera.scale)
-                picked = graph.points.entries.firstOrNull { hit in diagram.nodes.getValue(it.key).box(it.value) }?.key
+                picked = graph.points.entries.firstOrNull { hit in graph.box(it.key,it.value) }?.key
             }
-        }.pointerInput(center, factorPx) {
+        }.pointerInput(graph, center, factorPx) {
             awaitPointerEventScope {
                 while (true) {
                     val event = awaitPointerEvent()
@@ -632,34 +864,24 @@ internal fun WorldTopologyBrowser(world: WorldSnapshot, selectedId: Long?, cell:
             drawMapGrid(p, origin, 24f * unit.coerceAtLeast(.8f * factorPx))
             val visible = Rect(-origin / unit, (Offset(size.width, size.height) - origin) / unit).inflate(86f)
             withTransform({ translate(origin.x, origin.y); scale(unit, unit, Offset.Zero) }) {
-                val highlight = mutableSetOf<Link>()
-                if (selected != null) {
-                    val queue = ArrayDeque<String>()
-                    queue.add(selected)
-                    val seen = hashSetOf<String>()
-                    while (queue.isNotEmpty()) {
-                        val key = queue.removeFirst()
-                        if (!seen.add(key)) continue
-                        for (link in diagram.adjacent[key].orEmpty()) {
-                            highlight += link
-                            val next = link.other(key)
-                            when (diagram.nodes[next]?.shape) {
-                                Shape.Port, Shape.Valve -> queue.add(next)
-                                else -> Unit
-                            }
-                        }
-                    }
-                }
-                // 同组边先统一留白再上色，后绘制的分支不会在共用主线上擦出断口。
-                for (focus in listOf(false, true)) for (backdrop in listOf(true, false)) {
-                    for (link in if (focus) highlight else diagram.links) {
-                        if (!focus && link in highlight) continue
+                for ((group,links) in bundles) {
+                    val focus = group.first
+                    for (backdrop in listOf(true,false)) for (link in links) {
                         val route = graph.paths.getValue(link.from to link.to)
-                        if (route.bounds.overlaps(visible)) drawLink(route, link, p, focus, backdrop)
+                        if (route.bounds.overlaps(visible)) drawLink(route, link, p, focus, backdrop, highlight.isNotEmpty())
                     }
                 }
-                for ((key, pos) in graph.points) if (pos in visible) {
-                    drawNode(pos, diagram.nodes.getValue(key), selected == key, p, measurer, vertical)
+                for ((key, pos) in graph.points) {
+                    val box = graph.box(key,pos)
+                    if (!box.overlaps(visible)) continue
+                    drawNode(box, diagram.nodes.getValue(key), selected == key, p, measurer, vertical)
+                    for ((pin,name) in graph.pins[key].orEmpty()) {
+                        val direction = if (vertical) Offset(0f,(box.center.y-pin.y).sign) else Offset((box.center.x-pin.x).sign,0f)
+                        val at = pin + direction * if (vertical) 10f else 17f
+                        val layout = measurer.measure(name,TextStyle(color = p.muted,fontSize = 10f.toSp()),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, constraints = Constraints(maxWidth = 32))
+                        drawText(layout,topLeft = at - Offset(layout.size.width/2f, layout.size.height/2f))
+                    }
                 }
             }
         }
@@ -680,8 +902,10 @@ internal fun WorldTopologyBrowser(world: WorldSnapshot, selectedId: Long?, cell:
                 }
             }
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Caption("${graph.points.size}个节点，${diagram.links.size}条连线", Modifier.weight(1f), 11, p.muted)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween) {
+                    Caption("${graph.points.size}个节点，${diagram.links.size}条连线",
+                        Modifier.weight(1f,fill = false).panel(p).padding(10.dp,7.dp),11,p.muted)
                     ToolCluster {
                         ToolIcon("minus", "缩小", size = 36.dp) { zoom(center, Offset.Zero, .8f) }
                         Caption("${(camera.scale * 100).roundToInt()}%", Modifier.clickable { camera = framed }.padding(4.dp), 12, p.muted)
@@ -702,6 +926,7 @@ internal fun WorldTopologyBrowser(world: WorldSnapshot, selectedId: Long?, cell:
                                 }
                                 if (node.shape == Shape.Potential) {
                                     Caption("展开连线", Modifier.clip(RoundedCornerShape(10.dp)).clickable {
+                                        if (potential == null) overview = camera
                                         expanded = node.key
                                         picked = null
                                     }.background(p.selected).padding(9.dp, 8.dp), 12, p.accent, true)
@@ -712,7 +937,34 @@ internal fun WorldTopologyBrowser(world: WorldSnapshot, selectedId: Long?, cell:
                                 if (node.shape != Shape.Module) ToolIcon("chevron-down", "查看流", active = details, size = 34.dp) { details = !details }
                                 ToolIcon("x", "取消选择", size = 34.dp) { picked = null }
                             }
+                            node.valve?.let { ends ->
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    for ((input,side) in listOf(true to ends.input, false to ends.output)) {
+                                        val flows = if (input) side.flows else node.flows
+                                        val tint = p.color(flows.signal())
+                                        val key = if (side.id in diagram.nodes) side.id else
+                                            diagram.adjacent[node.key]?.find { (it.to == node.key) == input }?.other(node.key)
+                                        Column(Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
+                                            .background(lerp(p.paper,tint,.11f)).clickable(enabled = key != null) {
+                                                if (key != null) {
+                                                    picked = key
+                                                    camera = Viewport(graph.points.getValue(key),maxOf(.9f,camera.scale))
+                                                }
+                                            }.padding(9.dp,6.dp)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Canvas(Modifier.size(7.dp)) { drawCircle(tint) }
+                                                Caption((if (input) "入口电位" else "本阀输出至") + side.id, size = 12, bold = true)
+                                            }
+                                            Caption("${flows.size}流，需求${flows.sumOf { it.demandCount }}，供给${flows.sumOf { it.supplyCount }}",
+                                                size = 11, color = p.muted, lines = 2)
+                                        }
+                                    }
+                                }
+                            }
                             if (details && node.shape != Shape.Module) {
+                                if (node.valve != null) Caption("本阀输出",size = 12,bold = true)
                                 FlowContents(node.flows)
                                 for (flow in node.flows) {
                                     val copy = flow.copiedFrom?.let { "，复制自#$it" }.orEmpty()

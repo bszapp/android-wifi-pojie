@@ -43,6 +43,8 @@ object WorldTransport {
             }
             out.writeLong(snapshot.revision)
             out.writeBoolean(snapshot.paused)
+            out.writeBoolean(snapshot.canUndo)
+            out.writeBoolean(snapshot.canRedo)
             out.writeInt(snapshot.corePlacement.x)
             out.writeInt(snapshot.corePlacement.y)
             out.writeInt(snapshot.corePlacement.turns)
@@ -121,6 +123,8 @@ object WorldTransport {
                 trace = "接收 修订=$revision"
                 stage = "周期状态、核心摆放与网卡列表"
                 val paused = input.readBoolean()
+                val canUndo = input.readBoolean()
+                val canRedo = input.readBoolean()
                 val corePlacement = WorldCorePlacement(input.readInt(), input.readInt(), input.readInt())
                 val interfaces = List(input.readInt()) { input.readUTF() }
                 stage = "模块数"
@@ -187,7 +191,7 @@ object WorldTransport {
                 check(input.read() == -1) { "世界快照含有多余数据" }
                 Log.i(TAG, "$trace 读取完成 字节数=${counted.offset}")
                 WorldSnapshot(revision, modules, belts, beltFlows, connections, corePlacement, coreSources,
-                    interfaces, paused, sockets, valves, potentials)
+                    interfaces, paused, sockets, valves, potentials, canUndo, canRedo)
             }
         } catch (error: Exception) {
             Log.e(TAG, "$trace 读取失败 阶段=$stage 已读字节数=${counted.offset}", error)

@@ -235,6 +235,8 @@ data class WorldSnapshot(
     val sockets: List<WorldSocketView> = emptyList(),
     val valves: List<WorldValveView> = emptyList(),
     val connections: List<WorldPotentialView> = emptyList(),
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
 ) : Parcelable {
     val errors: Map<Long, String> get() = modules.mapNotNull { module ->
         module.error?.let { module.id to it }
@@ -279,6 +281,8 @@ data class WorldCoreSourceChange(
     val module: WorldModuleReference?,
 ) : Parcelable
 
+enum class WorldEditMode { EDIT, UNDO, REDO, RESTORE }
+
 @Parcelize
 data class WorldPatch(
     val addModules: List<WorldModuleAddition> = emptyList(),
@@ -291,6 +295,7 @@ data class WorldPatch(
     val corePlacement: WorldCorePlacement? = null,
     val coreSources: List<WorldCoreSourceChange> = emptyList(),
     val paused: Boolean? = null,
+    val mode: WorldEditMode = WorldEditMode.EDIT,
 ) : Parcelable
 
 @Parcelize

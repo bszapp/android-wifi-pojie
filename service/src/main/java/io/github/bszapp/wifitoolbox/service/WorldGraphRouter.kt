@@ -9,8 +9,11 @@ internal class WorldRouter {
     data class PreparedPatch(
         val topology: WorldTopology,
         val addedModuleIds: List<Long>,
+        val patch: WorldPatch,
+        val mode: WorldEditMode,
     )
 
+    private val history = WorldEditHistory()
     private var nextModuleId = 1L
     var topology = WorldTopology()
         private set
@@ -18,7 +21,12 @@ internal class WorldRouter {
         0L, emptyList(), emptyList(), emptyList(), emptyList(), WorldCorePlacement(0, 0, 0),
     )
 
-    fun prepare(patch: WorldPatch): PreparedPatch {
+    fun prepare(request: WorldPatch): PreparedPatch {
+        if (request.mode == WorldEditMode.RESTORE) {
+            check(!history.canUndo && !history.canRedo && topology.modules.isEmpty() && topology.belts.isEmpty() &&
+                topology.corePlacement == WorldCorePlacement(0, 0, 0)) { "世界已有布局" }
+        }
+        val patch = history.resolve(request)
         val modules = topology.modules.toMutableMap()
         val belts = topology.belts.toMutableMap()
         val coreSources = topology.coreSources.toMutableMap()
@@ -100,11 +108,12 @@ internal class WorldRouter {
             paused = patch.paused ?: topology.paused,
             previous = topology,
         )
-        return PreparedPatch(candidate, addedModuleIds)
+        return PreparedPatch(candidate, addedModuleIds, patch, request.mode)
     }
 
-    fun commit(next: WorldTopology) {
-        topology = next
+    fun commit(prepared: PreparedPatch) {
+        history.commit(prepared.mode, topology, prepared.topology, prepared.addedModuleIds)
+        topology = prepared.topology
     }
 
     fun snapshot(
@@ -125,6 +134,8 @@ internal class WorldRouter {
             coreSources = topology.coreSources.entries.sortedBy { it.key }.map { WorldCoreSource(it.key, it.value) },
             interfaces = interfaces.toList(),
             paused = topology.paused,
+            canUndo = history.canUndo,
+            canRedo = history.canRedo,
         )
         if (current != published) published = current.copy(revision = published.revision + 1)
         return published

@@ -32,10 +32,14 @@ class ThemeSettings : SettingGroup("theme") {
 
 class ApplicationSettings : RootSettings() {
     val theme = ThemeSettings()
+    val worldLayout = WorldLayoutSetting()
+    val worldBlueprints = WorldBlueprintsSetting()
     val logPanel = AuditLogPanelConfigSetting()
 
     override val children: List<SettingItem> = listOf(
         theme,
         logPanel,
+        worldLayout,
+        worldBlueprints,
     ) + worldModuleSettings()
 }

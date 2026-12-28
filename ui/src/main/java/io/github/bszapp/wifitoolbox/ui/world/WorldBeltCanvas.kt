@@ -153,7 +153,7 @@ private fun BeltEditorState.shortcut(
     holdRotation: () -> Unit,
 ): Boolean {
     // 当前工具的旋转和布带快捷键允许附加修饰键，连续放置时也能使用。
-    if (key.repeatCount > 0) return false
+    if (key.repeatCount > 0 || readOnly) return false
     when {
         shortcuts.matches(PlannerShortcut.Rotate, key) && (previewCenter != null || wiring) -> rotate()
         shortcuts.matches(PlannerShortcut.Wire, key) && previewCenter == null && !selecting -> startWiring()
@@ -174,11 +174,8 @@ private fun BeltEditorState.exactShortcut(
         shortcuts.matches(PlannerShortcut.Undo, key) -> undo()
         shortcuts.matches(PlannerShortcut.Redo, key) -> redo()
         shortcuts.matches(PlannerShortcut.RotateViewport, key) -> holdRotation()
-        shortcuts.matches(PlannerShortcut.Cut, key) || shortcuts.matches(PlannerShortcut.Copy, key) -> {
-                if (!selecting) return false
-                copySelection(cut = shortcuts.matches(PlannerShortcut.Cut, key))
-        }
-        shortcuts.matches(PlannerShortcut.Paste, key) -> paste()
+        shortcuts.matches(PlannerShortcut.Copy, key) -> if (canDuplicate) copySelection() else return false
+        shortcuts.matches(PlannerShortcut.Cut, key) -> if (canDuplicate) moveSelection() else return false
         key.isCtrlPressed || key.isAltPressed || key.isMetaPressed || key.isShiftPressed -> return false
         key.keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> {
             val digit = key.keyCode - KeyEvent.KEYCODE_0
@@ -365,6 +362,16 @@ private fun BeltEditorState.exitDevice(source: BeltSocket, start: Offset, point:
 }
 
 private fun BeltEditorState.finishTap(point: Offset, mouse: Boolean, ctrl: Boolean, shift: Boolean) {
+    if (readOnly) {
+        val cell = point.beltCell()
+        val device = deviceAt(cell)
+        select(when {
+            device != null -> BeltHit(device = device)
+            cell in draft.belts -> BeltHit(cell = cell)
+            else -> null
+        })
+        return
+    }
     if (!mouse && (previewCenter != null || stroke != null)) return
     val radius = if (mouse) .55f else .75f
     val hit = if (wiring && stroke == null) {
@@ -382,7 +389,7 @@ private fun BeltEditorState.beginDrag(
     held: Boolean,
     source: BeltSocket?,
 ): BeltDrag {
-    if (middle) return BeltDrag.Pan
+    if (middle || readOnly) return BeltDrag.Pan
     if (previewCenter != null) {
         if (right) return BeltDrag.Ignore
         return if (mouse || previewContains(start)) BeltDrag.Device else BeltDrag.Pan
@@ -399,15 +406,9 @@ private fun BeltEditorState.beginDrag(
     if (mouse && !right && beginMoveAt(start, usePivot = false)) {
         return if (previewCenter != null) BeltDrag.Device else BeltDrag.Ignore
     }
-    if (!selecting) {
-        if (right) return BeltDrag.Ignore
-        if (!immediateMarquee) return BeltDrag.Pan
-        toggleMarquee()
-    }
-    if (!mouse && !immediateMarquee) return BeltDrag.Ignore
+    if (!selecting) return if (right) BeltDrag.Ignore else BeltDrag.Pan
     if (right) reverse = !reverse
-    val anchor = if (mouse) start else point
-    marquee = anchor.beltCell().point to point.beltCell().point
+    marquee = start.beltCell().point to point.beltCell().point
     return BeltDrag.Marquee
 }
 
@@ -424,7 +425,7 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
     val startCell = start.beltCell()
     var panHeight = editor.deviceAt(startCell)?.deck ?: if (startCell in editor.beltCells) railHeight else 0f
     val source = if (!mouse && editor.wiring && editor.stroke == null) editor.startSocket(start) else null
-    val mayHold = !right && !middle && !editor.wiring && editor.previewCenter == null
+    val mayHold = !editor.readOnly && !right && !middle && !editor.wiring && editor.previewCenter == null
     val previousReverse = editor.reverse
     var drag = BeltDrag.Pending
     var anchor = BeltCell(0, 0)
@@ -453,8 +454,13 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                     val center = editor.previewCenter
                     drag = if (center == null) BeltDrag.Ignore else BeltDrag.Device
                     if (center != null && !mouse) anchor = start.beltCell() - center
-                } else if (!mouse && editor.selecting && !editor.immediateMarquee) {
-                    drag = BeltDrag.Ignore
+                } else if (editor.selecting) {
+                    if (editor.deviceAt(startCell) == null && startCell !in editor.draft.belts) {
+                        editor.marquee = startCell.point to startCell.point
+                        drag = BeltDrag.Marquee
+                    } else {
+                        drag = BeltDrag.Ignore
+                    }
                 }
                 continue
             }
@@ -480,7 +486,12 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
             }
             if (fingers == 0) {
                 when (drag) {
-                    BeltDrag.Marquee -> editor.applyMarquee()
+                    BeltDrag.Marquee -> {
+                        if (pointer != null) editor.marquee?.let {
+                            editor.marquee = it.first to current().grid(pointer.position, railHeight).beltCell().point
+                        }
+                        editor.applyMarquee()
+                    }
                     BeltDrag.Pending -> when {
                         right -> editor.cancel()
                         !middle && !held && pointer != null -> {
@@ -515,7 +526,9 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                 keepPreviewVisible(editor, current())
                 continue
             }
-            val point = editor.pickMapPoint(pointer.position, current())
+            // 框选始终与选框绘制使用同一平面，越过高设备时不切换到顶盖。
+            val point = if (drag == BeltDrag.Marquee) current().grid(pointer.position, railHeight)
+                else editor.pickMapPoint(pointer.position, current())
             if (mouse) {
                 val inCanvas = pointer.position.x >= 0f && pointer.position.x < size.width &&
                     pointer.position.y >= 0f && pointer.position.y < size.height

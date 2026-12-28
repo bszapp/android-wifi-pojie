@@ -1,6 +1,10 @@
 package io.github.bszapp.wifitoolbox.world
 
-import android.util.Log
+import io.github.bszapp.wifitoolbox.contract.settings.WorldLayout
+import io.github.bszapp.wifitoolbox.contract.settings.WorldLayoutSetting
+import io.github.bszapp.wifitoolbox.contract.world.WorldCorePlacement
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import io.github.bszapp.wifitoolbox.contract.world.WorldTransport
 import android.os.ParcelFileDescriptor
 import io.github.bszapp.wifitoolbox.contract.world.IWorldController
@@ -27,9 +31,10 @@ import kotlinx.coroutines.withContext
 
 internal class WorldController(
     private val scope: CoroutineScope,
-    private val context: android.content.Context,
+    private val savedLayout: WorldLayoutSetting,
     private val reportError: (String, String, Throwable, String?) -> Unit,
 ) : IWorldController {
+    private val edits = Mutex()
     private val state = MutableStateFlow<WorldSnapshot?>(null)
     override val snapshot = state.asStateFlow()
     private val moduleChangeEvents = MutableSharedFlow<WorldModuleChange>(
@@ -90,30 +95,53 @@ internal class WorldController(
         state.value = null
     }
 
+    private fun submit(remote: IMainService, patch: WorldPatch): WorldPatchResult =
+        PagedDataTransport.encode(patch).use { encoded ->
+            remote.patchWorld(encoded).use { PagedDataTransport.decode(it, WorldPatchResult::class.java) }
+        }
+
     override suspend fun patch(patch: WorldPatch): WorldPatchResult {
         val remote = requireNotNull(service) { "服务尚未连接" }
-        Log.i("WorldController", "开始提交世界补丁 新增模块=${patch.addModules.size} " +
-            "移除模块=${patch.removeModules.size} 新增传送带=${patch.addBelts.size} 核心出口=${patch.coreSources.size}")
-        val result = withContext(Dispatchers.IO) {
-            PagedDataTransport.encode(patch).use { encoded ->
-                Log.i("WorldController", "世界补丁编码完成，调用服务")
-                remote.patchWorld(encoded).use {
-                    Log.i("WorldController", "服务返回世界补丁结果，开始解码")
-                    PagedDataTransport.decode(it, WorldPatchResult::class.java)
+        return withContext(Dispatchers.IO) {
+            edits.withLock {
+                check(service === remote && state.value != null) { "地图尚未就绪" }
+                val result = submit(remote, patch)
+                // 服务已提交就立即记录。即使此时离开编辑器，也不等下一次世界通知。
+                if (patch.paused == null || patch != WorldPatch(paused = patch.paused)) {
+                    savedLayout.set(WorldLayout.capture(result.snapshot))
                 }
+                accept(remote, result.snapshot)
+                result
             }
         }
-        Log.i("WorldController", "世界补丁解码完成 修订=${result.snapshot.revision}")
-        accept(remote, result.snapshot)
-        return result
     }
 
-    private suspend fun refresh(remote: IMainService) {
+    private suspend fun refresh(remote: IMainService) = withContext(Dispatchers.IO) {
+        if (service !== remote) return@withContext
         val known = state.value
-        val updated = withContext(Dispatchers.IO) {
-            remote.getWorldSnapshot(known?.revision ?: -1L)?.let(WorldTransport::readGraph)
-        } ?: return
-        accept(remote, updated)
+        if (known != null) {
+            remote.getWorldSnapshot(known.revision)?.let { accept(remote, WorldTransport.readGraph(it)) }
+            return@withContext
+        }
+        // 首帧和编辑串行。只给初始空地图放置一次，重连已有服务时沿用它的世界。
+        edits.withLock {
+            if (service !== remote || state.value != null) return@withLock
+            val initial = remote.getWorldSnapshot(-1L)?.let(WorldTransport::readGraph) ?: return@withLock
+            val saved = savedLayout.current
+            val empty = !initial.canUndo && !initial.canRedo && initial.modules.isEmpty() && initial.belts.isEmpty() && initial.coreSources.isEmpty() &&
+                initial.corePlacement == WorldCorePlacement(0, 0, 0)
+            if (empty && saved != null && saved != WorldLayout.capture(initial)) {
+                try {
+                    accept(remote, submit(remote, saved.placement()).snapshot)
+                } catch (error: Exception) {
+                    reportError("App.World", "恢复路由地图", error, null)
+                    accept(remote, initial)
+                }
+            } else {
+                if (!empty) savedLayout.set(WorldLayout.capture(initial))
+                accept(remote, initial)
+            }
+        }
     }
 
     private fun accept(remote: IMainService, updated: WorldSnapshot) {

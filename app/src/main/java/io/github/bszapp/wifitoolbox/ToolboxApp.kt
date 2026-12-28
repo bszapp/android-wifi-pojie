@@ -190,7 +190,7 @@ class ToolboxApp : Application(), IAppController {
         predictiveBackController = PredictiveBackController(
             application = this,
         ).also { it.start() }
-        worldController = io.github.bszapp.wifitoolbox.world.WorldController(appScope, this) { source, operation, error, details ->
+        worldController = io.github.bszapp.wifitoolbox.world.WorldController(appScope, settings.settings.worldLayout) { source, operation, error, details ->
             publishError(source, operation, error, details)
         }
         serviceLogController = ServiceLogController(scope = appScope)
