@@ -9,7 +9,6 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirect
 import io.github.bszapp.wifitoolbox.contract.world.WorldBeltType
 import io.github.bszapp.wifitoolbox.contract.world.WorldBeltEdge
 import io.github.bszapp.wifitoolbox.contract.world.WorldCell
-import io.github.bszapp.wifitoolbox.contract.world.WorldBeltFlow
 import io.github.bszapp.wifitoolbox.contract.world.WorldPort
 import io.github.bszapp.wifitoolbox.contract.world.modules.mappedSockets
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
@@ -215,7 +214,6 @@ internal fun List<BeltCell>.intersects(device: BeltDevice): Boolean = (1..lastIn
 internal data class BeltDraft(
     val devices: List<BeltDevice> = listOf(BeltDevice(0L, null, BeltCell(0, 0))),
     val belts: Map<BeltCell, WorldBeltType> = emptyMap(),
-    val beltFlows: Map<BeltCell, List<WorldBeltFlow>> = emptyMap(),
     val sources: Map<Int, String> = emptyMap(),
 ) : Parcelable {
     fun beltComponent(seed: BeltCell): Set<BeltCell> {
@@ -246,7 +244,6 @@ internal data class BeltDraft(
     fun remove(ids: Set<Long>, cells: Set<BeltCell>) = copy(
         devices = devices.filterNot { it.id in ids },
         belts = belts - cells,
-        beltFlows = beltFlows - cells,
     )
 
     fun branch(cell: BeltCell): BeltTerminal.Belt? {

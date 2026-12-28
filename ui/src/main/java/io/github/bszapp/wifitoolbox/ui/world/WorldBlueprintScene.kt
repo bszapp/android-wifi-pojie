@@ -98,19 +98,45 @@ internal fun WorldBeltCanvas(
             canvas.saveLayer(view.viewport, Paint().also { it.alpha = alpha })
             try { draw() } finally { canvas.restore() }
         }
-        with(view) {
-            val visible = editor.beltCells.filter { it.x in columns && it.y in rows }
-            if (models != null) layer(modelAlpha) {
-                for (tile in visible.sortedBy { anchor(it, railHeight).y }) {
-                    val state = if (tile in editor.previewBeltCells) Signal.Idle else signals.byCell[tile] ?: Signal.Idle
-                    models.belt(tile, editor.beltTypeAt(tile).rotated(camera.turns), state)
-                }
+        val extra = editor.previewJunctions.mapNotNull { (cell, kind) -> kind?.let { BeltDevice(-1L, it, cell) } }
+        val devices = (editor.devices + extra).filter { it.center.x + it.radiusX >= view.columns.first &&
+            it.center.x - it.radiusX <= view.columns.last && it.center.y + it.radiusY >= view.rows.first &&
+            it.center.y - it.radiusY <= view.rows.last }
+        val ordered = if (models != null) devices.sortedBy { view.anchor(it.center, 0f).y } else devices
+        val tracks = editor.beltCells.filter { it.x in view.columns && it.y in view.rows }
+        val sortedTracks = if (models == null) tracks else tracks.sortedBy { view.anchor(it, 0f).y }
+        var cursor = 0
+        fun tracksBehind(depth: Float) {
+            if (models == null) return
+            while (cursor < sortedTracks.size) {
+                val tile = sortedTracks[cursor]
+                if (view.anchor(tile, 0f).y > depth) return
+                val state = if (tile in editor.previewBeltCells) Signal.Idle else signals.byCell[tile] ?: Signal.Idle
+                models.belt(tile, editor.beltTypeAt(tile).rotated(view.basisTurns), state)
+                cursor++
             }
+        }
+        fun drawModels() {
+            if (models == null) return
+            for (device in ordered) {
+                if (editor.mouse && device !in extra && device.id < 0 && editor.hoverCell == null) continue
+                tracksBehind(view.anchor(device.center, 0f).y)
+                val record = presentations[device.id]
+                val hints = editor.selected?.device?.id == device.id || device.id in editor.selection ||
+                    editor.preview?.id == device.id || device.id in previewIds || editor.wiring
+                models.module(device, record?.second, (record?.first?.name ?: device.name).takeIf { showDeviceNames }, hints)
+            }
+            tracksBehind(Float.POSITIVE_INFINITY)
+            models.labels()
+        }
+        layer(view.modelAlpha) { drawModels() }
+        with(view) {
+            val visible = tracks
             if (overlay != null) layer(1f - modelAlpha) {
                 plane(railHeight) {
                     for (tile in visible) {
                         val signal = if (tile in editor.previewBeltCells) Signal.Idle else signals.byCell[tile] ?: Signal.Idle
-                        drawTrack(position(tile), cell, editor.beltTypeAt(tile).rotated(camera.turns), signal, p)
+                        drawTrack(position(tile), cell, editor.beltTypeAt(tile).rotated(basisTurns), signal, p)
                     }
                 }
             }
@@ -136,22 +162,17 @@ internal fun WorldBeltCanvas(
             hoverStart?.let { start ->
                 val cell = start.outside
                 if (cell !in editor.beltCells && editor.deviceAt(cell) == null) {
-                    val edge = checkNotNull(start.cell.edgeTo(cell)).rotated(view.camera.turns)
+                    val edge = checkNotNull(start.cell.edgeTo(cell)).rotated(view.basisTurns)
                     drawTrack(view.position(cell), view.cell, WorldBeltType(edge, edge.opposite()), Signal.Idle, p)
                     mark(square(view.position(cell), view.cell), preview = true)
                 }
             }
         } }
-        val extra = editor.previewJunctions.mapNotNull { (cell, kind) -> kind?.let { BeltDevice(-1L, it, cell) } }
-        val devices = (editor.devices + extra).filter { it.center.x + it.radiusX >= view.columns.first &&
-            it.center.x - it.radiusX <= view.columns.last && it.center.y + it.radiusY >= view.rows.first &&
-            it.center.y - it.radiusY <= view.rows.last }
-        val ordered = if (models != null) devices.sortedBy { view.anchor(it.center, 0f).y } else devices
         for (device in ordered) {
             val auto = device in extra
             if (editor.mouse && !auto && device.id < 0 && editor.hoverCell == null) continue
             val bounds = view.bounds(device)
-            if (models == null && !bounds.overlaps(view.viewport)) continue
+            if (view.axisAligned && !bounds.overlaps(view.viewport)) continue
             val preview = editor.preview?.id == device.id || device.id in previewIds
             val selected = editor.selected?.device?.id == device.id || device.id in editor.selection
             val endpoint = hoverStart?.port?.moduleId == device.id ||
@@ -159,14 +180,10 @@ internal fun WorldBeltCanvas(
             val record = presentations[device.id]
             val detail = record?.first ?: device.kind?.let { worldModuleUis[it]?.EditorPreviewPresentation(device.name) }
             with(view) {
-                if (models != null) layer(modelAlpha) {
-                    models.module(device, record?.second, (detail?.name ?: device.name).takeIf { showDeviceNames },
-                        selected || preview || editor.wiring)
-                }
                 if (overlay != null) layer(1f - modelAlpha) {
                     with(overlay) {
                         plane(device.deck) {
-                            drawMapDevice(device, position(device.center), cell, camera.turns, p, signals, measurer,
+                            drawMapDevice(device, position(device.center), cell, basisTurns, p, signals, measurer,
                                 (detail?.name ?: device.name).takeIf { showDeviceNames }, detail?.caption, record?.second,
                                 showDeviceIcons, preview || selected || editor.wiring)
                         }
@@ -175,7 +192,7 @@ internal fun WorldBeltCanvas(
                 if (preview || auto || selected || endpoint) {
                     plane(device.deck) { mark(bounds, if (auto) editor.wireError != null else preview && editor.placementInvalid, preview || auto) }
                     if (selected) editor.activeSocket?.let { socket ->
-                        plane(device.surface(socket.cell)) { mark(square(position(socket.cell), cell * .91f)) }
+                        plane(device.deck) { mark(square(position(socket.cell), cell * .91f)) }
                     }
                 }
             }

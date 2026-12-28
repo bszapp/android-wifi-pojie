@@ -22,6 +22,18 @@ internal class PlannerProjection(yaw: Float, pitch: Float, private val inverseFo
     private val view = Mat3(Float3(c, s * slope, s * lift), Float3(-s, c * slope, c * lift), Float3(0f, -lift, slope))
     val flat = pitch == 0f && yaw == 0f && inverseFocus == 0f
 
+    fun depth(at: Offset): Float = at.x * s + at.y * c
+
+    // d / w 在投影后的三角形内线性变化。直接插值相机空间的 d 会让斜面交线随视角漂移。
+    fun depthKey(at: Offset, z: Float): Float {
+        val d = depth(at) * lift + z * slope
+        return d / (1f - inverseFocus * d).coerceAtLeast(.035f)
+    }
+
+    // 相机到平面上一点的向量与法线点积。包含离轴透视，正交时自然退化成平行视线。
+    fun facing(at: Offset, normal: Offset): Float =
+        lift * depth(normal) - inverseFocus * (at.x * normal.x + at.y * normal.y)
+
     fun project(at: Offset, z: Float): Offset {
         if (flat) return at
         val v = view * Float3(at.x, at.y, z)
@@ -49,20 +61,17 @@ internal class PlannerProjection(yaw: Float, pitch: Float, private val inverseFo
     }
 }
 
-internal const val railHeight = .265f
+internal const val railHeight = .295f
 internal val BeltDevice.deck: Float get() = when {
-    isCore -> 1.27f
-    kind == LogisticsBridgeModule.kind -> .68f
-    singleCell -> .54f
+    isCore -> 2.25f
+    kind == LogisticsBridgeModule.kind -> .82f
+    singleCell -> .77f
     kind == ControlValveModule.kind -> .855f
+    kind?.id == "connection" -> 1.41f
+    kind?.id == "capture" -> 2.2f
+    kind?.id == "securityAudit" -> 1.83f
+    kind?.id == "logicCalculator" -> 1.30f
     else -> .86f
-}
-
-// 机芯高于外圈插座。最外一圈的拾取和气泡需跟随机座接口高度。
-internal fun BeltDevice.surface(at: BeltCell) = when {
-    singleCell -> deck
-    abs(at.x - center.x) == radiusX || abs(at.y - center.y) == radiusY -> .38f
-    else -> deck
 }
 
 internal fun BeltEditorState.pickMapPoint(pixel: Offset, view: PlannerScene3D): Offset {
@@ -76,6 +85,7 @@ internal fun BeltEditorState.pickMapPoint(pixel: Offset, view: PlannerScene3D): 
         val delta = device.center.point - floor
         if (abs(delta.x) > device.radiusX + .5f + abs(ray.x) * device.deck ||
             abs(delta.y) > device.radiusY + .5f + abs(ray.y) * device.deck) continue
+        // 指示灯位于完整顶盖；点中侧壁时落到对应的边缘格。
         var enter = 0f
         var exit = device.deck
         fun clip(center: Float, radius: Float, step: Float): Boolean {
@@ -86,64 +96,75 @@ internal fun BeltEditorState.pickMapPoint(pixel: Offset, view: PlannerScene3D): 
             exit = min(exit, max(a, b))
             return enter <= exit
         }
-        if (clip(delta.x, device.radiusX + .499f, ray.x) && clip(delta.y, device.radiusY + .499f, ray.y) && exit > nearest) {
-            val upper = floor + ray * exit
-            val socket = floor + ray * min(exit, .38f)
-            val height = if (device.surface(socket.beltCell()) < device.deck && device.contains(socket.beltCell())) {
-                min(exit, .38f)
-            } else if (device.contains(upper.beltCell())) exit else continue
-            if (height < enter || height <= nearest) continue
-            nearest = height
-            result = floor + ray * nearest
+        if (clip(delta.x,device.radiusX + .456f,ray.x) && clip(delta.y,device.radiusY + .456f,ray.y) && exit > nearest) {
+            nearest = exit
+            result = floor + ray * exit
         }
     }
     return result
 }
 
 internal class PlannerScene3D(
-    target: BeltCamera,
+    val camera: BeltCamera,
     size: Size,
     val cell: Float,
     val activeArea: Rect,
-    private val rotation: Float = target.turns.toFloat(),
-    private val blend: Float = if (target.oblique) 1f else 0f,
+    private val bank: Float = 0f,
+    private val blend: Float = if (camera.oblique) 1f else 0f,
     flatLabels: Boolean = false,
 ) {
     val viewport = Rect(Offset.Zero, size)
     private val origin = activeArea.center
-    private val quarter = rotation.roundToInt()
+    private val quarter = (camera.yaw / 90f).roundToInt()
     // 二维左转也短暂抬起视角，落回水平顶视时恰好对齐下一个整格方向。
-    private val arc = sin(abs(rotation - quarter) * PI.toFloat()) * (1f - blend)
+    private val arc = bank * (1f - blend)
     private val depth = blend + arc * .44f
     val modelAlpha = (depth / .31f).coerceIn(0f, 1f).let { it * it * (3f - 2f * it) }
     // 模型始终沿世界轴建模。俯视绘制才把整格方向烘入端口，保持二维文字正立。
-    val camera = target.copy(turns = if (modelAlpha == 0f || flatLabels) quarter else 0)
-    private val yaw = ((rotation - camera.turns) % 4f) * 90f + camera.orbit * blend
-    private val pitch = camera.pitch * blend + arc * 19f
-    private fun lens(unit: Float) = PlannerProjection(yaw, pitch,
-        depth * (.78f * unit / max(viewport.width, viewport.height).coerceAtLeast(1f)).coerceAtMost(.112f))
-    private val projection = lens(cell)
-    fun topLayer() = if (camera.turns == quarter) this else
-        PlannerScene3D(camera, viewport.size, cell, activeArea, rotation, blend, flatLabels = true)
+    val basisTurns = if (modelAlpha == 0f || flatLabels) quarter and 3 else 0
+    private fun lens(unit: Float, state: BeltCamera): PlannerProjection {
+        val yaw = state.yaw - basisTurns * 90f
+        val pitch = state.pitch * blend + arc * 19f
+        val inverse = depth * (.78f * unit / max(viewport.width, viewport.height).coerceAtLeast(1f)).coerceAtMost(.112f)
+        return PlannerProjection(yaw % 360f, pitch, inverse)
+    }
+    private val projection = lens(cell, camera)
+    val axisAligned get() = projection.flat
+    fun depth(at: Offset) = projection.depth(at)
+    fun topLayer() = if (basisTurns == (quarter and 3)) this else
+        PlannerScene3D(camera, viewport.size, cell, activeArea, bank, blend, flatLabels = true)
 
     private fun local(pixel: Offset, z: Float = 0f) = projection.unproject((pixel - origin) / cell, z)
-    fun grid(pixel: Offset, z: Float = 0f) = camera.center + local(pixel, z).turn(-camera.turns)
-    fun transform(target: BeltCamera, pivot: Offset, pan: Offset, scale: Float = 1f, turn: Int = 0): BeltCamera {
-        val next = target.copy(zoom = (target.zoom * scale).coerceIn(.5f, 8f), turns = target.turns + turn)
+    fun grid(pixel: Offset, z: Float = 0f) = camera.center + local(pixel, z).turn(-basisTurns)
+    // 同一帧内可收到多次触控事件。用最新手势状态反投影，避免沿用上一帧的角度和缩放。
+    fun transform(target: BeltCamera, pivot: Offset, pan: Offset, scale: Float = 1f,
+        twist: Float = 0f, tilt: Float = 0f, height: Float = 0f): BeltCamera {
+        val next = target.copy(
+            zoom = (target.zoom * scale).coerceIn(.5f, 8f),
+            yaw = (target.yaw + twist) % 360f,
+            pitch = (target.pitch + tilt).coerceIn(10f, 57f),
+        )
         val oldCell = cell * target.zoom / camera.zoom
         val newCell = cell * next.zoom / camera.zoom
-        val old = lens(oldCell).unproject((pivot - origin) / oldCell, 0f).turn(-camera.turns)
-        val moved = lens(newCell).unproject((pivot + pan - origin) / newCell, 0f).turn(-camera.turns - turn)
-        return next.centered(target.center + old - moved)
+        val previous = lens(oldCell, target)
+        val updated = if (scale == 1f && twist == 0f && tilt == 0f) previous else lens(newCell, next)
+        val old = previous.unproject((pivot - origin) / oldCell, height)
+        val moved = updated.unproject((pivot + pan - origin) / newCell, height)
+        return next.centered(target.center + (old - moved).turn(-basisTurns))
     }
 
     private val corners = listOf(viewport.topLeft, viewport.topRight, viewport.bottomRight, viewport.bottomLeft)
     private val floorPoints = corners.map { local(it) }
-    private val visible = (floorPoints + corners.map { local(it, 1.5f) }).map { camera.center + it.turn(-camera.turns) }
+    private val visible = (floorPoints + corners.map { local(it, 2.35f) }).map { camera.center + it.turn(-basisTurns) }
     val columns = floor(visible.minOf { it.x }).toInt() - 1..ceil(visible.maxOf { it.x }).toInt() + 1
     val rows = floor(visible.minOf { it.y }).toInt() - 1..ceil(visible.maxOf { it.y }).toInt() + 1
-    fun position(tile: BeltCell) = origin + (tile.point - camera.center).turn(camera.turns) * cell
+    fun position(tile: BeltCell) = origin + (tile.point - camera.center).turn(basisTurns) * cell
     fun vertex(at: Offset, height: Float) = if (projection.flat) at else origin + projection.project((at - origin) / cell, height) * cell
+    fun surface(at: Offset, height: Float): PlannerVertex {
+        val local = (at - origin) / cell
+        return PlannerVertex(origin + projection.project(local, height) * cell, projection.depthKey(local, height), height)
+    }
+    fun facing(at: Offset, normal: Offset) = projection.facing((at - origin) / cell, normal)
     fun anchor(tile: BeltCell, z: Float) = vertex(position(tile), z)
     fun badge(device: BeltDevice): Offset {
         val r = bounds(device)
@@ -155,11 +176,11 @@ internal class PlannerScene3D(
     fun attachment(editor: BeltEditorState): Offset? {
         val device = editor.selected?.device
         val cell = editor.candidateAnchor ?: editor.activeSocket?.cell ?: device?.center ?: editor.selected?.cell ?: return null
-        return anchor(cell, (if (editor.candidateAnchor != null) editor.deviceAt(cell) else device)?.surface(cell) ?: railHeight)
+        return anchor(cell, (if (editor.candidateAnchor != null) editor.deviceAt(cell) else device)?.deck ?: railHeight)
     }
 
     fun bounds(device: BeltDevice): Rect {
-        val r = Offset(device.radiusX + .5f, device.radiusY + .5f).turn(camera.turns) * cell
+        val r = Offset(device.radiusX + .5f, device.radiusY + .5f).turn(basisTurns) * cell
         val half = Offset(abs(r.x), abs(r.y))
         val at = position(device.center)
         return Rect(at - half, at + half)

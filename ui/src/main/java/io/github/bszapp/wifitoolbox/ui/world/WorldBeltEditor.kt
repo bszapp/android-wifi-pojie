@@ -294,13 +294,12 @@ private fun WorldSnapshot.toBeltDraft(): BeltDraft {
     }
     val coreSources = coreSources.associate { it.slot to it.moduleId }
     val belts = belts.associate { it.cell.beltCell() to it.type }
-    val flows = beltFlows.associate { it.cell.beltCell() to it.flows }
     val sources = coreSources.mapNotNull { (slot, moduleId) ->
         modules[moduleId]?.let { module ->
             slot to if (module.kind == AndroidNetworkKind) "" else module.name
         }
     }.toMap()
-    return BeltDraft(devices, belts, flows, sources)
+    return BeltDraft(devices, belts, sources)
 }
 
 internal sealed interface BeltIntent {
@@ -324,7 +323,20 @@ internal class BeltEditorState(session: BeltSession) {
     private var nextPreviewId = -1L
     var draft by mutableStateOf(BeltDraft())
         private set
-    var camera by mutableStateOf(session.camera)
+    var camera by mutableStateOf(if (session.camera.oblique) session.camera else session.camera.copy(yaw = session.camera.alignedYaw))
+    // 仅过渡时使用。两种视角共享同一个实际角度，恢复会话也只读取相机。
+    var yawTarget by mutableStateOf<Float?>(null)
+    fun turnLeft() {
+        yawTarget = (yawTarget ?: camera.yaw) - 90f
+    }
+    fun alignTop() {
+        if (!camera.oblique) yawTarget = camera.alignedYaw.takeIf { it != camera.yaw }
+    }
+    fun switchView() {
+        camera = camera.copy(oblique = !camera.oblique)
+        if (camera.oblique) yawTarget = null else alignTop()
+    }
+
     var preview by mutableStateOf(session.preview)
     var previewGroup by mutableStateOf(session.previewGroup)
     private var previewBelts by mutableStateOf(session.previewBelts)
@@ -1435,8 +1447,10 @@ internal fun WorldBeltEditor(
             future.clear()
             updateHistory()
         }
-        editor.sync(world)
-        projectedMap = nextMap
+        if (nextMap != projectedMap) {
+            editor.sync(world)
+            projectedMap = nextMap
+        }
         if (acceptedRevision == world.revision) acceptedRevision = null
     }
     BackHandler(enabled = editor.menu != null || editor.candidates.isNotEmpty() || editor.toolActive) {

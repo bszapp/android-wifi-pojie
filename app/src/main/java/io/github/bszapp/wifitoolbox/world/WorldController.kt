@@ -21,7 +21,7 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -39,7 +39,7 @@ internal class WorldController(
     override val moduleChanges = moduleChangeEvents
     @Volatile private var service: IMainService? = null
     private var subscription: Job? = null
-    private val changes = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val changes = MutableSharedFlow<Unit>(replay = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val callback = object : IMainServiceCallback.Stub() {
         override fun onServiceError(source: String, operation: String, message: String, details: String) {
             reportError(source, operation, IllegalStateException(message), details)
@@ -67,15 +67,10 @@ internal class WorldController(
         disconnect()
         service = remote
         remote.registerCallback(callback)
-        subscription = scope.launch {
-            try {
-                refresh(remote)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                reportError("App.World", "读取路由世界", error, null)
-            }
-            changes.collectLatest {
+        // 首次读取也走同一个订阅。读取过程中保留一次待刷新通知，不中断已经开始的快照传输。
+        changes.tryEmit(Unit)
+        subscription = scope.launch(Dispatchers.IO) {
+            changes.collect {
                 try {
                     refresh(remote)
                 } catch (cancelled: CancellationException) {
@@ -109,7 +104,7 @@ internal class WorldController(
             }
         }
         Log.i("WorldController", "世界补丁解码完成 修订=${result.snapshot.revision}")
-        if (service === remote) state.value = result.snapshot
+        accept(remote, result.snapshot)
         return result
     }
 
@@ -118,10 +113,12 @@ internal class WorldController(
         val updated = withContext(Dispatchers.IO) {
             remote.getWorldSnapshot(known?.revision ?: -1L)?.let(WorldTransport::readGraph)
         } ?: return
-        if (service !== remote) return
-        val previous = state.value
-        if (previous == null || updated.revision > previous.revision) {
-            state.value = updated
+        accept(remote, updated)
+    }
+
+    private fun accept(remote: IMainService, updated: WorldSnapshot) {
+        state.update { previous ->
+            if (service === remote && (previous == null || updated.revision > previous.revision)) updated else previous
         }
     }
 

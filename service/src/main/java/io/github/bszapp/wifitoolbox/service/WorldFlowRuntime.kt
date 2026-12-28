@@ -45,6 +45,7 @@ internal interface WorldModuleFlows {
 internal class WorldFlowRuntime(
     private val router: WorldRouter,
     private val lock: Any,
+    private val requestTick: () -> Unit,
     private val isOpen: (Long) -> Boolean,
 ) : AutoCloseable {
     // 定位失败只描述本次调用，向模块暴露内部调用栈会泄露单向阀等线路结构。
@@ -152,11 +153,16 @@ internal class WorldFlowRuntime(
                     }
                 }
                 supplies[demandId] = Supply.Direct(value, job)
+                requestTick()
             }
         }
 
         override fun withdraw(demandId: String) {
-            synchronized(lock) { (supplies.remove(demandId) as? Supply.Direct)?.notifications?.cancel() }
+            synchronized(lock) {
+                val previous = supplies.remove(demandId) ?: return
+                (previous as? Supply.Direct)?.notifications?.cancel()
+                requestTick()
+            }
         }
 
         override fun notifyChanged(demandId: String) {
@@ -170,6 +176,7 @@ internal class WorldFlowRuntime(
                 onNotificationFailure = null
                 supplies.keys.toList().forEach(::withdraw)
                 references.values.forEach { it.remove(id) }
+                requestTick()
                 demandIds.clear()
                 summary.value = emptySet()
             }
@@ -186,6 +193,7 @@ internal class WorldFlowRuntime(
         val publication = Publication(port, type, name, copiedFrom)
         flows[publication.id] = publication
         references.getOrPut(port) { mutableMapOf() }[publication.id] = contributors
+        requestTick()
         return publication
     }
 
@@ -345,7 +353,10 @@ internal class WorldFlowRuntime(
                 result[id] = observation.contributors + source.moduleId
             }
         }
-        references[target] = result
+        if (references[target].orEmpty() != result) {
+            references[target] = result
+            requestTick()
+        }
     }
 
     private inner class CopyFlow(val publication: Publication) {
@@ -372,7 +383,7 @@ internal class WorldFlowRuntime(
                 val copy = copies.getOrPut(original) {
                     CopyFlow(publish(output, observation.type, contributors, observation.name, original))
                 }
-                references.getValue(output)[copy.publication.id] = contributors
+                if (references.getValue(output).put(copy.publication.id, contributors) != contributors) requestTick()
                 updateSupplies(copy)
             }
         }
@@ -382,6 +393,7 @@ internal class WorldFlowRuntime(
                 val demands = copy.publication.demands.value
                 val retained = copy.pairs.keys.filter { it in demands }
                 val selected = (retained + (demands - retained)).take(limit ?: demands.size).toSet()
+                if (copy.pairs.keys != selected) requestTick()
                 for (id in copy.pairs.keys - selected) input.demands.remove(copy.pairs.remove(id))
                 for (id in selected) copy.pairs.getOrPut(id) { input.request(original) }
                 updateSupplies(copy)
@@ -392,10 +404,16 @@ internal class WorldFlowRuntime(
             val supplies = copy.publication.supplies
             for (id in supplies.keys.toList()) {
                 val key = (supplies[id] as Supply.Proxy).upstream
-                if (copy.pairs[id] != key || key !in input.bindings) supplies.remove(id)
+                if (copy.pairs[id] != key || key !in input.bindings) {
+                    supplies.remove(id)
+                    requestTick()
+                }
             }
             for ((id, key) in copy.pairs) {
-                if (key in input.bindings) supplies.getOrPut(id) { Supply.Proxy(key) }
+                if (key in input.bindings && id !in supplies) {
+                    supplies[id] = Supply.Proxy(key)
+                    requestTick()
+                }
             }
         }
 

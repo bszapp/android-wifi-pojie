@@ -34,6 +34,7 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 internal fun Offset.turn(quarters: Int) = when (quarters and 3) {
     1 -> Offset(-y, x)
@@ -59,7 +60,7 @@ internal fun Modifier.beltInput(
         LaunchedEffect(rotating) {
             if (rotating) {
                 delay(2000L)
-                editor.camera = editor.camera.copy(turns = editor.camera.turns - ((editor.camera.turns + 2) and 3) + 2)
+                editor.yawTarget = (editor.camera.yaw / 360f).roundToInt() * 360f
                 rotating = false
             }
         }
@@ -106,7 +107,7 @@ internal fun Modifier.beltInput(
                     }
                     key.action == KeyEvent.ACTION_UP && rotating && rotationReleased -> {
                         rotating = false
-                        if (!key.isCanceled) editor.camera = editor.camera.copy(turns = editor.camera.turns - 1)
+                        if (!key.isCanceled) editor.turnLeft()
                         true
                     }
                     key.action == KeyEvent.ACTION_DOWN && panAction != null -> {
@@ -204,24 +205,16 @@ internal data class BeltCamera(
     val x: Float = 0f,
     val y: Float = 0f,
     val zoom: Float = 1f,
-    val turns: Int = 0,
+    val yaw: Float = 0f,
     val oblique: Boolean = false,
-    val orbit: Float = 30f,
     val pitch: Float = 42f,
 ) : Parcelable {
     val center get() = Offset(x, y)
+    val alignedYaw get() = (yaw / 90f).roundToInt() * 90f
     fun centered(at: Offset) = copy(x = at.x, y = at.y)
-    fun orbitBy(delta: Offset, density: Float): BeltCamera {
-        val yaw = (orbit + delta.x * .37f / density) % 360f
-        return copy(orbit = when {
-            yaw > 180f -> yaw - 360f
-            yaw < -180f -> yaw + 360f
-            else -> yaw
-        }, pitch = (pitch - delta.y * .22f / density).coerceIn(10f, 57f))
-    }
 }
 
-private enum class BeltDrag { Pending, Pan, Orbit, Device, Marquee, LeavingDevice, Wire, Transform, Ignore }
+private enum class BeltDrag { Pending, Pan, Device, Marquee, LeavingDevice, Wire, Transform, Ignore }
 
 private fun BeltEditorState.mouseMove(point: Offset) {
     val hit = if (wiring && stroke == null) startSocket(point) else socketAt(point, .55f)
@@ -274,7 +267,7 @@ private suspend fun AwaitPointerEventScope.handleBeltInput(editor: BeltEditorSta
     }
 }
 
-private fun BeltCamera.transformFingers(event: PointerEvent, view: PlannerScene3D): BeltCamera {
+private fun BeltCamera.transformFingers(event: PointerEvent, view: PlannerScene3D, density: Float): BeltCamera {
     val fingers = event.changes.filter { it.pressed }
     val first = fingers[0]
     val second = fingers[1]
@@ -286,16 +279,12 @@ private fun BeltCamera.transformFingers(event: PointerEvent, view: PlannerScene3
     val scale = if (oldDistance > 0f && distance > 0f) {
         distance / oldDistance
     } else 1f
-    val angle = atan2(before.x * after.y - before.y * after.x, before.x * after.x + before.y * after.y)
-    val turn = when {
-        oblique -> 0
-        angle >= Math.PI / 12 -> 1
-        angle <= -Math.PI / 12 -> -1
-        else -> 0
-    }
+    val angle = if (minOf(oldDistance, distance) < 4f * density) 0f else
+        atan2(before.x * after.y - before.y * after.x, before.x * after.x + before.y * after.y) * 180f / Math.PI.toFloat()
     val oldCenter = (first.previousPosition + second.previousPosition) / 2f
-    val center = (first.position + second.position) / 2f
-    return view.transform(this, oldCenter, center - oldCenter, scale, turn)
+    val pan = (first.position + second.position) / 2f - oldCenter
+    val tilt = if (oblique) -pan.y * .20f / density else 0f
+    return view.transform(this, oldCenter, pan, scale, angle, tilt)
 }
 
 private fun BeltEditorState.previewBounds(): Rect? {
@@ -405,8 +394,9 @@ private fun BeltEditorState.beginDrag(
         if (source != null) return BeltDrag.LeavingDevice
         return if (startWireAt(start.beltCell())) BeltDrag.Wire else BeltDrag.Pan
     }
-    if (camera.oblique && !mouse && !selecting && !held) return BeltDrag.Orbit
-    if (!right && beginMoveAt(start, usePivot = !mouse)) {
+    if (!mouse && !held) return BeltDrag.Pan
+    // 触摸移动设备只从长按计时器进入，滑过任何格都不启动拖拽。
+    if (mouse && !right && beginMoveAt(start, usePivot = false)) {
         return if (previewCenter != null) BeltDrag.Device else BeltDrag.Ignore
     }
     if (!selecting) {
@@ -414,7 +404,6 @@ private fun BeltEditorState.beginDrag(
         if (!immediateMarquee) return BeltDrag.Pan
         toggleMarquee()
     }
-    if (!mouse && !held) return BeltDrag.Pan
     if (!mouse && !immediateMarquee) return BeltDrag.Ignore
     if (right) reverse = !reverse
     val anchor = if (mouse) start else point
@@ -432,11 +421,15 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
     val right = initial.buttons.isSecondaryPressed
     val middle = initial.buttons.isTertiaryPressed
     val start = editor.pickMapPoint(down.position, current())
+    val startCell = start.beltCell()
+    var panHeight = editor.deviceAt(startCell)?.deck ?: if (startCell in editor.beltCells) railHeight else 0f
     val source = if (!mouse && editor.wiring && editor.stroke == null) editor.startSocket(start) else null
     val mayHold = !right && !middle && !editor.wiring && editor.previewCenter == null
     val previousReverse = editor.reverse
     var drag = BeltDrag.Pending
     var anchor = BeltCell(0, 0)
+    var activeId = down.id
+    var twisting = false
     var lastPixel = down.position
     var elapsed = 0L
     var indicator = false
@@ -448,16 +441,15 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                 withTimeoutOrNull((deadline - elapsed).coerceAtLeast(1L)) { awaitPointerEvent() }
             } else awaitPointerEvent()
             if (event == null) {
-                val at = editor.pickMapPoint(lastPixel, current())
                 if (!indicator) {
                     indicator = true
                     elapsed = 200L
-                    editor.pressing = at.beltCell()
+                    editor.pressing = startCell
                     continue
                 }
                 editor.pressing = null
                 held = true
-                if ((mouse || !editor.selecting) && editor.beginMoveAt(at, usePivot = !mouse)) {
+                if (editor.beginMoveAt(start, usePivot = !mouse)) {
                     val center = editor.previewCenter
                     drag = if (center == null) BeltDrag.Ignore else BeltDrag.Device
                     if (center != null && !mouse) anchor = start.beltCell() - center
@@ -466,7 +458,7 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                 }
                 continue
             }
-            val pointer = event.changes.firstOrNull { it.id == down.id }
+            val pointer = event.changes.firstOrNull { it.id == activeId }
             val fingers = event.changes.count { it.pressed }
             event.changes.forEach { it.consume() }
             if (event.type == PointerEventType.Exit) {
@@ -479,8 +471,10 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                     editor.applyMarquee()
                     editor.marquee = null
                 }
+                twisting = true
+                editor.yawTarget = null
                 drag = BeltDrag.Transform
-                editor.camera = editor.camera.transformFingers(event, current())
+                editor.camera = editor.camera.transformFingers(event, current(), density)
                 keepPreviewVisible(editor, current())
                 continue
             }
@@ -499,7 +493,28 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                 }
                 break
             }
-            if (pointer == null || drag == BeltDrag.Transform || drag == BeltDrag.Ignore) continue
+            // 双指松开任一指后立即交给另一指，不重算点击，也不沿用旧的拖动起点。
+            if (drag == BeltDrag.Transform) {
+                val remaining = event.changes.first { it.pressed }
+                activeId = remaining.id
+                lastPixel = remaining.position
+                panHeight = 0f
+                drag = BeltDrag.Pan
+                continue
+            }
+            if (pointer == null || drag == BeltDrag.Ignore) continue
+            if (!mouse && drag == BeltDrag.Pending && !held && mayHold &&
+                (pointer.position - down.position).getDistance() > viewConfiguration.touchSlop) {
+                editor.pressing = null
+                drag = BeltDrag.Pan
+                lastPixel = down.position
+            }
+            if (drag == BeltDrag.Pan && !mouse) {
+                editor.camera = current().transform(editor.camera, lastPixel, pointer.position - lastPixel, height = panHeight)
+                lastPixel = pointer.position
+                keepPreviewVisible(editor, current())
+                continue
+            }
             val point = editor.pickMapPoint(pointer.position, current())
             if (mouse) {
                 val inCanvas = pointer.position.x >= 0f && pointer.position.x < size.width &&
@@ -512,7 +527,6 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                 val distance = (pointer.position - down.position).getDistance()
                 val pending = if (mouse) distance < 8f else distance <= viewConfiguration.touchSlop
                 if (pending && !held) {
-                    if (indicator) editor.pressing = point.beltCell()
                     lastPixel = pointer.position
                     continue
                 }
@@ -531,9 +545,8 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                 BeltDrag.Device -> editor.movePreview(point.beltCell() - anchor)
                 BeltDrag.Marquee -> editor.marquee?.let { editor.marquee = it.first to point.beltCell().point }
                 BeltDrag.Wire -> editor.route(point, editor.socketAt(point, .75f), addCorner = true, freehand = true)
-                BeltDrag.Orbit -> editor.camera = editor.camera.orbitBy(pointer.position - lastPixel, density)
                 BeltDrag.Pan -> {
-                    editor.camera = current().transform(editor.camera, lastPixel, pointer.position - lastPixel)
+                    editor.camera = current().transform(editor.camera, lastPixel, pointer.position - lastPixel, height = panHeight)
                     keepPreviewVisible(editor, current())
                 }
                 else -> Unit
@@ -543,6 +556,7 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
     } finally {
         editor.pressing = null
         editor.marquee = null
+        if (twisting) editor.alignTop()
         if (right && editor.selecting) editor.reverse = previousReverse
     }
 }

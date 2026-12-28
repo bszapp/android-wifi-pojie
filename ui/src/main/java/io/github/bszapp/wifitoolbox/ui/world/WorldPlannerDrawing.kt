@@ -103,12 +103,12 @@ internal fun plannerPaint(): PlannerPaint {
     val dark = c.surface.luminance() < .4f
     val ink = lerp(c.onSurface, c.primary, .16f)
     val paper = if (dark) c.surfaceContainerHighest else c.surface
-    val board = if (dark) lerp(c.surface, c.primary, .25f) else lerp(c.surface, c.primary, .043f)
+    val board = if (dark) lerp(lerp(c.surface, c.surfaceContainerHighest, .52f), c.primary, .094f) else lerp(c.surface, c.primary, .043f)
     return remember(paper, board, ink, c.primary, c.error, c.tertiaryContainer) {
         val accent = readable(lerp(c.primary, c.onSurface, if (dark) .25f else .12f), paper, board, ink, 4.1f)
         PlannerPaint(paper, board, ink, lerp(paper, ink, if (dark) .76f else .67f),
             lerp(paper, ink, if (dark) .25f else .17f), lerp(board, ink, if (dark) .66f else .48f),
-            accent, readable(supplyTint(c.primary, dark), paper, board, ink, 4.1f),
+            accent, readable(lerp(supplyTint(c.primary, dark), paper, if (dark) .27f else .06f), paper, board, ink, 3.75f),
             readable(c.error, paper, board, ink, 4.1f), lerp(paper, accent, .16f))
     }
 }

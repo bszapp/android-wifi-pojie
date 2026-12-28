@@ -23,7 +23,8 @@ internal class WorldRuntime(
     private val onWorldModuleChanged: (Long, Long) -> Unit,
 ) {
     private val lock = Any()
-    private val commands = Executors.newSingleThreadScheduledExecutor()
+    private val commands = Executors.newSingleThreadExecutor()
+    private var tickPending = false
     private val hardwarePoll = Executors.newSingleThreadScheduledExecutor()
     private var started = false
     private var closing = false
@@ -33,7 +34,7 @@ internal class WorldRuntime(
     private val router = WorldRouter()
     private val moduleFactories = worldServiceModuleFactories.associateBy { it.contract.kind }
     private val modules = linkedMapOf<Long, ModuleHost>()
-    private val flowRuntime = WorldFlowRuntime(router, lock) { id ->
+    private val flowRuntime = WorldFlowRuntime(router, lock, ::requestTick) { id ->
         (modules.getValue(id).service as ControlValve).open
     }
 
@@ -69,7 +70,9 @@ internal class WorldRuntime(
 
         override fun notifyChanged() {
             val revision = synchronized(lock) { ++dataRevision }
+            requestTick()
             onWorldModuleChanged(moduleId, revision)
+            onWorldChanged()
         }
 
         override fun dispatch(work: () -> Unit) {
@@ -80,7 +83,6 @@ internal class WorldRuntime(
                         work()
                         service.refresh()
                         notifyChanged()
-                        onWorldChanged()
                     } catch (error: Exception) {
                         report("模块运行", error)
                     }
@@ -136,22 +138,33 @@ internal class WorldRuntime(
             if (started || closing) return
             started = true
             modules.values.forEach { it.start() }
-            commands.scheduleWithFixedDelay({
-                runCatching {
-                    flowRuntime.tick()
-                    val updated = flowRuntime.connectionFlows()
-                    val changed = synchronized(lock) {
-                        if (updated == connectionFlows) false
-                        else {
-                            connectionFlows = updated
-                            true
-                        }
-                    }
-                    if (changed) onWorldChanged()
-                }.onFailure { reportError("世界输入更新", it) }
-            }, 0, 250, TimeUnit.MILLISECONDS)
+            requestTick()
             hardwarePoll.scheduleWithFixedDelay(::readInterfaces, 0, 3, TimeUnit.SECONDS)
         }
+    }
+
+    // 每次只排一轮，和地图命令共用串行队列。开始时就释放标记，轮内变化可以立即续排。
+    private fun requestTick() {
+        synchronized(lock) {
+            if (!started || closing || tickPending) return
+            tickPending = true
+            commands.execute(::runTick)
+        }
+    }
+
+    private fun runTick() {
+        synchronized(lock) {
+            tickPending = false
+            if (closing) return
+        }
+        runCatching {
+            flowRuntime.tick()
+            val updated = flowRuntime.connectionFlows()
+            if (updated != connectionFlows) {
+                connectionFlows = updated
+                onWorldChanged()
+            }
+        }.onFailure { reportError("世界输入更新", it) }
     }
 
     private fun readInterfaces() {
@@ -211,6 +224,7 @@ internal class WorldRuntime(
                 modules.getValue(change.moduleId).configure(change.configuration)
             }
         }
+        requestTick()
         val result = WorldPatchResult(
             prepared.addedModuleIds,
             snapshot(),

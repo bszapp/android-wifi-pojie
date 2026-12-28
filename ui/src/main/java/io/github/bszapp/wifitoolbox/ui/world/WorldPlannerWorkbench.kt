@@ -1,6 +1,7 @@
 package io.github.bszapp.wifitoolbox.ui.world
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -126,13 +127,32 @@ internal fun WorldPlannerWorkbench(editor: BeltEditorState, world: WorldSnapshot
         val shallow = maxHeight - insets.calculateTopPadding() - insets.calculateBottomPadding() < 500.dp
         val trayHeight = if (shallow) 54.dp else 116.dp
         val blend by animateFloatAsState(if (editor.camera.oblique) 1f else 0f, tween(500), label = "地图透视")
-        val rotation by animateFloatAsState(editor.camera.turns.toFloat(), tween(420), label = "地图旋转")
+        var bank by remember(editor) { mutableFloatStateOf(0f) }
+        val destination = editor.yawTarget
+        LaunchedEffect(editor, destination) {
+            bank = 0f
+            if (destination == null) return@LaunchedEffect
+            val from = editor.camera.yaw
+            val delta = destination - from
+            val turning = kotlin.math.abs(delta) > 45f
+            val lift = turning && !editor.camera.oblique && blend == 0f
+            animate(0f, 1f, animationSpec = tween(if (turning) 420 else if (blend > 0f) 500 else 210)) { t, _ ->
+                if (editor.yawTarget == destination) {
+                    editor.camera = editor.camera.copy(yaw = from + delta * t)
+                    if (lift) bank = kotlin.math.sin(t * kotlin.math.PI.toFloat()).coerceAtLeast(0f)
+                }
+            }
+            if (editor.yawTarget == destination) {
+                editor.camera = editor.camera.copy(yaw = destination % 360f)
+                editor.yawTarget = null
+            }
+        }
         val view = with(LocalDensity.current) {
             val area = Rect(insets.calculateLeftPadding(direction).roundToPx().toFloat(), insets.calculateTopPadding().roundToPx().toFloat(),
                 (constraints.maxWidth - insets.calculateRightPadding(direction).roundToPx()).toFloat(),
                 (constraints.maxHeight - (insets.calculateBottomPadding() + trayHeight).roundToPx()).coerceAtLeast(insets.calculateTopPadding().roundToPx()).toFloat())
             PlannerScene3D(editor.camera, Size(constraints.maxWidth.toFloat(), constraints.maxHeight.toFloat()),
-                plannerCellSize.toPx() * editor.camera.zoom, area, rotation, blend)
+                plannerCellSize.toPx() * editor.camera.zoom, area, bank, blend)
         }
         WorldBeltCanvas(editor, world, view, !busy && editor.menu == null && editor.candidates.isEmpty(),
             plannerShortcuts, kinds, showDeviceNames = true, showDeviceIcons = true)
@@ -157,11 +177,11 @@ internal fun WorldPlannerWorkbench(editor: BeltEditorState, world: WorldSnapshot
                     Box(Modifier.panel(p)) {
                         ToolIcon(if (editor.camera.oblique) "grid-2x2" else "cube",
                             if (editor.camera.oblique) "切换俯视" else "切换三维视角", active = editor.camera.oblique) {
-                            editor.camera = editor.camera.copy(oblique = !editor.camera.oblique)
+                            editor.switchView()
                         }
                     }
                     ToolCluster {
-                        ToolIcon("rotate-ccw", "视角左转90度") { editor.camera = editor.camera.copy(turns = editor.camera.turns - 1) }
+                        ToolIcon("rotate-ccw", "视角左转90度") { editor.turnLeft() }
                         ToolIcon("locate", "定位协议核心") { editor.locateCore() }
                     }
                 }
@@ -309,8 +329,8 @@ private fun BoxScope.Menu(editor: BeltEditorState, menu: PlannerMenu, busy: Bool
             }
             PlannerMenu.Help -> {
                 SignalLegend(Modifier.padding(9.dp))
-                for (line in listOf("俯视时拖动空白处平移，点击立方体切换三维视角。",
-                    "三维下单指左右环绕、上下调节俯仰，双指平移或缩放。长按设备再拖动可移动设备。",
+                for (line in listOf("轻点选择，长按拖动设备。单指平移，双指拖动和旋转，捏合缩放。",
+                    "切换三维视角保留朝向，双指上下拖动调节俯仰。返回俯视时自动对齐最近的直角。",
                     "点设备放置，点协议核心的出口选择来源。点传送带查看整条线路。",
                     "点击圆规，从端口或已有传送带开始绘制。批量操作时点选多个设备或线路。",
                     "在拓扑结构中拖动、缩放，点击节点查看端口和流。")) {

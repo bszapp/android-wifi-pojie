@@ -102,7 +102,7 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
             }
             when {
                 cell != null -> {
-                    val flows = editor.draft.beltFlows[cell].orEmpty()
+                    val flows = world.beltFlows.firstOrNull { it.cell.x == cell.x && it.cell.y == cell.y }?.flows.orEmpty()
                     FlowContents(flows)
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
