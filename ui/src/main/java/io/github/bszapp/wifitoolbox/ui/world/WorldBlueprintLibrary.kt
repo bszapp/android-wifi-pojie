@@ -23,7 +23,12 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
+import io.github.bszapp.wifitoolbox.contract.settings.WorldBlueprintsSetting
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import androidx.compose.ui.unit.dp
 import io.github.bszapp.wifitoolbox.contract.settings.WorldBlueprint
 import io.github.bszapp.wifitoolbox.contract.settings.WorldLayout
@@ -38,6 +43,11 @@ import top.yukonga.miuix.kmp.basic.TextField
 internal fun WorldBlueprintLibrary(editor: BeltEditorState, insets: PaddingValues) {
     val settings = LocalSettingsManager.current.settings.worldBlueprints
     val entries by settings.value.collectAsState()
+    val sending by WorldBlueprintTransfer.busy.collectAsState()
+    val scope = rememberCoroutineScope()
+    var importing by remember { mutableStateOf(false) }
+    var sharing by remember { mutableStateOf<Int?>(null) }
+    val shared = sharing?.let(entries::getOrNull)
     val p = plannerPaint()
     val creating = editor.menu == PlannerMenu.SaveBlueprint
     val scroll = rememberLazyListState()
@@ -50,30 +60,45 @@ internal fun WorldBlueprintLibrary(editor: BeltEditorState, insets: PaddingValue
     val selected = remember(creating) { if (creating) editor.selectedLayout() else null }
     val existing = editing?.let(entries::getOrNull)
     fun back() {
-        if (editing != null) editing = null else editor.menu = null
+        when {
+            importing -> importing = false
+            sharing != null -> sharing = null
+            editing != null -> editing = null
+            else -> editor.menu = null
+        }
     }
-    BackHandler(enabled = editing != null) { back() }
+    BackHandler(enabled = editing != null || sharing != null || importing) { back() }
     Box(Modifier.fillMaxSize().background(p.board).padding(insets), contentAlignment = Alignment.TopCenter) {
         Column(Modifier.widthIn(max = 680.dp).fillMaxSize().padding(horizontal = 14.dp)) {
             Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Box(Modifier.panel(p)) { ToolIcon("back", "返回", onClick = ::back) }
                 Caption(when {
+                    importing -> "导入蓝图"
+                    shared != null -> "分享蓝图"
                     creating -> "保存蓝图"
                     existing != null -> "编辑蓝图"
                     else -> "蓝图管理"
                 }, Modifier.weight(1f), 20, bold = true)
-                if (!creating && existing == null) {
+                if (!creating && existing == null && !importing && shared == null) {
                     Caption("共${entries.size}张", size = 13, color = p.muted)
+                    TextButton(text = "导入蓝图", enabled = !sending, minHeight = 40.dp, insideMargin = PaddingValues(horizontal = 12.dp),
+                        onClick = { importing = true })
                 }
             }
             val layout = selected ?: existing?.layout
             when {
+                importing -> BlueprintImport(::back) { item ->
+                    settings.set(listOf(item) + settings.current)
+                    importing = false
+                    scope.launch { scroll.scrollToItem(0) }
+                }
+                shared != null -> BlueprintShare(settings, shared, sending)
                 layout != null -> key(editing, creating) {
                     BlueprintForm(layout, existing, ::back) { item ->
                         val index = editing
-                        settings.set(if (index == null) listOf(item) + entries else entries.toMutableList().apply {
-                            this[index] = item
+                        settings.set(if (index == null) listOf(item) + settings.current else settings.current.toMutableList().apply {
+                            this[index] = item.copy(shareCode = this[index].shareCode)
                         })
                         editing = null
                         editor.menu = PlannerMenu.Blueprint
@@ -113,17 +138,156 @@ internal fun WorldBlueprintLibrary(editor: BeltEditorState, insets: PaddingValue
                                     if (entry.description.isNotBlank()) Caption(entry.description, size = 13,
                                         color = p.muted, lines = 3)
                                 }
+                                PlannerIcon("chevron-right", 16.dp, p.muted)
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                TextButton(text = "查看", onClick = { viewing = entry }, modifier = Modifier.weight(1f))
-                                TextButton(text = "编辑", onClick = { editing = index }, modifier = Modifier.weight(1f))
-                                TextButton(text = "放置", modifier = Modifier.weight(1f),
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                val margin = PaddingValues(horizontal = 3.dp)
+                                TextButton(text = "查看", modifier = Modifier.weight(1f), insideMargin = margin,
+                                    onClick = { viewing = entry })
+                                TextButton(text = "编辑", enabled = !sending, modifier = Modifier.weight(1f),
+                                    insideMargin = margin, onClick = { editing = index })
+                                TextButton(text = if (entry.shareCode == null) "分享" else "已分享",
+                                    onClick = { sharing = index }, modifier = Modifier.weight(1.15f),
+                                    insideMargin = margin)
+                                TextButton(text = "放置", modifier = Modifier.weight(1f), insideMargin = margin,
                                     colors = ButtonDefaults.textButtonColorsPrimary(),
                                     onClick = { editor.placeCopy(entry.layout) })
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BlueprintImport(cancel: () -> Unit, add: (WorldBlueprint) -> Unit) {
+    val p = plannerPaint()
+    val scope = rememberCoroutineScope()
+    var input by remember { mutableStateOf("") }
+    var failure by remember { mutableStateOf(false) }
+    var reading by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.fillMaxWidth().panel(p).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Caption("输入9位分享码，或直接粘贴蓝图JSON。", size = 14, lines = 3, color = p.muted)
+            TextField(value = input, onValueChange = { input = it; failure = false },
+                label = "分享码或JSON", modifier = Modifier.fillMaxWidth(), readOnly = reading, minLines = 3, maxLines = 8)
+            if (failure) Caption("该蓝图不存在或已过期", size = 14, color = p.error)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TextButton(text = "取消", modifier = Modifier.weight(1f), onClick = cancel)
+            TextButton(text = if (reading) "正在导入" else "导入", enabled = !reading && input.isNotBlank(),
+                modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary(),
+                onClick = {
+                    reading = true
+                    failure = false
+                    scope.launch {
+                        try {
+                            add(WorldBlueprintTransfer.read(input))
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            failure = true
+                        } finally {
+                            reading = false
+                        }
+                    }
+                })
+        }
+    }
+}
+
+@Suppress("DEPRECATION")
+@Composable
+private fun BlueprintShare(settings: WorldBlueprintsSetting, entry: WorldBlueprint, sending: Boolean) {
+    val p = plannerPaint()
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    var message by remember { mutableStateOf("") }
+    var failed by remember { mutableStateOf(false) }
+    var exporting by remember { mutableStateOf(false) }
+    val code = entry.shareCode
+    fun copy(value: String, success: String) {
+        try {
+            clipboard.setText(AnnotatedString(value))
+            failed = false
+            message = success
+        } catch (_: Exception) {
+            failed = true
+            message = "复制失败，请手动选择文本"
+        }
+    }
+    fun change(publish: Boolean) {
+        scope.launch {
+            message = ""
+            failed = false
+            try {
+                WorldBlueprintTransfer.change(settings, entry, publish)
+                message = if (publish) "分享码已保存" else "已撤销分享"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                failed = true
+                message = when {
+                    publish && code != null -> "生成失败，原分享码仍保留"
+                    code != null -> "未能删除旧分享，已保留原分享码"
+                    error.message?.startsWith("上传失败") == true || error.message?.startsWith("蓝图过大") == true ->
+                        error.message.orEmpty()
+                    else -> "无法生成分享码，请检查网络后重试"
+                }
+            }
+        }
+    }
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.fillMaxWidth().panel(p).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                BlueprintPreview(entry.layout, Modifier.size(78.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Caption(entry.name, size = 17, bold = true, lines = 2)
+                    Caption(entry.layout.summary(), size = 12, color = p.accent, lines = 2)
+                }
+            }
+            if (code != null) {
+                Row(Modifier.fillMaxWidth().background(p.board, RoundedCornerShape(14.dp)).padding(12.dp, 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Caption("分享码", size = 12, color = p.muted)
+                        Caption(code, size = 24, bold = true, color = p.accent)
+                    }
+                    ToolIcon("copy", "复制分享码", enabled = !sending) { copy(code, "分享码已复制") }
+                }
+                Caption("重新生成会先发布当前蓝图，再尝试删除旧分享。撤销分享后，本地蓝图仍保留。",
+                    size = 13, color = p.muted, lines = 5)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TextButton(text = "撤销分享", enabled = !sending, modifier = Modifier.weight(1f), onClick = { change(false) })
+                    TextButton(text = "重新生成", enabled = !sending, modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.textButtonColorsPrimary(), onClick = { change(true) })
+                }
+            } else {
+                Caption("生成分享码会将蓝图名称、说明、布局和设备配置公开上传至paste.rs。持码人可以读取或删除该分享。",
+                    size = 13, color = p.muted, lines = 5)
+                TextButton(text = "生成分享码", modifier = Modifier.fillMaxWidth(), enabled = !sending,
+                    colors = ButtonDefaults.textButtonColorsPrimary(), onClick = { change(true) })
+            }
+            if (sending || message.isNotBlank()) Caption(if (sending) "正在处理分享" else message,
+                size = 13, color = if (failed) p.error else p.accent, lines = 3)
+        }
+        Column(Modifier.fillMaxWidth().panel(p).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Caption("导出JSON", size = 16, bold = true)
+            Caption("直接复制到其他设备导入，无需上传。", size = 13, color = p.muted, lines = 2)
+            if (exporting) {
+                val json = remember(entry) { entry.exportJson() }
+                TextField(value = json, onValueChange = {}, readOnly = true,
+                    modifier = Modifier.fillMaxWidth(), maxLines = 6)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TextButton(text = if (exporting) "收起" else "查看JSON", modifier = Modifier.weight(1f),
+                    onClick = { exporting = !exporting })
+                TextButton(text = "复制JSON", modifier = Modifier.weight(1f),
+                    onClick = { copy(entry.exportJson(), "蓝图JSON已复制") })
             }
         }
     }

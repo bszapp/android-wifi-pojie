@@ -307,6 +307,7 @@ internal sealed interface BeltIntent {
     data class RemoveBeltComponent(val cell: BeltCell) : BeltIntent
     data class Configure(val moduleId: Long, val configuration: WorldConfiguration) : BeltIntent
     data class ChooseSource(val index: Int, val value: String?) : BeltIntent
+    data object RestoreDefault : BeltIntent
     data object Undo : BeltIntent
     data object Redo : BeltIntent
 }
@@ -1259,6 +1260,15 @@ internal fun WorldBeltEditor(
         when (intent) {
             BeltIntent.Undo -> applyHistory(WorldEditMode.UNDO)
             BeltIntent.Redo -> applyHistory(WorldEditMode.REDO)
+            BeltIntent.RestoreDefault -> {
+                // 手动恢复是一笔普通编辑。移除旧模块时会同时解除对应的核心出口引用。
+                val replacement = WorldLayout.defaultLayout().placement().copy(
+                    mode = WorldEditMode.EDIT,
+                    removeModules = world.modules.map { it.id },
+                    removeBelts = world.belts.map { it.cell },
+                )
+                execute(replacement) { editor.resetTools() }
+            }
             is BeltIntent.Configure -> execute(
                 WorldPatch(configureModules = listOf(WorldModuleConfiguration(intent.moduleId, intent.configuration))),
             )

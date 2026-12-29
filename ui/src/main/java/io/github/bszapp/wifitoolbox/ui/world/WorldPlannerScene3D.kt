@@ -62,16 +62,25 @@ internal class PlannerProjection(yaw: Float, pitch: Float, private val inverseFo
 }
 
 internal const val railHeight = .295f
+internal const val coreTowerHeight = 4.08f
+
+// 端口和选框贴在电路盖板上。外露机构仅占底座中央的一部分。
 internal val BeltDevice.deck: Float get() = when {
-    isCore -> 2.25f
+    isCore -> .74f
     kind == LogisticsBridgeModule.kind -> .82f
     singleCell -> .77f
     kind == ControlValveModule.kind -> .855f
-    kind?.id == "connection" -> 1.41f
-    kind?.id == "capture" -> 2.2f
-    kind?.id == "securityAudit" -> 1.83f
+    kind?.id == "connection" || kind?.id == "capture" || kind?.id == "securityAudit" -> .45f
     kind?.id == "logicCalculator" -> 1.30f
     else -> .86f
+}
+
+internal val BeltDevice.modelTop: Float get() = when {
+    isCore -> coreTowerHeight
+    kind?.id == "connection" -> 1.58f
+    kind?.id == "capture" -> 2.34f
+    kind?.id == "securityAudit" -> 2.01f
+    else -> deck
 }
 
 internal fun BeltEditorState.pickMapPoint(pixel: Offset, view: PlannerScene3D): Offset {
@@ -83,22 +92,32 @@ internal fun BeltEditorState.pickMapPoint(pixel: Offset, view: PlannerScene3D): 
     var result = floor + ray * railHeight
     for (device in devices) {
         val delta = device.center.point - floor
-        if (abs(delta.x) > device.radiusX + .5f + abs(ray.x) * device.deck ||
-            abs(delta.y) > device.radiusY + .5f + abs(ray.y) * device.deck) continue
-        // 指示灯位于完整顶盖；点中侧壁时落到对应的边缘格。
-        var enter = 0f
-        var exit = device.deck
-        fun clip(center: Float, radius: Float, step: Float): Boolean {
-            if (abs(step) < .0001f) return abs(center) <= radius
-            val a = (center - radius) / step
-            val b = (center + radius) / step
-            enter = max(enter, min(a, b))
-            exit = min(exit, max(a, b))
-            return enter <= exit
+        val top = device.modelTop
+        if (abs(delta.x) > device.radiusX + .5f + abs(ray.x) * top ||
+            abs(delta.y) > device.radiusY + .5f + abs(ray.y) * top) continue
+        fun hit(rx: Float, ry: Float, low: Float, high: Float) {
+            var enter = low
+            var exit = high
+            fun clip(center: Float, radius: Float, step: Float): Boolean {
+                if (abs(step) < .0001f) return abs(center) <= radius
+                val a = (center - radius) / step
+                val b = (center + radius) / step
+                enter = max(enter, min(a, b))
+                exit = min(exit, max(a, b))
+                return enter <= exit
+            }
+            if (clip(delta.x, rx, ray.x) && clip(delta.y, ry, ray.y) && exit > nearest) {
+                nearest = exit
+                result = floor + ray * exit
+            }
         }
-        if (clip(delta.x,device.radiusX + .456f,ray.x) && clip(delta.y,device.radiusY + .456f,ray.y) && exit > nearest) {
-            nearest = exit
-            result = floor + ray * exit
+        val deck = device.deck
+        hit(device.radiusX + .456f, device.radiusY + .456f, 0f, deck)
+        if (device.isCore) {
+            hit(2f, 2f, deck, 1.37f)
+            hit(1.32f, 1.32f, 1.37f, top)
+        } else if (top > deck) {
+            hit(1.13f, 1.03f, deck, top)
         }
     }
     return result
@@ -156,7 +175,7 @@ internal class PlannerScene3D(
 
     private val corners = listOf(viewport.topLeft, viewport.topRight, viewport.bottomRight, viewport.bottomLeft)
     private val floorPoints = corners.map { local(it) }
-    private val visible = (floorPoints + corners.map { local(it, 2.35f) }).map { camera.center + it.turn(-basisTurns) }
+    private val visible = (floorPoints + corners.map { local(it, coreTowerHeight) }).map { camera.center + it.turn(-basisTurns) }
     val columns = floor(visible.minOf { it.x }).toInt() - 1..ceil(visible.maxOf { it.x }).toInt() + 1
     val rows = floor(visible.minOf { it.y }).toInt() - 1..ceil(visible.maxOf { it.y }).toInt() + 1
     fun position(tile: BeltCell) = origin + (tile.point - camera.center).turn(basisTurns) * cell
@@ -177,7 +196,12 @@ internal class PlannerScene3D(
     fun attachment(editor: BeltEditorState): Offset? {
         val device = editor.selected?.device
         val cell = editor.candidateAnchor ?: editor.activeSocket?.cell ?: device?.center ?: editor.selected?.cell ?: return null
-        return anchor(cell, (if (editor.candidateAnchor != null) editor.deviceAt(cell) else device)?.deck ?: railHeight)
+        val height = when {
+            editor.candidateAnchor != null -> editor.deviceAt(cell)?.deck
+            editor.activeSocket != null -> device?.deck
+            else -> device?.modelTop
+        }
+        return anchor(cell, height ?: railHeight)
     }
 
     fun bounds(device: BeltDevice): Rect {

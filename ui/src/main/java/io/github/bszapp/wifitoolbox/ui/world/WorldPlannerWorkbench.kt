@@ -23,9 +23,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.geometry.Rect
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.FloatingActionButton
 import top.yukonga.miuix.kmp.basic.FloatingToolbar
+import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.window.WindowDialog
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.draw.clip
@@ -126,6 +129,25 @@ internal fun WorldPlannerWorkbench(editor: BeltEditorState, world: WorldSnapshot
         return
     }
     val browse = { editor.menu = null; browsing = true }
+    var confirmRestore by remember(editor) { mutableStateOf(false) }
+    WindowDialog(
+        show = confirmRestore,
+        title = "恢复默认布局",
+        summary = "当前地图的设备、传送带和协议核心配置将被默认布局替换。恢复后可以撤销。",
+        onDismissRequest = { confirmRestore = false },
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            TextButton(text = "取消", modifier = Modifier.weight(1f), onClick = { confirmRestore = false })
+            TextButton(
+                text = "确认恢复", modifier = Modifier.weight(1f), enabled = !busy && confirmRestore,
+                colors = ButtonDefaults.textButtonColorsPrimary(),
+                onClick = {
+                    confirmRestore = false
+                    editor.submit(BeltIntent.RestoreDefault)
+                },
+            )
+        }
+    }
     val kinds = groups.getValue(group)
     BoxWithConstraints(Modifier.fillMaxSize().background(p.board)) {
         val shallow = maxHeight - insets.calculateTopPadding() - insets.calculateBottomPadding() < 500.dp
@@ -162,7 +184,7 @@ internal fun WorldPlannerWorkbench(editor: BeltEditorState, world: WorldSnapshot
                 PlannerScene3D(camera, size, cell, area, bank, blend)
             }
         }
-        WorldBeltCanvas(editor, world, view, !busy && editor.menu == null && editor.candidates.isEmpty(),
+        WorldBeltCanvas(editor, world, view, !busy && !confirmRestore && editor.menu == null && editor.candidates.isEmpty(),
             plannerShortcuts, kinds, showDeviceNames = true, showDeviceIcons = true)
         Column(Modifier.fillMaxSize().padding(insets)) {
             BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
@@ -202,7 +224,7 @@ internal fun WorldPlannerWorkbench(editor: BeltEditorState, world: WorldSnapshot
                 }
                 PlacementTools(editor, busy)
                 view.attachment(editor)?.let { WorldPlannerInspector(editor, world, it - view.activeArea.topLeft, busy, browse) }
-                editor.menu?.let { Menu(editor, it, busy, browse) }
+                editor.menu?.let { Menu(editor, it, busy, browse) { confirmRestore = true } }
             }
             DeviceBar(editor, groups.keys, group, kinds, shallow) { group = it }
         }
@@ -313,7 +335,8 @@ private fun BoxScope.PlacementTools(editor: BeltEditorState, busy: Boolean) {
 }
 
 @Composable
-private fun BoxScope.Menu(editor: BeltEditorState, menu: PlannerMenu, busy: Boolean, browse: () -> Unit) {
+private fun BoxScope.Menu(editor: BeltEditorState, menu: PlannerMenu, busy: Boolean, browse: () -> Unit,
+    requestRestore: () -> Unit) {
     val p = plannerPaint()
     Box(Modifier.matchParentSize().pointerInput(menu) { detectTapGestures { editor.menu = null } })
     Column(Modifier.align(Alignment.TopEnd).padding(top = 58.dp, end = 11.dp, bottom = 8.dp)
@@ -338,6 +361,7 @@ private fun BoxScope.Menu(editor: BeltEditorState, menu: PlannerMenu, busy: Bool
                 if (editor.selectedBelts.isNotEmpty()) item("trash-2", "删除选中整条带", !busy) { editor.removeSelectedBeltComponents() }
                 item("package-2", "蓝图管理") { editor.menu = PlannerMenu.Blueprint }
                 item("topology", "拓扑结构", click = browse)
+                item("rotate-ccw", "恢复默认布局", !busy, requestRestore)
                 Spacer(Modifier.fillMaxWidth().padding(8.dp, 4.dp).height(1.dp).background(p.line))
                 item("help", "帮助与教程") { editor.menu = PlannerMenu.Help }
             }

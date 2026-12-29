@@ -5,9 +5,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
@@ -15,6 +17,8 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
@@ -102,6 +106,30 @@ internal fun WorldBeltCanvas(
             if (view.modelAlpha == 0f) devices else layers.mapNotNull { it.device }
         }
     }
+    // 名称底边固定在模型顶部中心的投影点，状态只向上叠放。
+    val density = LocalDensity.current
+    val signAlpha = if (showDeviceNames) {
+        view.modelAlpha * ((view.camera.zoom * 100f - 70f) / 20f).coerceIn(0f, 1f)
+    } else 0f
+    val hidePreview = editor.mouse && editor.hoverCell == null
+    val signs = if (signAlpha <= 0f) emptyList() else remember(view, ordered, presentations, hidePreview, density, measurer, p) {
+        val font = with(density) { (view.camera.zoom * 8.8f).coerceIn(13f, 18f).dp.toPx() }
+        val style = TextStyle(fontSize = with(density) { font.toSp() }, fontWeight = FontWeight.SemiBold)
+        fun text(value: String, color: Color) = measurer.measure(value, style.copy(color = color),
+            softWrap = false, maxLines = 1)
+        ordered.mapNotNull { device ->
+            if (device.isCore || device.singleCell || (hidePreview && device.id < 0)) return@mapNotNull null
+            val record = presentations[device.id]
+            val name = text(record?.first?.name?.takeIf { it.isNotBlank() } ?: device.name, p.ink)
+            val state = when (record?.second) {
+                ModuleStatus.IDLE -> text("空闲", p.muted)
+                ModuleStatus.BLOCKED -> text("堵塞", p.accent)
+                ModuleStatus.ERROR -> text("异常", p.error)
+                else -> null
+            }
+            DeviceSign(view.anchor(device.center, device.modelTop), name, state, font)
+        }
+    }
     Canvas(
         Modifier.fillMaxSize().clipToBounds().beltInput(editor, enabled, view, shortcuts, numericKinds).semantics {
             contentDescription = "传送带画布，${editor.draft.devices.size}台设备，${editor.draft.belts.size}节传送带"
@@ -162,9 +190,8 @@ internal fun WorldBeltCanvas(
                 val record = presentations[device.id]
                 val hints = editor.selected?.device?.id == device.id || device.id in editor.selection ||
                     editor.preview?.id == device.id || device.id in previewIds || editor.wiring
-                models.module(device, record?.second, (record?.first?.name ?: device.name).takeIf { showDeviceNames }, hints)
+                models.module(device, record?.second, hints)
             }
-            models.labels()
         }
         layer(view.modelAlpha) { drawModels() }
         with(view) {
@@ -218,11 +245,13 @@ internal fun WorldBeltCanvas(
                 }
             }
         }
-        for (device in ordered) {
-            val status = presentations[device.id]?.second ?: continue
-            if (device.singleCell || device.kind?.id == "controlValve" || device.id in previewIds || device.id == editor.preview?.id) continue
-            val badge = view.badge(device) - Offset(0f, 7.dp.toPx())
-            if (status != ModuleStatus.WORKING && view.cell > 17.dp.toPx()) drawStatusBadge(badge, status, p)
+        if (view.modelAlpha < 1f) layer(1f - view.modelAlpha) {
+            for (device in ordered) {
+                val status = presentations[device.id]?.second ?: continue
+                if (device.singleCell || device.kind?.id == "controlValve" || device.id in previewIds || device.id == editor.preview?.id) continue
+                val badge = view.badge(device) - Offset(0f, 7.dp.toPx())
+                if (status != ModuleStatus.WORKING && view.cell > 17.dp.toPx()) drawStatusBadge(badge, status, p)
+            }
         }
         if (editor.mouse && editor.stroke == null && !editor.previewActive && editor.selected == null && !editor.hasSelection) {
             editor.hoverCell?.let { tile ->
@@ -234,6 +263,7 @@ internal fun WorldBeltCanvas(
                 }
             }
         }
+        if (signs.isNotEmpty()) layer(signAlpha) { drawSigns(signs, p) }
         editor.marquee?.let { (first, last) ->
             val start = first.beltCell()
             val end = last.beltCell()
@@ -252,6 +282,33 @@ internal fun WorldBeltCanvas(
             drawText(label, topLeft = at)
         }
         editor.pressing?.let { drawPressIndicator(view.anchor(it, editor.deviceAt(it)?.deck ?: railHeight), pressProgress, p) }
+    }
+}
+
+private class DeviceSign(
+    val bottom: Offset,
+    val name: TextLayoutResult,
+    val status: TextLayoutResult?,
+    val font: Float,
+) {
+    val row = max(font * 1.54f, name.size.height + font * .24f)
+    val gap = font * .16f
+}
+
+private fun DrawScope.drawSigns(signs: List<DeviceSign>, p: PlannerPaint) {
+    for (sign in signs) {
+        fun plate(text: TextLayoutResult, bottom: Float) {
+            val w = text.size.width + sign.font * 1.04f
+            val h = sign.row
+            val at = Offset(sign.bottom.x - w / 2, bottom - h)
+            val r = CornerRadius(h * .42f)
+            drawRoundRect(p.ink, at + Offset(0f, 1.5.dp.toPx()), Size(w, h), r, alpha = .10f)
+            drawRoundRect(p.paper, at, Size(w, h), r, alpha = .97f)
+            drawRoundRect(p.line, at, Size(w, h), r, style = Stroke(1.dp.toPx()))
+            drawText(text, topLeft = at + Offset((w - text.size.width) / 2, (h - text.size.height) / 2))
+        }
+        plate(sign.name, sign.bottom.y)
+        sign.status?.let { plate(it, sign.bottom.y - sign.row - sign.gap) }
     }
 }
 
@@ -296,7 +353,7 @@ private fun PlannerScene3D.layers(devices: List<BeltDevice>, tracks: Collection<
     val items = ArrayList<SceneItem>(devices.size + tracks.size)
     fun add(tile: BeltCell, device: BeltDevice?) {
         val floor = if (device != null) bounds(device) else square(position(tile), cell)
-        val z = device?.deck ?: railHeight + .048f
+        val z = device?.modelTop ?: railHeight + .048f
         val corners = listOf(floor.topLeft, floor.topRight, floor.bottomLeft, floor.bottomRight)
         val points = corners.map { vertex(it, 0f) } + corners.map { vertex(it, z) }
         val screen = Rect(points.minOf { it.x }, points.minOf { it.y }, points.maxOf { it.x }, points.maxOf { it.y })

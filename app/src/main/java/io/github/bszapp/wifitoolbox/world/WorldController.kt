@@ -127,18 +127,23 @@ internal class WorldController(
         edits.withLock {
             if (service !== remote || state.value != null) return@withLock
             val initial = remote.getWorldSnapshot(-1L)?.let(WorldTransport::readGraph) ?: return@withLock
-            val saved = savedLayout.current
             val empty = !initial.canUndo && !initial.canRedo && initial.modules.isEmpty() && initial.belts.isEmpty() && initial.coreSources.isEmpty() &&
                 initial.corePlacement == WorldCorePlacement(0, 0, 0)
-            if (empty && saved != null && saved != WorldLayout.capture(initial)) {
-                try {
-                    accept(remote, submit(remote, saved.placement()).snapshot)
-                } catch (error: Exception) {
-                    reportError("App.World", "恢复路由地图", error, null)
-                    accept(remote, initial)
-                }
-            } else {
-                if (!empty) savedLayout.set(WorldLayout.capture(initial))
+            val layout = WorldLayout.capture(initial)
+            if (!empty) {
+                savedLayout.set(layout)
+                accept(remote, initial)
+                return@withLock
+            }
+            val saved = savedLayout.layoutForRestore()
+            if (saved == layout) {
+                accept(remote, initial)
+                return@withLock
+            }
+            try {
+                accept(remote, submit(remote, saved.placement()).snapshot)
+            } catch (error: Exception) {
+                reportError("App.World", "恢复路由地图", error, null)
                 accept(remote, initial)
             }
         }

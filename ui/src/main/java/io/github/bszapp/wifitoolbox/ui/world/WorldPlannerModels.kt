@@ -48,8 +48,6 @@ internal class PlannerModels(
     private val graphite = lerp(p.paper, p.ink, if (dark) .085f else .425f)
     private val ceramic = lerp(p.paper, p.accent, .054f)
     private val inkEdge = lerp(p.rim, p.muted, .25f)
-    private data class Nameplate(val name: String, val at: Offset, val width: Float, val font: Float)
-    private val nameplates = mutableListOf<Nameplate>()
     private val glass = lerp(p.paper, p.accent, .38f)
     private val segments = if (close) 40 else if (detail) 24 else 14
     private var origin = Offset.Zero
@@ -457,7 +455,7 @@ internal class PlannerModels(
         }
     }
 
-    private fun coreMachine(phase: Float, running: Boolean) {
+    private fun coreBoard(running: Boolean) {
         val hub = Offset.Zero
         val level = .33f
         solid(ring(hub, 3.48f, 8, tau / 16), .26f, level, steel)
@@ -478,24 +476,79 @@ internal class PlannerModels(
             pipe(listOf(axis * 2.318f, axis * 1.935f), .55f, .13f, if (running) Signal.Flow else Signal.Idle)
             disc(radial(a + tau / 16, 2.92f), .132f, .42f, .49f, steel, 6)
         }
-        disc(hub, 1.99f, .415f, .58f, steel)
-        disc(hub, 1.87f, .581f, .65f, p.board)
-        for (i in 0..31) {
-            val a = tau * i / 32f
-            line(radial(a, 1.68f), radial(a, 1.82f), .658f, if (i % 4 == 0) p.accent else p.rim, .052f)
+        disc(hub, 1.99f, .39f, .74f, steel, 16)
+    }
+
+    // 盖板以上是开放式转台，四根倾斜支柱托住塔冠，中心线圈在支柱之间可见。
+    private fun coreTower(phase: Float, running: Boolean, deck: Float) {
+        val hub = Offset.Zero
+        val signal = if (running) p.accent else lerp(steel, p.accent, .42f)
+        contact(ring(hub, 2.01f, 16), deck)
+        disc(hub, 2.01f, deck, .84f, graphite, 16)
+        disc(hub, 1.91f, .84f, .96f, ceramic, 16)
+        disc(hub, 1.31f, .96f, 1f, steel)
+        rotor(hub, 1.28f, 1f, phase, signal, 16)
+        for (i in 0..3) {
+            val a = tau * i / 4
+            arc(hub, 1.84f, .97f, a - phase * .5f, 1.14f, .064f, signal)
         }
-        rotor(hub, 1.55f, .66f, phase, p.accent, 12)
-        for (n in 0..2) arc(hub, 1.61f, .87f, tau * n / 3 - phase * .5f, 1.65f, .073f, p.accent)
-        disc(hub, 1.12f, .80f, 1.14f, graphite, 12)
-        disc(hub, 1.01f, 1.14f, 1.28f, ceramic, 12)
-        disc(hub, .89f, 1.28f, 1.86f, steel, 12)
-        for (i in 0..2) {
-            val z = 1.32f + .18f * i
-            disc(hub, .929f, z, z + .075f, if (running) p.accent else graphite, 12)
+        solid(ring(hub, .72f, 12), 1.144f, 1.37f, steel, ring(hub, .96f, 12))
+        disc(hub, .92f, 1.37f, 1.54f, graphite, 12)
+        disc(hub, .65f, 1.54f, 3.32f, graphite, 12)
+        for (i in 0..4) {
+            val z = 1.57f + .335f * i
+            val pulse = if (running) .5f + .5f * cos(phase * 3f - i * 1.18f) else .15f
+            disc(hub, .71f, z, z + .19f, lerp(signal, light, .52f * pulse), 12)
+            disc(hub, .79f, z + .19f, z + .267f, steel, 12)
         }
-        disc(hub, 1.04f, 1.86f, 2.11f, graphite, 8)
-        disc(hub, .938f, 2.11f, 2.24f, ceramic, 8)
-        with(scene) { plane(2.25f) { moduleGlyph(null, this@PlannerModels.origin, cell * 1.15f, this@PlannerModels.p) } }
+        for (i in 0..3) {
+            val n = radial(tau * (i + .5f) / 4, 1f)
+            val t = n.turn(1)
+            fun section(r: Float, d: Float, w: Float) = plate(Offset(r, 0f), d, w, .065f)
+                .map { n * it.x + t * it.y }
+            solid(section(1.58f, .58f, .62f), .96f, 1.37f, graphite, section(1.52f, .52f, .55f))
+            solid(section(1.52f, .52f, .55f), 1.37f, 1.55f, signal)
+            solid(section(1.52f, .52f, .55f), 1.55f, 2.9f, ceramic, section(1.02f, .33f, .37f))
+            solid(section(1.02f, .33f, .37f), 2.9f, 3.33f, steel, section(1.1f, .36f, .46f))
+            if (detail) {
+                stroke(vertex(n * 1.73f, 1.68f), vertex(n * 1.25f, 2.76f), inkEdge, .082f)
+                stroke(vertex(n * 1.735f, 1.68f), vertex(n * 1.255f, 2.76f), signal, .044f)
+            }
+        }
+        disc(hub, 1.31f, 3.32f, 3.46f, graphite, 12)
+        disc(hub, 1.26f, 3.46f, 3.59f, signal, 12)
+        solid(ring(hub, 1.31f, 12), 3.59f, 3.86f, ceramic, ring(hub, 1.17f, 12))
+        disc(hub, 1.04f, 3.86f, 3.92f, graphite, 8)
+        disc(hub, .96f, 3.92f, coreTowerHeight, ceramic, 8)
+        for (i in 0..3) arc(hub, 1.09f, 3.87f, tau * i / 4 + phase, 1.02f, .047f, signal)
+        with(scene) { plane(coreTowerHeight) { moduleGlyph(null, this@PlannerModels.origin, cell * 1.17f, this@PlannerModels.p) } }
+    }
+
+    private fun contact(footprint: List<Offset>, deck: Float) {
+        val shape = contour(footprint.map { screen(it + Offset(.042f, .071f), deck) })
+        drawPath(shape, shade, alpha = .16f)
+        drawPath(shape, shade, alpha = .085f, style = Stroke(thick(.084f), join = StrokeJoin.Round))
+    }
+
+    private fun functionBoard(running: Boolean) {
+        val tint = if (running) lerp(p.accent, steel, .25f) else steel
+        for (i in 0..3) {
+            val n = Offset(1f, 0f).turn(i)
+            val t = n.turn(1)
+            val chip = n * .95f + t * .72f
+            solid(plate(chip, .34f, .34f), .28f, .355f, graphite)
+            solid(plate(chip, .246f, .246f), .355f, .38f, steel)
+            for (j in -1..1) {
+                val lead = n * (.15f + .082f * j)
+                val a = n * .69f + t * (.72f + j * .088f)
+                line(chip - n * .17f + t * (j * .088f), a, .31f, tint, .028f)
+                line(a, a - lead - t * (.15f + .082f * j), .31f, tint, .028f)
+            }
+            if (detail) for (j in 0..2) {
+                val point = n * 1.04f - t * (.24f + j * .15f)
+                line(point, point - n * .18f, .312f, if (j == 0) tint else steel, .063f)
+            }
+        }
     }
 
     private fun plug(phase: Float, active: Boolean) {
@@ -503,23 +556,28 @@ internal class PlannerModels(
         val x = -.71f + .59f * travel
         val y = -.08f
         val socket = Offset(.72f, y)
+        contact(plate(socket, .71f, 1.19f, .12f), .45f)
+        contact(plate(Offset(-.36f, y), 1.41f, .9f, .1f), .45f)
         for (side in listOf(-1f,1f)) {
             val at = Offset(-.16f, y + side * .38f)
-            solid(plate(at, 1.77f, .108f), .28f, .51f, steel)
-            line(at - Offset(.77f,0f), at + Offset(.77f,0f), .52f, inkEdge, .026f)
+            solid(plate(at, 1.77f, .108f), .45f, .68f, steel)
+            line(at - Offset(.77f,0f), at + Offset(.77f,0f), .69f, inkEdge, .026f)
         }
         fun receptacle() {
-            solid(plate(socket, .71f, 1.19f, .12f), .28f, .94f, graphite)
-            solid(plate(socket, .78f, 1.22f, .12f), .94f, 1.30f, ceramic)
-            solid(plate(socket, .60f, .95f), 1.30f, 1.37f, steel)
-            for (i in -1..1) line(socket + Offset(-.16f, i * .18f), socket + Offset(.16f,i * .18f),1.38f, graphite,.073f)
-            disc(socket + Offset(0f,.38f), .05f,1.37f,1.41f, if (travel > .8f) p.live else p.accent, 10)
+            solid(plate(socket, .71f, 1.19f, .12f), .45f, 1.11f, graphite)
+            solid(plate(socket, .78f, 1.22f, .12f), 1.11f, 1.47f, ceramic)
+            solid(plate(socket, .60f, .95f), 1.47f, 1.54f, steel)
+            for (i in -1..1) line(socket + Offset(-.16f, i * .18f), socket + Offset(.16f,i * .18f),1.55f, graphite,.073f)
+            disc(socket + Offset(0f,.38f), .05f,1.54f,1.58f, if (travel > .8f) p.live else p.accent, 10)
         }
+        val gland = Offset(-1.02f, y + .91f)
+        disc(gland, .146f, .45f, .525f, graphite, 10)
+        disc(gland, .106f, .525f, .576f, steel, 10)
         val grip = Offset(x, y)
         val wire = List(16) { i ->
             val t = i / 15f
             vertex(Offset(x - .28f - (x + .74f) * t - .31f * sin(t * PI.toFloat()), y + .91f * t * t),
-                .86f - .49f * t * t)
+                1.03f - .49f * t * t)
         }
         for ((tint,width) in listOf(inkEdge to .17f, steel to .105f)) {
             for (i in 1..wire.lastIndex) stroke(wire[i-1],wire[i],tint,width)
@@ -528,31 +586,33 @@ internal class PlannerModels(
             val left = grip.x + .30f
             val right = min(socket.x - .355f, left + .345f)
             val pin = Offset((left + right) * .5f, grip.y + sign * .193f)
-            solid(plate(pin, right - left, .107f, .022f), .8f, .943f, steel)
+            solid(plate(pin, right - left, .107f, .022f), .97f, 1.113f, steel)
         }
-        solid(plate(grip,.67f,.86f,.116f), .53f, .67f, graphite)
-        solid(plate(grip,.64f,.79f,.10f), .67f,1.13f,lerp(ceramic,p.accent,.43f))
-        solid(plate(grip + Offset(.25f,0f),.12f,.87f),.63f,1.16f,ceramic)
-        for (i in -1..1) line(grip + Offset(.11f*i-.06f,-.216f), grip + Offset(.11f*i-.06f,.216f),1.14f,graphite,.048f)
+        solid(plate(grip,.67f,.86f,.116f), .68f, .84f, graphite)
+        solid(plate(grip,.64f,.79f,.10f), .84f,1.30f,lerp(ceramic,p.accent,.43f))
+        solid(plate(grip + Offset(.25f,0f),.12f,.87f),.8f,1.33f,ceramic)
+        for (i in -1..1) line(grip + Offset(.11f*i-.06f,-.216f), grip + Offset(.11f*i-.06f,.216f),1.31f,graphite,.048f)
         receptacle()
     }
 
     // 抛物面绕支架转动。每个环的高度由半径平方决定，馈源与锅面共用倾斜轴。
     private fun dish(phase: Float) {
         val foot = Offset(0f,-.04f)
-        disc(foot,.69f,.28f,.46f,graphite,12)
-        disc(foot,.59f,.46f,.62f,ceramic,12)
+        contact(ring(foot, .69f, 12), .45f)
+        disc(foot,.69f,.45f,.63f,graphite,12)
+        disc(foot,.59f,.63f,.79f,ceramic,12)
+        for (i in 0..2) arc(foot, .63f, .64f, phase + i * tau / 3f, 1.22f, .041f, p.accent)
         val axis = radial(.38f + .71f * sin(phase),1f)
         val joint = foot - axis * .184f
-        solid(ring(foot,.285f,8),.62f,.88f,steel,ring(joint,.16f,8))
-        disc(joint,.129f,.88f,1.105f,graphite,8)
+        solid(ring(foot,.285f,8),.79f,1.05f,steel,ring(joint,.16f,8))
+        disc(joint,.129f,1.05f,1.275f,graphite,8)
         val side = axis.turn(1)
         val tilt = .84f
         fun point(angle: Float, r: Float, h: Float): PlannerVertex {
             val x = cos(angle) * r
             val y = sin(angle) * r
             return vertex(foot + axis * (x * cos(tilt) + h * sin(tilt)) + side * y,
-                1.165f - x * sin(tilt) + h * cos(tilt))
+                1.335f - x * sin(tilt) + h * cos(tilt))
         }
         val count = if (close) 32 else if (detail) 24 else 12
         val bands = if (detail) 5 else 3
@@ -609,15 +669,18 @@ internal class PlannerModels(
             else -> (1f - (cycle-.42f)/.09f).coerceAtLeast(0f)
         }
         val flight = ((cycle-.42f)/.29f).coerceIn(0f,1f)
-        val z = 1.06f
+        val z = 1.29f
         val target = Offset(.72f,0f)
         val normal = Offset(.77f,-.64f).unit()
         val front = scene.facing(origin + (target - normal * .09f) * u, -normal) > 0f
         val side = normal.turn(1)
+        val body = Offset(-.68f,0f)
+        contact(ring(body, .224f, 10), .45f)
+        contact(ring(target + normal * .207f, .246f, 10), .45f)
         fun targetStand() {
             val pillar = target + normal * .207f
-            disc(pillar,.246f,.28f,.34f,steel,10)
-            disc(pillar,.081f,.34f,z,graphite,8)
+            disc(pillar,.246f,.45f,.54f,steel,10)
+            disc(pillar,.081f,.54f,z,graphite,8)
             disc(target + normal * .179f,.093f,z - .14f,z + .036f,steel,8)
             fun shield(scale: Float, delta: Float) = listOf(-.64f to .55f, 0f to .715f, .64f to .55f, .57f to -.16f,
                 .38f to -.48f, 0f to -.69f, -.38f to -.48f, -.57f to -.16f).map { (x,h) ->
@@ -638,12 +701,19 @@ internal class PlannerModels(
             } else if (scene.facing(origin + (target + normal * .09f) * u, normal) > 0f) {
                 panel(back,graphite)
                 panel(shield(.87f,.094f),steel)
+                for (d in listOf(-1f, 1f)) {
+                    val attachment = target + normal * .105f + side * (.33f * d)
+                    stroke(vertex(attachment, z + .29f), vertex(pillar, z - .1f), graphite, .094f)
+                    stroke(vertex(attachment, z + .29f), vertex(pillar, z - .1f), ceramic, .045f)
+                }
             }
         }
         targetStand()
-        val body = Offset(-.68f,0f)
-        disc(body,.224f,.28f,.416f,steel,10)
-        disc(body,.072f,.416f,z,graphite,8)
+        disc(body,.224f,.45f,.596f,steel,10)
+        disc(body,.072f,.596f,z,graphite,8)
+        val rest = body + Offset(.38f, 0f)
+        stroke(vertex(body, z - .34f), vertex(rest, z - .06f), graphite, .083f)
+        stroke(vertex(body, z - .34f), vertex(rest, z - .06f), steel, .041f)
         val bow = List(19) { i ->
             val t = i / 9f - 1f
             vertex(body + Offset(.38f*(1f-t*t),t*.87f),z + t*.33f)
@@ -732,9 +802,6 @@ internal class PlannerModels(
                 luminous(trace, if (spinning) p.accent else light, .038f)
                 for (i in 0..3) disc(h + Offset(-.6f + i * .4f, .725f), .086f, .27f, .423f, ceramic, 10)
             }
-            "connection" -> plug(phase, spinning)
-            "capture" -> dish(phase)
-            "securityAudit" -> archery(phase, spinning)
             else -> {
                 chip(h, 1.07f, .51f)
                 for (i in 0..3) arc(h, .781f, .47f, i * tau / 4 + phase, 1.19f, .046f, tint)
@@ -838,7 +905,7 @@ internal class PlannerModels(
         drawPath(shadow, shade, alpha = .068f, style = Stroke(thick(.13f)))
     }
 
-    fun module(device: BeltDevice, status: ModuleStatus?, name: String?, hints: Boolean) {
+    fun module(device: BeltDevice, status: ModuleStatus?, hints: Boolean) {
         depth.clear()
         origin = scene.position(device.center)
         val sockets = device.sockets()
@@ -868,6 +935,7 @@ internal class PlannerModels(
         solid(plate(hub, w - .14f, h - .14f, .24f), .132f, .2f, steel)
         solid(plate(hub, w - .205f, h - .205f, .29f), .2f, .26f, ceramic)
         solid(plate(hub, w - .5f, h - .5f, .28f), .26f, .278f, lerp(p.board, p.accent, .12f))
+        val exposed = device.modelTop > device.deck
         for (i in 0..3) {
             val axis = Offset(1f, 0f).turn(i)
             val across = axis.turn(1)
@@ -876,7 +944,7 @@ internal class PlannerModels(
             val foot = axis * (ext / 2 - .305f) + across * (d / 2 - .305f)
             disc(foot, .096f, .255f, .39f, steel, 6)
             disc(foot, .042f, .39f, .405f, graphite, 6)
-            if (close) for (j in -3..3) {
+            if (close && (!exposed || device.isCore)) for (j in -3..3) {
                 val start = axis * (ext * .5f - .45f) + across * (.18f * j)
                 val end = start - axis * .275f
                 line(start, end, .281f, p.rim, .015f)
@@ -884,8 +952,12 @@ internal class PlannerModels(
                 drawCircle(steel, thick(.023f), screen(start, .28f))
             }
         }
-        if (device.isCore) coreMachine(phase,running) else processor(device,phase,running)
-        if (!device.isCore) {
+        when {
+            device.isCore -> coreBoard(running)
+            exposed -> functionBoard(running)
+            else -> processor(device, phase, running)
+        }
+        if (!exposed) {
             for (i in 0..2) {
                 val start = Offset(-.42f + .42f * i, .94f)
                 line(start, start + Offset(.26f, 0f), .30f, steel, .07f)
@@ -894,33 +966,15 @@ internal class PlannerModels(
         depth.clear()
         enclosure(device,w,h)
         terminals(device,sockets,hints)
-        if (name != null && (detail || device.isCore)) {
-            val size = if (device.isCore) .43f else .239f
-            val font = min(size * u, 20.dp.toPx())
-            val width = minOf((w - .72f) * u, font * name.length + min(u * .31f, 15.dp.toPx()))
-            val face = screen(Offset.Zero, .33f)
-            val lowest = base.maxOf { screen(it, .20f).y }
-            val socketsOnScreen = sockets.map {
-                val edge = (it.cell - device.center).point.turn(scene.basisTurns)
-                screen(edge + it.outward.point.turn(scene.basisTurns) * .18f, device.deck)
+        // 电路、罩体和端口先合成。上层实体自行处理深度，背侧端口不会透过工作机构。
+        if (exposed) {
+            depth.clear()
+            when (device.kind?.id) {
+                null -> coreTower(phase, running, device.deck)
+                "connection" -> plug(phase, running)
+                "capture" -> dish(phase)
+                "securityAudit" -> archery(phase, running)
             }
-            val y = if (device.isCore) .59f else .52f
-            val target = Offset(face.x, face.y + (lowest - face.y) * y)
-            val candidates = listOf(target, target - Offset(0f,font), target - Offset(font*.86f,0f),
-                target + Offset(font*.86f,0f), face)
-            val at = candidates.firstOrNull { pos ->
-                socketsOnScreen.none { abs(it.x - pos.x) < width*.5f + font*.65f && abs(it.y - pos.y) < font*1.21f }
-            } ?: face
-            nameplates += Nameplate(name,at,width,font)
-        }
-    }
-
-    // 跟随底座投影的文字始终正立，在所有几何体之后合成，避免被相邻带面切掉。
-    fun labels() {
-        for ((name,at,width,font) in nameplates) {
-            val box = Rect(at - Offset(width * .5f, font * .775f), Size(width, font * 1.55f))
-            drawRoundRect(p.paper, box.topLeft, box.size, androidx.compose.ui.geometry.CornerRadius(font * .39f), alpha = .93f)
-            label(name, at, width - .06f * u, font, lerp(p.ink, p.muted, .39f), measurer)
         }
     }
 }

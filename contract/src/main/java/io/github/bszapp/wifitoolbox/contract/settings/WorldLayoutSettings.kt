@@ -9,6 +9,8 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleKinds
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
+import kotlin.math.abs
 
 /** 出口引用本次放置列表的下标。同一来源只创建一次，重启后无需沿用旧世界的模块编号。 */
 data class WorldLayout(
@@ -35,6 +37,8 @@ data class WorldLayout(
         (modules.isNotEmpty() || belts.isNotEmpty())
 
     companion object {
+        fun defaultLayout(): WorldLayout = JSONObject(DEFAULT_WORLD_LAYOUT).layout()
+
         fun capture(world: WorldSnapshot): WorldLayout {
             val indices = world.modules.mapIndexed { index, module -> module.id to index }.toMap()
             return WorldLayout(
@@ -48,11 +52,103 @@ data class WorldLayout(
     }
 }
 
-data class WorldBlueprint(val name: String, val description: String, val layout: WorldLayout) {
+data class WorldBlueprint(
+    val name: String,
+    val description: String,
+    val layout: WorldLayout,
+    val shareCode: String? = null,
+) {
     init { require(name.isNotBlank() && layout.portable) }
+
+    // 只有本机设置保留分享码。导入的副本不能管理原作者的分享。
+    internal fun document(): JSONObject = JSONObject().put("isBlueprint", true)
+        .put("name", name).put("description", description).put("layout", layout.json())
+
+    fun exportJson(): String = document().toString()
+
+    companion object {
+        fun importJson(text: String): WorldBlueprint {
+            val input = JSONTokener(text)
+            val data = input.nextValue() as JSONObject
+            require(input.nextClean() == '\u0000' && data.get("isBlueprint") == true)
+            val result = WorldBlueprint(data.get("name") as String, data.get("description") as String,
+                data.getJSONObject("layout").layout())
+            // Android的getInt和getBoolean会隐式转换字符串或截断小数，按字段复核原始值。
+            require(sameDocument(data, result.document()))
+            result.layout.validatePlacement()
+            return result
+        }
+
+        private fun sameDocument(actual: Any?, expected: Any?): Boolean = when (expected) {
+            is JSONObject -> actual is JSONObject && actual.length() == expected.length() &&
+                expected.keys().asSequence().all { key -> actual.has(key) && sameDocument(actual.get(key), expected.get(key)) }
+            is JSONArray -> actual is JSONArray && actual.length() == expected.length() &&
+                (0 until expected.length()).all { sameDocument(actual.get(it), expected.get(it)) }
+            else -> actual == expected
+        }
+    }
 }
 
+private fun WorldLayout.validatePlacement() {
+    val occupied = hashSetOf<WorldCell>()
+    fun occupy(x: Int, y: Int) {
+        // 地图投影使用Float，坐标和半格边界都需要精确可表示。
+        require(x in -8388607..8388607 && y in -8388607..8388607)
+        require(occupied.add(WorldCell(x, y)))
+    }
+    for (m in modules) {
+        val contract = worldModuleContract(m.kind)
+        require(m.turns in 0..3 && m.name.isNotBlank())
+        require(m.configuration?.javaClass == contract.defaultConfiguration?.javaClass)
+        val ports = contract.map.ports.values.flatten()
+        val w = ports.maxOfOrNull { abs(it.x) } ?: 0
+        val h = ports.maxOfOrNull { abs(it.y) } ?: 0
+        val swap = !contract.map.fixedRotation && m.turns % 2 != 0
+        val rx = if (swap) h else w
+        val ry = if (swap) w else h
+        for (dx in -rx..rx) for (dy in -ry..ry) occupy(m.x + dx, m.y + dy)
+    }
+    for (belt in belts) occupy(belt.cell.x, belt.cell.y)
+}
+
+// 核心出口按下标引用模块，调整模块顺序时需要同步更新sources。
+private const val DEFAULT_WORLD_LAYOUT = """
+{
+    "modules": [
+        {"kind":"cardManager","name":"网卡管理器","x":8,"y":0,"turns":3},
+        {"kind":"scanner","name":"扫描控制器","x":8,"y":-3,"turns":3},
+        {"kind":"cardManager","name":"网卡管理器","x":8,"y":3,"turns":3},
+        {"kind":"androidNetwork","name":"Android网络管理","x":-6,"y":9,"turns":0,"coreOwned":true},
+        {"kind":"networkInterface","name":"wlan0","x":-6,"y":12,"turns":0,"coreOwned":true},
+        {"kind":"networkInterface","name":"wlan1","x":-6,"y":15,"turns":0,"coreOwned":true},
+        {"kind":"junction","name":"分汇流器","x":11,"y":0,"turns":0},
+        {"kind":"junction","name":"分汇流器","x":11,"y":3,"turns":0},
+        {"kind":"junction","name":"分汇流器","x":6,"y":-3,"turns":0},
+        {"kind":"logisticsBridge","name":"物流桥","x":6,"y":0,"turns":0},
+        {"kind":"logisticsBridge","name":"物流桥","x":6,"y":3,"turns":0},
+        {"kind":"oneWayValve","name":"单向阀","x":6,"y":-2,"turns":0,"configuration":{"limit":null}},
+        {"kind":"connection","name":"网络连接","x":10,"y":7,"turns":0},
+        {"kind":"capture","name":"监听模式","x":4,"y":7,"turns":0},
+        {"kind":"securityAudit","name":"安全测试","x":7,"y":7,"turns":0},
+        {"kind":"junction","name":"分汇流器","x":6,"y":5,"turns":0},
+        {"kind":"filter","name":"过滤器","x":5,"y":5,"turns":3,"configuration":{"types":["MONITOR"]}},
+        {"kind":"junction","name":"分汇流器","x":11,"y":5,"turns":0}
+    ],
+    "belts": [
+        [5,0,10], [5,3,10], [10,-3,10], [11,-3,12], [11,-2,5],
+        [11,-1,5], [11,4,5], [10,0,10], [10,3,10], [6,-1,5],
+        [6,1,5], [6,2,5], [6,4,5], [4,5,6], [8,5,10],
+        [9,5,10], [10,5,10], [7,5,10], [11,1,5], [11,2,5],
+        [5,-3,10]
+    ],
+    "core": {"x":0,"y":0,"turns":0,"sources":[3,null,null,3,4,5]}
+}
+"""
+
 class WorldLayoutSetting : ValueSetting<WorldLayout?>("worldLayout", null) {
+    // 用户保存过的空地图也是有效布局。
+    fun layoutForRestore(): WorldLayout = current ?: WorldLayout.defaultLayout()
+
     override fun toJsonValue() = current?.json()
 
     override fun loadFromJsonValue(value: Any?) {
@@ -64,8 +160,7 @@ class WorldLayoutSetting : ValueSetting<WorldLayout?>("worldLayout", null) {
 
 class WorldBlueprintsSetting : ValueSetting<List<WorldBlueprint>>("worldBlueprints", emptyList()) {
     override fun toJsonValue() = JSONArray().apply {
-        for (item in current) put(JSONObject().put("name", item.name)
-            .put("description", item.description).put("layout", item.layout.json()))
+        for (item in current) put(item.document().put("shareCode", item.shareCode))
     }
 
     override fun loadFromJsonValue(value: Any?) {
@@ -73,7 +168,8 @@ class WorldBlueprintsSetting : ValueSetting<List<WorldBlueprint>>("worldBlueprin
         setLoadedValue(List(array?.length() ?: 0) { index ->
             runCatching {
                 val item = checkNotNull(array).getJSONObject(index)
-                WorldBlueprint(item.getString("name"), item.optString("description"), item.getJSONObject("layout").layout())
+                WorldBlueprint(item.getString("name"), item.optString("description"), item.getJSONObject("layout").layout(),
+                    item.opt("shareCode") as? String)
             }.getOrNull()
         }.filterNotNull())
     }
