@@ -126,11 +126,15 @@ STATUS_NAMES = {1: 'Unspecified rejection', 13: 'Unsupported authentication algo
                 30: 'AP temporarily rejected association', 31: 'Management frame protection policy not satisfied',
                 40: 'Invalid information element', 41: 'Group cipher mismatch', 42: 'Pairwise cipher mismatch',
                 43: 'Authentication/key management mismatch', 45: 'RSN capabilities mismatch', 46: 'Cipher policy rejected'}
+class OverallTimeoutError(TimeoutError):
+    pass
+
+
 def ensure_running():
     if stop_requested.is_set():
         raise InterruptedError('Stop requested')
     if overall_deadline is not None and time.monotonic() >= overall_deadline:
-        raise TimeoutError('Operation reached timeoutMillis deadline')
+        raise OverallTimeoutError('Operation reached timeoutMillis deadline')
 
 
 def stage(value, message):
@@ -700,7 +704,8 @@ def run(args, supplicant=None):
         cached_target = _cached_target(args.interface, args.ssid, credential)
         supplicant.configure(args.ssid, credential, cached_target)
         while True:
-            ensure_running()
+            if stop_requested.is_set():
+                raise InterruptedError('Stop requested')
             expired = expired_connection_condition()
             if expired is not None:
                 finish_connection(*expired)
@@ -808,6 +813,11 @@ def run(args, supplicant=None):
             break
     except InterruptedError as error:
         finish_connection('FAILED', 'CANCELLED', str(error))
+    except OverallTimeoutError:
+        finish_connection(
+            'TIMEOUT', 'TOTAL_TIMEOUT',
+            'Connection timed out after %s ms' % args.timeout_millis,
+        )
     except Exception as error:
         outcome = 'ERROR'
         failure_type = 'BACKEND_FAILURE'

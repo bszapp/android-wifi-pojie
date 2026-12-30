@@ -43,8 +43,11 @@ private class SecurityAuditRuntime(
         logs = host.taskLogs(),
         reportError = host::report,
         module = module,
+        configuration = { host.configuration as PskSecurityAuditConfig },
         onChanged = host::notifyChanged,
     )
+
+    override fun refresh() = auditTasks.configure(host.configuration as PskSecurityAuditConfig)
 
     override fun auditTasks(): WorldAuditTasks = auditTasks
 

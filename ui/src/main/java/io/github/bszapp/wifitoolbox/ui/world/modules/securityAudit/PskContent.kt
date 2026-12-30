@@ -13,6 +13,7 @@ import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +26,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.WrapText
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -62,6 +65,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import androidx.compose.ui.text.style.TextOverflow
 import top.yukonga.miuix.kmp.basic.*
 import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.preference.SliderPreference
+import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
@@ -353,92 +358,394 @@ internal fun UnifiedAuditConfiguration(
 ) {
     val connection = config.connection
     val flags = connection.failureFlags
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("共同运行行为", style = MiuixTheme.textStyles.subtitle,
-            color = MiuixTheme.colorScheme.primary)
+    val failureIndex = when {
+        flags.handshakeAttemptsExceeded != null -> 2
+        flags.handshakeTimeout != null -> 1
+        else -> 0
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
         if (managedSources != null) {
-            Text("使用的managed控制流", style = MiuixTheme.textStyles.subtitle)
-            if (managedSources.isEmpty()) {
-                Text("当前没有可用的managed控制流",
-                    style = MiuixTheme.textStyles.body2,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-            } else {
-                Card(Modifier.fillMaxWidth()) {
-                    managedSources.forEach { source ->
-                        val selected = source !in config.managedSourceBlacklist
-                        AuditChoice(source, selected, {
-                            val blacklist = if (selected) {
-                                config.managedSourceBlacklist + source
-                            } else {
-                                config.managedSourceBlacklist - source
-                            }
-                            onChange(config.copy(managedSourceBlacklist = blacklist.distinct()))
-                        }, "MANAGED输入")
+            val selectedCount = managedSources.count { it !in config.managedSourceBlacklist }
+            AuditSectionHeader(
+                title = "控制流",
+                tip = "选择参与并发调度的managed控制流，未选中的线路不会分配任务。新增线路默认启用。",
+                trailing = {
+                    if (managedSources.isNotEmpty()) {
+                        Text(
+                            text = "已选$selectedCount/${managedSources.size}",
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
+                        if (managedSources.size > 1) {
+                            val allSelected = selectedCount == managedSources.size
+                            Text(
+                                text = if (allSelected) "反选" else "全选",
+                                style = MiuixTheme.textStyles.footnote1,
+                                color = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        val nextBlacklist = if (allSelected) {
+                                            managedSources.distinct()
+                                        } else {
+                                            emptyList()
+                                        }
+                                        onChange(config.copy(managedSourceBlacklist = nextBlacklist))
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                },
+            )
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.defaultColors(color = MiuixTheme.colorScheme.secondaryContainer),
+                insideMargin = PaddingValues(12.dp),
+            ) {
+                if (managedSources.isEmpty()) {
+                    Text(
+                        text = "暂无可用managed控制流",
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                } else {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        managedSources.forEach { source ->
+                            val selected = source !in config.managedSourceBlacklist
+                            AuditFilterChip(
+                                label = source,
+                                selected = selected,
+                                onClick = {
+                                    val blacklist = if (selected) {
+                                        config.managedSourceBlacklist + source
+                                    } else {
+                                        config.managedSourceBlacklist - source
+                                    }
+                                    onChange(config.copy(managedSourceBlacklist = blacklist.distinct()))
+                                },
+                            )
+                        }
                     }
                 }
             }
         }
-        Text("MAC策略", style = MiuixTheme.textStyles.subtitle)
-        LegacyTabRow(
-            tabs = listOf("设备MAC", "异常时更换", "每次更换"),
-            selectedTabIndex = config.macMode.ordinal,
-            onTabSelected = { onChange(config.copy(macMode = PskSecurityAuditMacMode.entries[it])) })
-        AnimatedVisibility(config.macMode == PskSecurityAuditMacMode.ON_FAILURE) {
-            AuditSlider("连续重试次数", config.macChangeThreshold.toLong(), 1, 5, 1, "次") {
-                onChange(config.copy(macChangeThreshold = it.toInt()))
-            }
-        }
-        Text(
-            "异常重试",
-            style = MiuixTheme.textStyles.subtitle,
-            color = MiuixTheme.colorScheme.primary
+
+        AuditSectionHeader(
+            title = "通用调度",
+            tip = "弱密码检测和PIN检测共用这里的时间上限、重试冷却与MAC策略。",
         )
-        AuditDisclosure("异常重试", "超时、拒绝接入或执行异常时无限重试当前候选，冷却时间逐次翻倍。")
-        AuditSlider(
-            "冷却翻倍基数", config.cooldownBaseMillis, 0, 8000, 500, "ms",
-            valueText = if (config.cooldownBaseMillis == 0L) "不冷却" else null
-        ) { onChange(config.copy(cooldownBaseMillis = it)) }
-        Text("单次尝试", style = MiuixTheme.textStyles.subtitle,
-            color = MiuixTheme.colorScheme.primary)
-        AuditDisclosure("最大尝试时间", "弱密码连接和PIN握手达到时间上限后，统一按异常重试规则处理。")
-        AuditSlider("最大尝试时间", connection.timeoutMillis, 1000L, 15000L, 500L, "ms") {
-            onChange(config.copy(connection = connection.copy(timeoutMillis = it)))
-        }
-        Text("弱密码失败标志", style = MiuixTheme.textStyles.subtitle,
-            color = MiuixTheme.colorScheme.primary)
-        val failure = when {
-            flags.handshakeAttemptsExceeded != null -> 2; flags.handshakeTimeout != null -> 1; else -> 0
-        }
-        LegacyTabRow(
-            tabs = listOf("密码错误", "握手超时", "握手超次"),
-            selectedTabIndex = failure,
-            onTabSelected = {
-                onChange(config.copy(connection = connection.copy(failureFlags = when (it) {
-                    0 -> ManagedConnectionFailureConditions(true, null, null)
-                    1 -> ManagedConnectionFailureConditions(false, null,
-                        ManagedHandshakeTimeoutCondition(config.handshakeTimeoutMillis))
-                    else -> ManagedConnectionFailureConditions(false,
-                        ManagedHandshakeAttemptsCondition(config.maxHandshakeAttempts), null)
-                })))
-            })
-        AnimatedVisibility(failure == 1) {
-            AuditSlider("握手超时", flags.handshakeTimeout?.handshakeStepTimeoutMillis ?: 1500,
-                500, 5000, 250, "ms") {
-                onChange(config.copy(handshakeTimeoutMillis = it,
-                    connection = connection.copy(failureFlags = flags.copy(
-                        handshakeTimeout = ManagedHandshakeTimeoutCondition(it)))))
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.defaultColors(color = MiuixTheme.colorScheme.secondaryContainer),
+        ) {
+            AuditSliderPreference(
+                title = "单次超时",
+                value = connection.timeoutMillis,
+                min = 1000L,
+                max = 15000L,
+                step = 500L,
+                format = { "${it}ms" },
+                onCommit = { onChange(config.copy(connection = connection.copy(timeoutMillis = it))) },
+            )
+            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+            AuditSliderPreference(
+                title = "重试冷却",
+                value = config.cooldownBaseMillis,
+                min = 0L,
+                max = 8000L,
+                step = 500L,
+                format = { if (it == 0L) "关闭" else "${it}ms" },
+                onCommit = { onChange(config.copy(cooldownBaseMillis = it)) },
+            )
+            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "MAC策略",
+                    style = MiuixTheme.textStyles.headline1,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                TabRowWithContour(
+                    tabs = listOf("设备MAC", "异常更换", "每次更换"),
+                    selectedTabIndex = config.macMode.ordinal,
+                    onTabSelected = { onChange(config.copy(macMode = PskSecurityAuditMacMode.entries[it])) },
+                    height = 36.dp,
+                    minWidth = 72.dp,
+                    maxWidth = 120.dp,
+                    colors = TabRowDefaults.tabRowColors(
+                        backgroundColor = MiuixTheme.colorScheme.surfaceContainer,
+                        selectedBackgroundColor = MiuixTheme.colorScheme.primary,
+                        contentColor = MiuixTheme.colorScheme.onSurfaceSecondary,
+                        selectedContentColor = MiuixTheme.colorScheme.onPrimary,
+                    ),
+                )
+            }
+            AnimatedVisibility(visible = config.macMode == PskSecurityAuditMacMode.ON_FAILURE) {
+                Column {
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+                    AuditSliderPreference(
+                        title = "更换阈值",
+                        value = config.macChangeThreshold.toLong(),
+                        min = 1L,
+                        max = 5L,
+                        step = 1L,
+                        format = { "连续${it}次" },
+                        onCommit = { onChange(config.copy(macChangeThreshold = it.toInt())) },
+                    )
+                }
             }
         }
-        AnimatedVisibility(failure == 2) {
-            AuditSlider("最大握手次数",
-                (flags.handshakeAttemptsExceeded?.maxHandshakeAttempts ?: 1).toLong(),
-                1, 5, 1, "次") {
-                onChange(config.copy(maxHandshakeAttempts = it.toInt(),
-                    connection = connection.copy(failureFlags = flags.copy(
-                        handshakeAttemptsExceeded = ManagedHandshakeAttemptsCondition(it.toInt())))))
+
+        AuditSectionHeader(
+            title = "弱密码判定",
+            tip = "设置弱密码检测中提前判定当前密码错误并切换下一个候选的条件。",
+        )
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.defaultColors(color = MiuixTheme.colorScheme.secondaryContainer),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TabRowWithContour(
+                    tabs = listOf("密码错误", "握手超时", "握手超次"),
+                    selectedTabIndex = failureIndex,
+                    onTabSelected = {
+                        onChange(config.copy(connection = connection.copy(failureFlags = when (it) {
+                            0 -> ManagedConnectionFailureConditions(true, null, null)
+                            1 -> ManagedConnectionFailureConditions(false, null,
+                                ManagedHandshakeTimeoutCondition(config.handshakeTimeoutMillis))
+                            else -> ManagedConnectionFailureConditions(false,
+                                ManagedHandshakeAttemptsCondition(config.maxHandshakeAttempts), null)
+                        })))
+                    },
+                    height = 36.dp,
+                    minWidth = 72.dp,
+                    maxWidth = 120.dp,
+                    colors = TabRowDefaults.tabRowColors(
+                        backgroundColor = MiuixTheme.colorScheme.surfaceContainer,
+                        selectedBackgroundColor = MiuixTheme.colorScheme.primary,
+                        contentColor = MiuixTheme.colorScheme.onSurfaceSecondary,
+                        selectedContentColor = MiuixTheme.colorScheme.onPrimary,
+                    ),
+                )
+            }
+            AnimatedVisibility(visible = failureIndex == 1) {
+                Column {
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+                    AuditSliderPreference(
+                        title = "握手超时",
+                        value = flags.handshakeTimeout?.handshakeStepTimeoutMillis ?: 1500L,
+                        min = 500L,
+                        max = 5000L,
+                        step = 250L,
+                        format = { "${it}ms" },
+                        onCommit = {
+                            onChange(config.copy(
+                                handshakeTimeoutMillis = it,
+                                connection = connection.copy(
+                                    failureFlags = flags.copy(
+                                        handshakeTimeout = ManagedHandshakeTimeoutCondition(it),
+                                    ),
+                                ),
+                            ))
+                        },
+                    )
+                }
+            }
+            AnimatedVisibility(visible = failureIndex == 2) {
+                Column {
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+                    AuditSliderPreference(
+                        title = "最大握手次数",
+                        value = (flags.handshakeAttemptsExceeded?.maxHandshakeAttempts ?: 1).toLong(),
+                        min = 1L,
+                        max = 5L,
+                        step = 1L,
+                        format = { "${it}次" },
+                        onCommit = {
+                            onChange(config.copy(
+                                maxHandshakeAttempts = it.toInt(),
+                                connection = connection.copy(
+                                    failureFlags = flags.copy(
+                                        handshakeAttemptsExceeded = ManagedHandshakeAttemptsCondition(it.toInt()),
+                                    ),
+                                ),
+                            ))
+                        },
+                    )
+                }
+            }
+        }
+
+        AuditSectionHeader(
+            title = "诊断",
+            tip = "开启后在任务详情中保留完整的连接与握手日志，便于排查异常。",
+        )
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.defaultColors(color = MiuixTheme.colorScheme.secondaryContainer),
+        ) {
+            SwitchPreference(
+                title = "详细日志",
+                summary = "记录完整连接与握手过程",
+                checked = config.detailedLogging,
+                onCheckedChange = { onChange(config.copy(detailedLogging = it)) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun AuditSectionHeader(
+    title: String,
+    tip: String,
+    trailing: (@Composable RowScope.() -> Unit)? = null,
+) {
+    var showTip by rememberSaveable(title) { mutableStateOf(false) }
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SmallTitle(
+                text = title,
+                insideMargin = PaddingValues(start = 4.dp, top = 6.dp, end = 4.dp, bottom = 6.dp),
+            )
+            Icon(
+                imageVector = Icons.Outlined.Info,
+                contentDescription = "查看说明",
+                tint = if (showTip) MiuixTheme.colorScheme.primary
+                else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { showTip = !showTip }
+                    .padding(4.dp),
+            )
+            Spacer(Modifier.weight(1f))
+            if (trailing != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    content = trailing,
+                )
+            }
+        }
+        AnimatedVisibility(visible = showTip) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp),
+                shape = RoundedCornerShape(10.dp),
+                color = MiuixTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
+            ) {
+                Text(
+                    text = tip,
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = MiuixTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
             }
         }
     }
+}
+
+@Composable
+private fun AuditFilterChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val backgroundColor = if (selected) {
+        MiuixTheme.colorScheme.tertiaryContainer
+    } else {
+        MiuixTheme.colorScheme.surfaceContainer
+    }
+    val borderColor = if (selected) {
+        MiuixTheme.colorScheme.primary.copy(alpha = 0.48f)
+    } else {
+        MiuixTheme.colorScheme.outline.copy(alpha = 0.55f)
+    }
+    val contentColor = if (selected) {
+        MiuixTheme.colorScheme.onTertiaryContainer
+    } else {
+        MiuixTheme.colorScheme.onSurfaceSecondary
+    }
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = backgroundColor,
+        contentColor = contentColor,
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 32.dp)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = null,
+                    tint = MiuixTheme.colorScheme.primary,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+            Text(
+                text = label,
+                style = MiuixTheme.textStyles.footnote1,
+                color = contentColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AuditSliderPreference(
+    title: String,
+    value: Long,
+    min: Long,
+    max: Long,
+    step: Long,
+    format: (Long) -> String,
+    onCommit: (Long) -> Unit,
+) {
+    var draft by remember(value) { mutableLongStateOf(value) }
+    SliderPreference(
+        title = title,
+        value = draft.toFloat(),
+        valueText = format(draft),
+        valueRange = min.toFloat()..max.toFloat(),
+        steps = ((max - min) / step - 1).toInt().coerceAtLeast(0),
+        hapticEffect = SliderDefaults.SliderHapticEffect.Step,
+        onValueChange = { raw ->
+            draft = ((raw / step).roundToLong() * step).coerceIn(min, max)
+        },
+        onValueChangeFinished = {
+            if (draft != value) onCommit(draft)
+        },
+    )
 }
 
 @Composable

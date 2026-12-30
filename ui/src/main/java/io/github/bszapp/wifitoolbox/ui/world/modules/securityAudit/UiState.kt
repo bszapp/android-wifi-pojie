@@ -95,8 +95,6 @@ class PskSecurityAuditUiState(
     init {
         scope.launch { config.collect { value -> _sheet.update { it.copy(config = value) } } }
         scope.launch { wpsConfig.collect { value -> _wpsForm.update { it.copy(config = value) } } }
-        val normalizedPin = currentWpsConfig().withSharedAuditBehavior(currentConfig())
-        if (normalizedPin != currentWpsConfig()) tasks.configureWpsSecurityAudit(normalizedPin)
     }
 
     // 任务 FAB 与任务详情 sheet 需要两类审计任务（字典/WPS）；
@@ -130,7 +128,6 @@ class PskSecurityAuditUiState(
     fun changeConfig(config: PskSecurityAuditConfig) {
         tasks.configurePskSecurityAudit(config)
         val pin = currentWpsConfig().withSharedAuditBehavior(config)
-        tasks.configureWpsSecurityAudit(pin)
         _sheet.update { it.copy(config = config) }
         _wpsForm.update { it.copy(config = pin) }
     }

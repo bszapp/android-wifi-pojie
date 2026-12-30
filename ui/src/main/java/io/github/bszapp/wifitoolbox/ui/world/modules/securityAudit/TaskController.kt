@@ -9,6 +9,8 @@ import io.github.bszapp.wifitoolbox.contract.settings.AuditLogPanelConfig
 import io.github.bszapp.wifitoolbox.contract.settings.ISettingsManager
 import io.github.bszapp.wifitoolbox.contract.task.*
 import io.github.bszapp.wifitoolbox.contract.world.IWorldController
+import io.github.bszapp.wifitoolbox.contract.world.WorldModuleConfiguration
+import io.github.bszapp.wifitoolbox.contract.world.WorldPatch
 import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.*
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -27,10 +29,21 @@ internal class SecurityAuditTaskController(
 ) : ISecurityAuditTaskController, AutoCloseable {
     private val store = SecurityAuditHistoryStore(context)
     override val auditHistory = store.state
-    private val auditSettings = settings.securityAuditSettings()
     private val logPanelSetting = settings.settings.logPanel
-    override val auditConfig = auditSettings.password.value
-    override val wpsAuditConfig = auditSettings.wps.value
+    private val pendingConfig = MutableStateFlow<PskSecurityAuditConfig?>(null)
+    private val configRequests = MutableSharedFlow<PskSecurityAuditConfig>(extraBufferCapacity = 1,
+        onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
+    override val auditConfig: StateFlow<PskSecurityAuditConfig> = combine(
+        controller.snapshot.map { snapshot ->
+            snapshot?.modules?.firstOrNull { it.id == module }?.configuration as? PskSecurityAuditConfig
+                ?: PskSecurityAuditConfig()
+        }.distinctUntilChanged(),
+        pendingConfig,
+    ) { saved, pending -> pending ?: saved }
+        .stateIn(scope, SharingStarted.Eagerly, currentModuleConfig())
+    override val wpsAuditConfig: StateFlow<WpsSecurityAuditConfig> = auditConfig
+        .map { WpsSecurityAuditConfig().withSharedAuditBehavior(it) }
+        .stateIn(scope, SharingStarted.Eagerly, WpsSecurityAuditConfig().withSharedAuditBehavior(auditConfig.value))
     override val logPanelConfig = logPanelSetting.value
     private val _state = MutableStateFlow(SecurityAuditTaskControllerState())
     override val state = _state.asStateFlow()
@@ -41,6 +54,25 @@ internal class SecurityAuditTaskController(
 
     init {
         scope.launch(Dispatchers.IO) { store.load() }
+        scope.launch(Dispatchers.IO) {
+            configRequests.collect { next ->
+                try {
+                    val latest = controller.snapshot.value?.modules?.firstOrNull { it.id == module }
+                        ?.configuration as? PskSecurityAuditConfig ?: PskSecurityAuditConfig()
+                    if (latest != next) {
+                        controller.patch(WorldPatch(
+                            configureModules = listOf(WorldModuleConfiguration(module, next)),
+                        ))
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Throwable) {
+                    reportError(error)
+                } finally {
+                    pendingConfig.update { current -> if (current == next) null else current }
+                }
+            }
+        }
         job = scope.launch(Dispatchers.IO) {
             merge(
                 refresh,
@@ -61,18 +93,26 @@ internal class SecurityAuditTaskController(
     }
     override fun close() { job.cancel() }
 
+    private fun currentModuleConfig(): PskSecurityAuditConfig =
+        controller.snapshot.value?.modules?.firstOrNull { it.id == module }
+            ?.configuration as? PskSecurityAuditConfig ?: PskSecurityAuditConfig()
+
     override fun configurePskSecurityAudit(config: PskSecurityAuditConfig) {
-        auditSettings.password.set(config)
-        state.value.currentTaskId?.let {
-            updateTask(it, TaskUpdateRequest(PskSecurityAuditConfigure(config)))
-        }
+        pendingConfig.value = config
+        configRequests.tryEmit(config)
     }
 
     override fun configureWpsSecurityAudit(config: WpsSecurityAuditConfig) {
-        auditSettings.wps.set(config)
-        state.value.currentTaskId?.let {
-            updateTask(it, TaskUpdateRequest(WpsSecurityAuditConfigure(config)))
-        }
+        // PIN与弱密码共享同一份模块运行配置，不再单独持久化。
+        val base = auditConfig.value
+        val merged = base.copy(
+            macMode = config.macMode,
+            macChangeThreshold = config.macChangeThreshold,
+            cooldownBaseMillis = config.cooldownBaseMillis,
+            connection = base.connection.copy(timeoutMillis = config.attemptTimeoutMillis),
+            detailedLogging = config.detailedLogging,
+        )
+        if (merged != base) configurePskSecurityAudit(merged)
     }
 
     override fun configureLogPanel(config: AuditLogPanelConfig) = logPanelSetting.set(config)

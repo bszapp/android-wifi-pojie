@@ -18,10 +18,12 @@ internal class WorldAuditTasks(
     private val logs: ModuleTaskLogs,
     private val reportError: (String, Throwable) -> Unit,
     private val module: Long,
+    private val configuration: () -> PskSecurityAuditConfig,
     private val onChanged: () -> Unit,
 ) : AutoCloseable {
     private val lock = Any()
     private var currentHolder: Holder? = null
+    private var lastAppliedConfig: PskSecurityAuditConfig? = null
 
     private inner class Holder {
         val managed = WorldAuditManagedController(flows, androidApi)
@@ -59,11 +61,29 @@ internal class WorldAuditTasks(
         return config.copy(selectedInterfaces = emptyList())
     }
 
+    private fun currentConfig(): PskSecurityAuditConfig = normalize(configuration())
+
+    fun configure(config: PskSecurityAuditConfig) {
+        val normalized = normalize(config)
+        val target = synchronized(lock) {
+            if (lastAppliedConfig == normalized) return
+            lastAppliedConfig = normalized
+            val manager = currentHolder?.manager ?: return
+            val taskId = manager.currentTaskId().takeIf { it != TaskManager.NO_TASK_ID } ?: return
+            manager to taskId
+        }
+        runCatching {
+            target.first.update(target.second, TaskUpdateRequest(PskSecurityAuditConfigure(normalized)))
+        }.onFailure { error ->
+            reportError("更新安全测试模块配置", error)
+        }
+    }
+
     private fun normalize(request: TaskStartRequest): TaskStartRequest = when (val payload = request.payload) {
         is PskSecurityAuditRequest -> request.copy(payload = PskSecurityAuditRequest(
-            payload.input.copy(config = normalize(payload.input.config))))
+            payload.input.copy(config = currentConfig())))
         is WpsSecurityAuditRequest -> request.copy(payload = WpsSecurityAuditRequest(
-            payload.input.copy(schedulerConfig = normalize(payload.input.schedulerConfig))))
+            payload.input.copy(schedulerConfig = currentConfig())))
         else -> error("安全测试模块只接受弱密码或PIN检测任务")
     }
 

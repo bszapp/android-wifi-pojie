@@ -1,6 +1,7 @@
 package io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit
 
 import android.os.Parcelable
+import io.github.bszapp.wifitoolbox.contract.world.WorldConfiguration
 import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionConfig
 import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionFailureConditions
 import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedHandshakeAttemptsCondition
@@ -62,7 +63,7 @@ data class PskSecurityAuditConfig(
     /** 未选中的MANAGED来源。空列表表示全部选中，后续新增来源也会自动选中。 */
     val managedSourceBlacklist: List<String> = emptyList(),
     val detailedLogging: Boolean = false,
-) : Parcelable
+) : WorldConfiguration
 
 @Parcelize
 data class PskSecurityAuditNetworkInput(

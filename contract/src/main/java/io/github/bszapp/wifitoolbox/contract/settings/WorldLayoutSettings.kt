@@ -5,6 +5,9 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.logicCalculator.Logic
 import io.github.bszapp.wifitoolbox.contract.world.modules.logicCalculator.LogicRow
 import io.github.bszapp.wifitoolbox.contract.world.modules.logicGenerator.LogicGeneratorConfiguration
 import io.github.bszapp.wifitoolbox.contract.world.modules.logicGenerator.LogicMatch
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.PskSecurityAuditConfig
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.toJson
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.toPskSecurityAuditConfig
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleKinds
 import org.json.JSONArray
@@ -257,6 +260,7 @@ private fun WorldConfiguration.json(): JSONObject = when (this) {
     is LogicCalculatorConfiguration -> JSONObject().put("rows", JSONArray().apply {
         for (row in rows) put(JSONObject().put("c", row.c).put("d", row.d))
     })
+    is PskSecurityAuditConfig -> toJson()
     else -> error("未知的地图配置")
 }
 
@@ -285,6 +289,7 @@ private fun JSONObject.configuration(default: WorldConfiguration?): WorldConfigu
             val row = getJSONArray("rows").getJSONObject(index)
             LogicRow(row.getBoolean("c"), row.getBoolean("d"))
         })
+        is PskSecurityAuditConfig -> toPskSecurityAuditConfig()
         else -> error("模块没有对应的地图配置")
     }
 }

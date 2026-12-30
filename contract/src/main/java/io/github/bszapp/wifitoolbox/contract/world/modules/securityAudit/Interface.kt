@@ -10,7 +10,6 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePort
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
 import io.github.bszapp.wifitoolbox.contract.world.modules.standardNetworkModuleMap
 import io.github.bszapp.wifitoolbox.contract.settings.AuditLogPanelConfig
-import io.github.bszapp.wifitoolbox.contract.settings.SettingItem
 import io.github.bszapp.wifitoolbox.contract.task.TaskUpdateRequest
 import java.io.File
 import kotlinx.coroutines.flow.StateFlow
@@ -51,7 +50,7 @@ object SecurityAuditModule : WorldModuleContract {
     override val ports = listOf(SecurityAuditInputPort)
     override val map = standardNetworkModuleMap("item_port_tools_asm_mc_1", ports)
     override val actions = setOf(SecurityAuditScanAction)
-    override fun settings(): List<SettingItem> = listOf(PskSecurityAuditSettings())
+    override val defaultConfiguration = PskSecurityAuditConfig()
 }
 
 val SecurityAuditInputPort = WorldModulePort("inputs", WorldModulePortDirection.INPUT)
