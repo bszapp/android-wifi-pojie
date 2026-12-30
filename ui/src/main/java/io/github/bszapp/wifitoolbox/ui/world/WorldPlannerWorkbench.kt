@@ -61,8 +61,8 @@ import kotlin.math.roundToInt
 internal enum class PlannerMenu { More, Blueprint, SaveBlueprint, History, Help }
 
 private fun placementGroups(): Map<String, List<ModuleKind>> {
-    val logistics = listOf(JunctionModule.kind, LogisticsBridgeModule.kind, FilterModule.kind, OneWayValveModule.kind)
-    val network = listOf(ScannerModule.kind, CardManagerModule.kind)
+    val logistics = listOf(JunctionModule.kind, PipeJunctionModule.kind, LogisticsBridgeModule.kind, FilterModule.kind, OneWayValveModule.kind)
+    val network = listOf(ScannerModule.kind, CardManagerModule.kind, HotspotModule.kind)
     val logic = listOf(LogicGeneratorModule.kind, LogicCalculatorModule.kind, ControlValveModule.kind)
     val functions = listOf(ConnectionModule.kind, CaptureModule.kind, SecurityAuditModule.kind)
     return linkedMapOf("物流" to logistics, "网络" to network, "逻辑设备" to logic, "功能设备" to functions)
@@ -125,7 +125,7 @@ internal fun WorldPlannerWorkbench(editor: BeltEditorState, world: WorldSnapshot
     }
     if (browsing) {
         WorldTopologyBrowser(world, editor.selected?.device?.id, editor.selected?.cell?.worldCell(),
-            editor.activeSocket?.port, insets) { browsing = false }
+            editor.activeSocket?.port, insets, editor.pipeHit) { browsing = false }
         return
     }
     val browse = { editor.menu = null; browsing = true }
@@ -133,7 +133,7 @@ internal fun WorldPlannerWorkbench(editor: BeltEditorState, world: WorldSnapshot
     WindowDialog(
         show = confirmRestore,
         title = "恢复默认布局",
-        summary = "当前地图的设备、传送带和协议核心配置将被默认布局替换。恢复后可以撤销。",
+        summary = "当前地图的设备、管线、传送带和协议核心配置将被默认布局替换。恢复后可以撤销。",
         onDismissRequest = { confirmRestore = false },
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
@@ -252,10 +252,16 @@ private fun DeviceBar(editor: BeltEditorState, groups: Set<String>, group: Strin
             }
         }
         val wire: @Composable () -> Unit = {
-            FloatingActionButton(onClick = { if (editor.wiring) editor.resetTools() else editor.startWiring() },
-                modifier = Modifier.size(44.dp).semantics { contentDescription = if (editor.wiring) "结束绘制" else "绘制传送带" },
-                minHeight = 44.dp, minWidth = 44.dp, containerColor = if (editor.wiring) p.accent else p.paper) {
-                if (editor.wiring) PlannerIcon("x", 22.dp, p.paper) else PlannerIcon("drafting-compass", 24.dp, p.accent)
+            FloatingActionButton(onClick = { if (editor.piping) editor.resetTools() else editor.startWiring(true) },
+                modifier = Modifier.size(44.dp).semantics { contentDescription = "绘制管线" },
+                minHeight = 44.dp, minWidth = 44.dp, containerColor = if (editor.piping) p.accent else p.paper) {
+                Caption("管线", size = 12, color = if (editor.piping) p.paper else p.accent, bold = true)
+            }
+            val belts = editor.wiring && !editor.piping
+            FloatingActionButton(onClick = { if (belts) editor.resetTools() else editor.startWiring() },
+                modifier = Modifier.size(44.dp).semantics { contentDescription = if (belts) "结束绘制" else "绘制传送带" },
+                minHeight = 44.dp, minWidth = 44.dp, containerColor = if (belts) p.accent else p.paper) {
+                if (belts) PlannerIcon("x", 22.dp, p.paper) else PlannerIcon("drafting-compass", 24.dp, p.accent)
             }
         }
         val palette: @Composable () -> Unit = {
@@ -301,7 +307,7 @@ private fun BoxScope.PlacementTools(editor: BeltEditorState, busy: Boolean) {
         wire -> if (editor.stroke == null) "点选起点或拖动铺设" else "点选终点或添加拐点"
         0L in editor.selection -> "选中协议核心，无法复制或保存蓝图"
         !editor.hasSelection -> "长按空地框选，轻点增减选择"
-        else -> "已选${editor.selection.size}台，${editor.selectedBelts.size}节"
+        else -> "已选${editor.selection.size}台，${editor.selectedBelts.size + editor.selectedPipes.size}节"
     }
     val position = Modifier.align(Alignment.BottomCenter).padding(horizontal = 10.dp).padding(bottom = 62.dp).panel(p)
     if (!moving && multi) {
@@ -358,7 +364,7 @@ private fun BoxScope.Menu(editor: BeltEditorState, menu: PlannerMenu, busy: Bool
                 item("selection", if (editor.selecting) "结束批量操作" else "批量操作") {
                     if (editor.selecting) editor.resetTools() else editor.toggleMarquee()
                 }
-                if (editor.selectedBelts.isNotEmpty()) item("trash-2", "删除选中整条带", !busy) { editor.removeSelectedBeltComponents() }
+                if (editor.selectedBelts.isNotEmpty() || editor.selectedPipes.isNotEmpty()) item("trash-2", "删除选中整条线路", !busy) { editor.removeSelectedBeltComponents() }
                 item("package-2", "蓝图管理") { editor.menu = PlannerMenu.Blueprint }
                 item("topology", "拓扑结构", click = browse)
                 item("rotate-ccw", "恢复默认布局", !busy, requestRestore)

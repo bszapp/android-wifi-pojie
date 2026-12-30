@@ -25,6 +25,7 @@ internal class NetworkInterfaceModeCommands(
 
     fun restoreManaged() = start(NetworkInterfaceModeTarget.MANAGED, MONITOR_EXIT_COMMAND)
 
+    @Synchronized
     private fun start(target: NetworkInterfaceModeTarget, command: String) {
         val id: Long
         var createdTerminal: Long? = null
@@ -58,7 +59,7 @@ internal class NetworkInterfaceModeCommands(
             val current = operation
             if (current?.id != id || current.terminal != terminal) return
             operation = null
-            state = NetworkInterfaceModeState(NetworkInterfaceModeOperation(target, false, id))
+            state = NetworkInterfaceModeState(NetworkInterfaceModeOperation(target, false, id, code))
         }
         if (code != 0) {
             reportError("执行网卡模式命令", IllegalStateException("网卡模式命令退出码为$code"))

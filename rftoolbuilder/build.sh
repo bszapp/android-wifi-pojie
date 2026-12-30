@@ -65,6 +65,7 @@ for required in \
   "$DIST_DIR/alpine/sqlite-libs-3.51.2-r0.apk" \
   "$DIST_DIR/alpine/tcpdump-4.99.5-r1.apk" \
   "$DIST_DIR/alpine/iw-6.17-r0.apk" \
+  "$DIST_DIR/alpine/hostapd-2.11-r4.apk" \
   "$DIST_DIR/alpine/wpa_supplicant-2.11-r3.apk" \
   "$DIST_DIR/alpine/libmnl-1.0.5-r2.apk" \
   "$DIST_DIR/alpine/ethtool-6.15-r0.apk" \
@@ -115,6 +116,7 @@ for pkg in \
   sqlite-libs-3.51.2-r0.apk \
   tcpdump-4.99.5-r1.apk \
   iw-6.17-r0.apk \
+  hostapd-2.11-r4.apk \
   wpa_supplicant-2.11-r3.apk \
   libmnl-1.0.5-r2.apk \
   ethtool-6.15-r0.apk \

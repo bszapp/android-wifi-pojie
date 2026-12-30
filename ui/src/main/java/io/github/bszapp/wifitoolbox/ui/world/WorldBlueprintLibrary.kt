@@ -104,7 +104,7 @@ internal fun WorldBlueprintLibrary(editor: BeltEditorState, insets: PaddingValue
                         editor.menu = PlannerMenu.Blueprint
                     }
                 }
-                creating -> Caption("请选择协议核心以外的设备或传送带")
+                creating -> Caption("请选择协议核心以外的设备、管线或传送带")
                 else -> LazyColumn(Modifier.fillMaxWidth().weight(1f), state = scroll, contentPadding = PaddingValues(vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (editor.canDuplicate) item {
@@ -117,7 +117,7 @@ internal fun WorldBlueprintLibrary(editor: BeltEditorState, insets: PaddingValue
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             PlannerIcon("package-2", 38.dp, p.accent)
                             Caption("还没有蓝图", bold = true, size = 17)
-                            Caption("在地图上选中设备或传送带，点击保存蓝图。", size = 13,
+                            Caption("在地图上选中设备、管线或传送带，点击保存蓝图。", size = 13,
                                 lines = 3, color = p.muted, center = true)
                             if (!editor.canDuplicate) TextButton(text = "去批量选择", onClick = {
                                 editor.menu = null
@@ -233,8 +233,8 @@ private fun BlueprintShare(settings: WorldBlueprintsSetting, entry: WorldBluepri
                 message = when {
                     publish && code != null -> "生成失败，原分享码仍保留"
                     code != null -> "未能删除旧分享，已保留原分享码"
-                    error.message?.startsWith("上传失败") == true || error.message?.startsWith("蓝图过大") == true ->
-                        error.message.orEmpty()
+                    error.message?.startsWith("上传失败") == true || error.message?.startsWith("蓝图过大") == true ||
+                        error.message?.startsWith("站点未返回") == true -> error.message.orEmpty()
                     else -> "无法生成分享码，请检查网络后重试"
                 }
             }
@@ -267,7 +267,7 @@ private fun BlueprintShare(settings: WorldBlueprintsSetting, entry: WorldBluepri
                         colors = ButtonDefaults.textButtonColorsPrimary(), onClick = { change(true) })
                 }
             } else {
-                Caption("生成分享码会将蓝图名称、说明、布局和设备配置公开上传至paste.rs。持码人可以读取或删除该分享。",
+                Caption("生成分享码会将蓝图名称、说明、布局和设备配置公开上传，分享永久有效。持码人可读取该分享，只有本机保存的删除令牌可撤销。",
                     size = 13, color = p.muted, lines = 5)
                 TextButton(text = "生成分享码", modifier = Modifier.fillMaxWidth(), enabled = !sending,
                     colors = ButtonDefaults.textButtonColorsPrimary(), onClick = { change(true) })
@@ -320,7 +320,7 @@ private fun BlueprintForm(layout: WorldLayout, existing: WorldBlueprint?, cancel
     }
 }
 
-private fun WorldLayout.summary() = "${modules.size}台设备，${belts.size}节传送带"
+private fun WorldLayout.summary() = "${modules.size}台设备，${belts.size}节传送带，${pipes.size}节管线"
 
 @Composable
 private fun BlueprintPreview(layout: WorldLayout, modifier: Modifier) {
@@ -343,6 +343,7 @@ private fun BlueprintPreview(layout: WorldLayout, modifier: Modifier) {
             drawMapDevice(device, origin + device.center.point * cell, cell, 0, p, signals, measurer,
                 name = null, caption = null, status = null, icons = true, hints = false)
         }
+        for ((tile, type) in draft.pipes) drawNetworkPipe(origin + tile.point * cell, cell, type, Signal.Idle, p)
     }
 }
 
@@ -351,13 +352,14 @@ private fun WorldLayout.blueprintDraft() = BeltDraft(
         BeltDevice(i.toLong() + 1, m.kind, BeltCell(m.x, m.y), m.turns, m.configuration, m.name)
     },
     belts = belts.associate { it.cell.beltCell() to it.type },
+    pipes = pipes.associate { it.cell.beltCell() to it.type },
 )
 
 private fun BeltDraft.blueprintBounds(): Pair<BeltCell, BeltCell> {
     val points = devices.flatMap { device ->
         val radius = BeltCell(device.radiusX, device.radiusY)
         listOf(device.center - radius, device.center + radius)
-    } + belts.keys
+    } + belts.keys + pipes.keys
     return BeltCell(points.minOf { it.x }, points.minOf { it.y }) to BeltCell(points.maxOf { it.x }, points.maxOf { it.y })
 }
 

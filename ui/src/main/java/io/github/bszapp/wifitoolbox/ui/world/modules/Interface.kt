@@ -78,6 +78,8 @@ interface WorldModuleUi {
 }
 
 val worldModuleUis: Map<ModuleKind, WorldModuleUi> = mapOf(
+    io.github.bszapp.wifitoolbox.contract.world.modules.PipeJunctionModule.kind to JunctionModuleUi,
+    io.github.bszapp.wifitoolbox.contract.world.modules.HotspotModule.kind to HotspotModuleUi,
     CardManagerKind to CardManagerModuleUi,
     ScannerKind to ScannerModuleUi,
     ConnectionKind to ConnectionModuleUi,

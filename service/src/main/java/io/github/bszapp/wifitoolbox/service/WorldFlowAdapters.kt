@@ -38,6 +38,7 @@ internal val WorldFlow.protocolType: FlowType
         is ManagedFlow -> FlowType.MANAGED
         is MonitorFlow -> FlowType.MONITOR
         is ScanFlow -> FlowType.SCAN
+        is NetworkFlow -> FlowType.NETWORK
         LogicFlow -> FlowType.LOGIC
     }
 

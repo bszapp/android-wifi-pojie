@@ -9,12 +9,17 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModuleContract
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePort
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
 import io.github.bszapp.wifitoolbox.contract.world.modules.standardNetworkModuleMap
+import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModuleMapSocket
+import io.github.bszapp.wifitoolbox.contract.world.WorldBeltEdge
 
 object CardManagerModule : WorldModuleContract {
     override val kind = CardManagerKind
     override val recipes = listOf(CardManagerManagedRecipe, CardManagerMonitorRecipe)
-    override val ports = listOf(CardManagerInputPort, CardManagerOutputPort)
-    override val map = standardNetworkModuleMap("item_port_dismantler_1", ports)
+    override val ports = listOf(CardManagerInputPort, CardManagerOutputPort,
+        WorldModulePort("lan", WorldModulePortDirection.OUTPUT, pipe = true))
+    override val map = standardNetworkModuleMap("item_port_dismantler_1", ports.take(2)).let {
+        it.copy(ports = it.ports + ("lan" to listOf(WorldModuleMapSocket(1, 0, WorldBeltEdge.EAST, label = "IP"))))
+    }
     override val actions = emptySet<WorldAction>()
 }
 
@@ -25,10 +30,10 @@ val CardManagerKind = ModuleKind("cardManager", "网卡管理器")
 val CardManagerManagedRecipe = WorldRecipe(
     "cardManager.managed", CardManagerKind,
     requirements = listOf(WorldFlowRequirement(FlowType.INTERFACE)),
-    outputs = listOf(FlowType.MANAGED), interfaceMode = 2,
+    outputs = listOf(FlowType.MANAGED, FlowType.NETWORK), outputPorts = listOf("network", "lan"), interfaceMode = 2,
 )
 val CardManagerMonitorRecipe = WorldRecipe(
     "cardManager.monitor", CardManagerKind,
     requirements = listOf(WorldFlowRequirement(FlowType.INTERFACE)),
-    outputs = listOf(FlowType.MONITOR), interfaceMode = 6,
+    outputs = listOf(FlowType.MONITOR), outputPorts = listOf("network"), interfaceMode = 6,
 )

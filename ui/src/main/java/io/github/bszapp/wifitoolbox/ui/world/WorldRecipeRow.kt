@@ -78,7 +78,7 @@ internal fun WorldRecipeRow(recipe: WorldRecipe, active: Boolean = false) {
                     }
                     RecipeSlot(output, Modifier.weight(1f), emptyLabel = "无输出",
                         port = recipe.outputPorts.getOrNull(index)?.uppercase(),
-                        mode = if (recipe.outputPorts.isNotEmpty()) "真值表" else null)
+                        mode = if (output == FlowType.LOGIC && recipe.outputPorts.isNotEmpty()) "真值表" else null)
                 }
             }
         }
@@ -101,6 +101,7 @@ private fun RecipeSlot(type: FlowType?, modifier: Modifier, emptyLabel: String, 
         FlowType.MONITOR -> Icons.Rounded.SettingsInputAntenna
         FlowType.SCAN -> Icons.Rounded.Radar
         FlowType.LOGIC -> Icons.Rounded.DeviceHub
+        FlowType.NETWORK -> Icons.Rounded.DeviceHub
         null -> Icons.Rounded.Remove
     }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {

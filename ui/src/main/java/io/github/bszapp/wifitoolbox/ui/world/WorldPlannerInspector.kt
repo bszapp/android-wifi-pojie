@@ -69,7 +69,7 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
                 Row(Modifier.fillMaxWidth().clickable { editor.chooseCandidate(choice) }.padding(7.dp),
                     horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
                     PlannerGlyph(choice.device?.kind, belt = choice.cell != null)
-                    Caption(choice.device?.label ?: "传送带")
+                    Caption(choice.device?.label ?: if (choice.pipe) "管线" else "传送带")
                 }
             }
         }
@@ -93,7 +93,7 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
                 PlannerGlyph(device?.kind, belt = cell != null, side = 23.dp)
                 Spacer(Modifier.width(7.dp))
                 val title = when {
-                    cell != null -> "传送带"
+                    cell != null -> if (editor.pipeHit) "管线" else "传送带"
                     index != null -> "选择出口P${index + 1}来源"
                     socket != null -> "${device?.label}出口${socket.label ?: (socket.port.index + 1)}"
                     else -> device?.label.orEmpty()
@@ -109,13 +109,15 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
             }
             when {
                 cell != null -> {
-                    val flows = world.beltFlows.firstOrNull { it.cell.x == cell.x && it.cell.y == cell.y }?.flows.orEmpty()
+                    val lineName = if (editor.pipeHit) "管线" else "传送带"
+                    val flows = if (editor.pipeHit) world.connections.firstOrNull { cell.worldCell() in it.pipes }?.flows.orEmpty()
+                        else world.beltFlows.firstOrNull { it.cell.x == cell.x && it.cell.y == cell.y }?.flows.orEmpty()
                     FlowContents(flows)
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        ToolIcon("move", "移动本块传送带", !busy, size = 34.dp) { editor.moveSelection() }
-                        Action("删除本块传送带", Modifier.weight(1f), p.error, !busy) { editor.removeSelectedBelt() }
-                        Action("删除整条传送带", Modifier.weight(1f), p.error, !busy) { editor.removeSelectedBeltComponent() }
+                        ToolIcon("move", "移动本块$lineName", !busy, size = 34.dp) { editor.moveSelection() }
+                        Action("删除本块$lineName", Modifier.weight(1f), p.error, !busy) { editor.removeSelectedBelt() }
+                        Action("删除整条$lineName", Modifier.weight(1f), p.error, !busy) { editor.removeSelectedBeltComponent() }
                     }
                     CopyActions(editor, busy)
                 }
@@ -177,6 +179,28 @@ private fun BlueprintProperties(device: BeltDevice) {
     Caption("朝向${device.turns * 90}度", size = 12, color = p.muted)
     fun Set<FlowType>.labels() = joinToString("，") { it.label }.ifEmpty { "未选择类型" }
     when (val config = device.configuration) {
+        is HotspotConfig -> {
+            Caption(if (config.fixed) "上游固定IP" else "上游自动分配", bold = true)
+            if (config.fixed) {
+                if (config.requestedV4.isNotEmpty()) Caption(config.requestedV4)
+                if (config.requestedV6.isNotEmpty()) Caption(config.requestedV6, lines = 2)
+            }
+            for ((i, range) in config.outputs.withIndex()) {
+                Caption("输出L${i+1}" + if (range.enabled) "" else "已关闭", bold = true)
+                if (range.enabled) {
+                    Caption(range.ipv4)
+                    Caption(range.ipv6, lines = 2)
+                }
+            }
+            for (ap in config.accessPoints) {
+                Caption(ap.input + "，" + ap.ssid + if (ap.segment.enabled) "" else "已关闭", bold = true)
+                Caption("${ap.band.title}，信道${ap.channel}，${ap.auth.title}", lines = 2)
+                Caption(ap.segment.ipv4)
+                Caption(ap.segment.ipv6, lines = 2)
+            }
+            for (rule in config.forwards)
+                Caption("${rule.protocol}${rule.external}转发至${rule.destination}，端口${rule.internalPort}", lines = 3)
+        }
         is WorldConfiguration.Filter -> Caption("允许通过，" + config.types.labels(), lines = 4)
         is WorldConfiguration.Valve -> Caption(config.limit?.let { "需求限额$it" } ?: "不限需求")
         is LogicGeneratorConfiguration -> {

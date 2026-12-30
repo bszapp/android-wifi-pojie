@@ -51,7 +51,7 @@ private val MONITOR_COMMAND_PRESETS = listOf(
     MonitorCommandPreset(
         id = "general",
         title = "一般命令",
-        testedDevices = emptyList(),
+        testedDevices = listOf(MonitorTestedDevice("pearl", "Redmi Note 12T Pro")),
         processorPattern = Regex("dimensity\\s*8200|\\bmt6896", RegexOption.IGNORE_CASE),
         command = """svc wifi disable
 setprop ctl.restart wificond
@@ -102,7 +102,7 @@ ifconfig wlan0 up
     MonitorCommandPreset(
         id = "mediatek2",
         title = "天玑2",
-        testedDevices = listOf(MonitorTestedDevice("pearl", "Redmi Note 12T Pro")),
+        testedDevices = emptyList(),
         processorPattern = Regex("mediatek|dimensity|\\bmt\\d+", RegexOption.IGNORE_CASE),
         command = """set -e
 svc wifi disable
@@ -287,7 +287,8 @@ internal fun MonitorModeSheet(show: Boolean, onDismiss: () -> Unit, onExecute: (
                                 val optionTested = option.testedDevice(device)
                                 RadioButtonPreference(
                                     title = option.title,
-                                    summary = "已测试：${option.testedDevices.joinToString("、") { it.modelName }}",
+                                    summary = if (option.testedDevices.isEmpty()) "暂无已验证设备"
+                                    else "已测试：${option.testedDevices.joinToString("、") { it.modelName }}",
                                     selected = selectedId == option.id,
                                     onClick = {
                                         selectedId = option.id

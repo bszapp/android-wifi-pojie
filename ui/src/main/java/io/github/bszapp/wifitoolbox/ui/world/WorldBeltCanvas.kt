@@ -348,8 +348,8 @@ private fun previewShift(start: Float, end: Float, center: Float, span: Float): 
 private fun BeltEditorState.startSocket(point: Offset): BeltSocket? {
     val cell = point.beltCell()
     val device = deviceAt(cell)
-    if (device != null) return device.nearestSocket(cell)
-    return sockets.values.firstOrNull { it.outside == cell }
+    if (device != null) return device.nearestSocket(cell)?.takeIf { it.pipe == piping }
+    return sockets.values.firstOrNull { it.pipe == piping && it.outside == cell }
 }
 
 private fun BeltEditorState.exitDevice(source: BeltSocket, start: Offset, point: Offset): Boolean {
@@ -357,6 +357,7 @@ private fun BeltEditorState.exitDevice(source: BeltSocket, start: Offset, point:
     val cell = point.beltCell()
     if (device.contains(cell)) return false
     val outlet = if (start.beltCell() == source.outside) source else device.nearestSocket(cell) ?: return false
+    if (outlet.pipe != piping) return false
     startWire(outlet)
     return true
 }
@@ -366,6 +367,7 @@ private fun BeltEditorState.finishTap(point: Offset, mouse: Boolean, ctrl: Boole
         val cell = point.beltCell()
         val device = deviceAt(cell)
         select(when {
+            cell in draft.pipes -> BeltHit(cell = cell, pipe = true)
             device != null -> BeltHit(device = device)
             cell in draft.belts -> BeltHit(cell = cell)
             else -> null
@@ -455,7 +457,7 @@ private suspend fun AwaitPointerEventScope.trackBeltGesture(
                     drag = if (center == null) BeltDrag.Ignore else BeltDrag.Device
                     if (center != null && !mouse) anchor = start.beltCell() - center
                 } else if (editor.selecting) {
-                    if (editor.deviceAt(startCell) == null && startCell !in editor.draft.belts) {
+                    if (editor.deviceAt(startCell) == null && startCell !in editor.draft.belts && startCell !in editor.draft.pipes) {
                         editor.marquee = startCell.point to startCell.point
                         drag = BeltDrag.Marquee
                     } else {

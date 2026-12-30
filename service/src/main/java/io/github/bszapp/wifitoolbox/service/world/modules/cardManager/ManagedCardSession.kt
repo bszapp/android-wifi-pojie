@@ -372,7 +372,7 @@ internal class ManagedCardSession(
             WorldLinkInfo(
                 it.optString("ssid"), it.optString("bssid").takeIf(String::isNotBlank),
                 it.optString("mac").takeIf(String::isNotBlank), "COMPLETED", null,
-                it.optString("ip").takeIf(String::isNotBlank),
+                it.optionalNonBlankString("ip"),
             )
         }
         return ManagedState(
@@ -380,6 +380,11 @@ internal class ManagedCardSession(
             scanning = value.optBoolean("scanning"),
             scanResults = networks,
             link = link,
+            network = connection?.optionalNonBlankString("ip")?.let { ip ->
+                io.github.bszapp.wifitoolbox.service.world.flow.managed.ManagedNetwork(ip,
+                    connection.getInt("prefix"), connection.optString("gateway"), connection.optBoolean("owned"),
+                    connection.optString("dns").split(" ").filter { it.isNotBlank() })
+            },
             supportsWps = true,
             supportsLocalMac = true,
         )

@@ -8,6 +8,7 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.Netw
 import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.CreateInterfaceAction
 import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.DeleteInterfaceAction
 import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.InterfaceModeAction
+import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.InterfacePowerAction
 import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceEnterMonitorCommand
 import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceInterruptMode
 import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceReadModeState
@@ -30,30 +31,43 @@ internal object NetworkInterfaceServiceModule : WorldServiceModuleFactory {
     override fun create(host: WorldModuleHost): WorldServiceModule = Instance(host)
 }
 
-private class Instance(private val host: WorldModuleHost) : WorldServiceModule {
+internal interface InterfaceSource : WorldServiceModule {
+    fun hardwareChanged(index: Int?)
+}
+
+private class Instance(private val host: WorldModuleHost) : InterfaceSource {
     override val contract = NetworkInterfaceModule
     private val interfaces = WorldInterfaces(host.terminalManager())
     private val modeCommands = NetworkInterfaceModeCommands(host.terminalManager(), host::report)
     private val output = InterfaceFlow(host.moduleName)
-    private val publication: WorldPublishedFlow = host.flows.publish(
-        NetworkInterfaceOutputPort.id,
-        FlowType.INTERFACE,
-        host.moduleName,
-    )
+    @Volatile private var publication: WorldPublishedFlow? = null
+    private var activeIndex: Int? = null
 
-    override fun refresh() = publication.supplyAll(output)
+    override fun hardwareChanged(index: Int?) {
+        if (index == activeIndex) return
+        activeIndex = index
+        publication?.close()
+        publication = index?.let {
+            host.flows.publish(NetworkInterfaceOutputPort.id, FlowType.INTERFACE, host.moduleName)
+        }
+    }
 
-    override fun routingState() = WorldModuleRoutingState(
-        available = true,
-        outputName = host.moduleName,
-        status = if (publication.demands.value.isEmpty()) ModuleStatus.BLOCKED else ModuleStatus.WORKING,
-        recipe = NetworkInterfaceRadioRecipe,
-    )
+    override fun refresh() { publication?.supplyAll(output) }
+
+    override fun routingState(): WorldModuleRoutingState {
+        val flow = publication ?: return WorldModuleRoutingState(available = false, status = ModuleStatus.IDLE)
+        return WorldModuleRoutingState(
+            outputName = host.moduleName,
+            status = if (flow.demands.value.isEmpty()) ModuleStatus.BLOCKED else ModuleStatus.WORKING,
+            recipe = NetworkInterfaceRadioRecipe,
+        )
+    }
 
     override fun actionLabel(action: WorldAction): String? = when (action) {
         CreateInterfaceAction -> "请求创建网卡接口"
         DeleteInterfaceAction -> "请求删除网卡接口"
         InterfaceModeAction -> "请求更改网卡模式"
+        InterfacePowerAction -> "请求开关网卡接口"
         else -> null
     }
 
@@ -98,7 +112,7 @@ private class Instance(private val host: WorldModuleHost) : WorldServiceModule {
     }
 
     override fun close() {
-        publication.close()
+        publication?.close()
         modeCommands.close()
     }
 }

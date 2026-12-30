@@ -4,6 +4,11 @@ import android.os.ParcelFileDescriptor
 import android.os.Parcelable
 import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.world.*
+import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
+import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.INTERFACE_EDITOR_ID
+import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.PhysicalInterface
+import io.github.bszapp.wifitoolbox.service.world.modules.networkInterface.InterfaceSource
+import io.github.bszapp.wifitoolbox.service.world.modules.networkInterface.PhysicalInterfaceEditor
 import io.github.bszapp.wifitoolbox.service.world.modules.ControlValve
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldModuleHost
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModule
@@ -29,7 +34,8 @@ internal class WorldRuntime(
     private var started = false
     private var closing = false
     private var containerAvailable: Boolean? = null
-    private var interfaces = emptyList<String>()
+    private var interfaces = emptyMap<String, Int>()
+    private val interfaceEditor = PhysicalInterfaceEditor(terminals, reportError, ::interfacesChanged)
     private var connectionFlows = emptyList<WorldPotentialView>()
     private val router = WorldRouter()
     private val moduleFactories = worldServiceModuleFactories.associateBy { it.contract.kind }
@@ -57,6 +63,7 @@ internal class WorldRuntime(
             val available = containerAvailable
             dispatch {
                 service.start()
+                (service as? InterfaceSource)?.hardwareChanged(synchronized(lock) { interfaces[moduleName] })
                 available?.let(service::setContainerAvailable)
             }
         }
@@ -126,7 +133,10 @@ internal class WorldRuntime(
         .mapNotNull { it.service.activitySummary() }.takeIf { it.isNotEmpty() }?.joinToString("，")
 
     fun request(module: Long, request: Parcelable, attachment: ParcelFileDescriptor?): ParcelFileDescriptor =
-        requireNotNull(module(module).service.request(request, attachment)) { "当前模块不支持此请求" }
+        if (module == INTERFACE_EDITOR_ID) {
+            require(attachment == null) { "网卡编辑请求不接受附件" }
+            PagedDataTransport.encode(interfaceEditor.request(request))
+        } else requireNotNull(module(module).service.request(request, attachment)) { "当前模块不支持此请求" }
 
     fun setContainerAvailable(available: Boolean) = enqueue {
         containerAvailable = available
@@ -168,10 +178,20 @@ internal class WorldRuntime(
     }
 
     private fun readInterfaces() {
-        val observed = runCatching { WirelessInterfaceNetlink.worldInterfaces().keys.sorted() }.getOrNull() ?: return
+        runCatching { interfaceEditor.discover() }
+    }
+
+    private fun interfacesChanged(links: List<PhysicalInterface>) {
+        val observed = links.associate { it.name to it.index }
         val changed = synchronized(lock) {
-            if (interfaces == observed) false else {
+            if (closing || interfaces == observed) false else {
+                val previous = interfaces
                 interfaces = observed
+                for (host in modules.values) {
+                    val source = host.service as? InterfaceSource ?: continue
+                    val index = observed[host.moduleName]
+                    if (index != previous[host.moduleName]) host.dispatch { source.hardwareChanged(index) }
+                }
                 true
             }
         }
@@ -184,10 +204,11 @@ internal class WorldRuntime(
             host.moduleId to runCatching { host.service.routingState() }.getOrNull()
         }
         return synchronized(lock) {
-            router.snapshot(interfaces, flowRuntime.connectionFlows()) { item ->
+            router.snapshot(interfaces.keys.toList(), flowRuntime.connectionFlows()) { item ->
                 val view = displays[item.id]
                 if (view == null) item else {
-                    item.copy(status = view.status, recipe = view.recipe, error = view.error)
+                    item.copy(status = view.status, recipe = view.recipe, error = view.error,
+                        interfaceInputs = view.interfaceInputs)
                 }
             }
         }
@@ -281,6 +302,7 @@ internal class WorldRuntime(
                 flowRuntime.close()
             }.also { commands.shutdown() }
         }
+        interfaceEditor.close()
         await(pending)
     }
 }

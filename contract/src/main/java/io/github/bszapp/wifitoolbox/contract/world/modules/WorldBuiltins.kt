@@ -31,6 +31,11 @@ object JunctionModule : BuiltinContract("junction", "分汇流器") {
     )
 }
 
+object PipeJunctionModule : BuiltinContract("pipeJunction", "管道分汇流器") {
+    override val ports = junctionPorts.map { it.copy(pipe = true) }
+    override val map = JunctionModule.map.copy(sprite = "pipeJunction")
+}
+
 object LogisticsBridgeModule : BuiltinContract("logisticsBridge", "物流桥") {
     override val ports = junctionPorts
     override val map = JunctionModule.map.copy(

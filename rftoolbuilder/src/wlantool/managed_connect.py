@@ -275,7 +275,8 @@ if event in ('bound', 'renew', 'nak', 'leasefail'):
         server = socket.inet_aton(server_text)
         report('dhcpLease', ip=lease['ip'], prefix=prefix, server=server_text,
                leaseSeconds=lease.get('lease'))
-        return ip, prefix, {1: subnet, 54: server}
+        return ip, prefix, {1: subnet, 54: server, 3: (lease.get('router') or '').split(' ')[0],
+                            6: lease.get('dns') or ''}
     except BaseException:
         if process.poll() is None:
             process.terminate()
@@ -624,6 +625,7 @@ def run(args, supplicant=None):
         supplicant = ManagedSupplicant(args.interface)
     success = restore_mac = False
     added_address = None
+    lease = None
     cleanup_failed = False
     own = None
     connected_bssid = None
@@ -817,8 +819,10 @@ def run(args, supplicant=None):
             retained_connection = dict(
                 interface=args.interface, ssid=args.ssid, bssid=connected_bssid,
                 mac=own.hex(':') if own else None,
-                ip=socket.inet_ntoa(added_address[0]) if added_address else None,
-                prefix=added_address[1] if added_address else None, addedAddress=added_address,
+                ip=socket.inet_ntoa(lease[0]) if lease else None,
+                prefix=lease[1] if lease else None, addedAddress=added_address,
+                gateway=lease[2][3] if lease else '', owned=bool(added_address),
+                dns=lease[2][6] if lease else '',
                 originalFlags=original_flags, originalMac=original_mac, changedMac=restore_mac,
                 supplicant=supplicant,
             )
@@ -1883,7 +1887,9 @@ def _scan_request(interface, trigger):
         networks = [parsed for payload in nl.read_results() if (parsed := scan.parse_bss(payload)) is not None]
     _remember_scan_results(interface, networks)
     current = retained_connection if retained_connection and retained_connection.get('interface') == interface else None
-    connection = ({key: current.get(key) for key in ('interface', 'ssid', 'bssid', 'mac', 'ip', 'prefix')}
+    if current and current['supplicant'].status().get('wpa_state') != 'COMPLETED':
+        current = None
+    connection = ({key: current.get(key) for key in ('interface', 'ssid', 'bssid', 'mac', 'ip', 'prefix', 'gateway', 'owned', 'dns')}
                   if current else None)
     return dict(networks=networks, scanning=False, connection=connection)
 
@@ -1916,7 +1922,8 @@ def _disconnect_request(interface, supplicant=None, terminate_supplicant=False):
                 errors.append('disconnect interface: %r' % error)
         if current and current.get('addedAddress'):
             try:
-                route_address(nl.ifindex, *current['addedAddress'], False)
+                if current['addedAddress'] in read_addresses(nl.ifindex):
+                    route_address(nl.ifindex, *current['addedAddress'], False)
             except BaseException as error:
                 errors.append('remove IPv4 address: %r' % error)
     if current and current.get('changedMac') and current.get('originalMac') is not None:
@@ -1941,6 +1948,9 @@ def _disconnect_request(interface, supplicant=None, terminate_supplicant=False):
 
 def persistent_fifo_main(command_pipe, event_pipe, interface='wlan0'):
     global fifo_log_sink, overall_deadline, handshake_deadline
+    import fcntl
+    device_lock = open('/tmp/wlantool-if-%d.lock' % socket.if_nametoindex(interface), 'a')
+    fcntl.flock(device_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     requests = queue.Queue()
     session_state = dict(lock=threading.Lock(), active=threading.Event(), closing=threading.Event(),
                          activeRequestId=None, cancelled=set(), pending=set(), wpsCompanion=None)

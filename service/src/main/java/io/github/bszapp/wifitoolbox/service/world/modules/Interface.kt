@@ -31,6 +31,7 @@ internal data class WorldModuleRoutingState(
     val error: String? = null,
     val status: ModuleStatus = ModuleStatus.IDLE,
     val recipe: WorldRecipe? = null,
+    val interfaceInputs: List<String> = emptyList(),
 )
 
 /** 模块只能通过此宿主取得自身身份、标准流接口及平台能力。 */
@@ -86,6 +87,7 @@ internal val worldServiceModuleFactories: List<WorldServiceModuleFactory> = list
     AndroidNetworkServiceModule,
     NetworkInterfaceServiceModule,
     CardManagerServiceModule,
+    HotspotServiceModule,
     ScannerServiceModule,
     ConnectionServiceModule,
     SecurityAuditServiceModule,

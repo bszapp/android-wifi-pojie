@@ -18,6 +18,7 @@ data class WorldLayout(
     val belts: List<WorldBelt>,
     val core: WorldCorePlacement? = null,
     val sources: Map<Int, Int> = emptyMap(),
+    val pipes: List<WorldBelt> = emptyList(),
 ) {
     init {
         require(sources.all { (slot, index) -> slot in 0..5 && index in modules.indices })
@@ -27,6 +28,7 @@ data class WorldLayout(
         mode = WorldEditMode.RESTORE,
         addModules = modules,
         addBelts = belts,
+        addPipes = pipes,
         corePlacement = core,
         coreSources = sources.map { (slot, index) ->
             WorldCoreSourceChange(slot, WorldModuleReference.Added(index))
@@ -34,7 +36,7 @@ data class WorldLayout(
     )
 
     val portable get() = core == null && sources.isEmpty() && modules.none { it.coreOwned || it.kind.external } &&
-        (modules.isNotEmpty() || belts.isNotEmpty())
+        (modules.isNotEmpty() || belts.isNotEmpty() || pipes.isNotEmpty())
 
     companion object {
         fun defaultLayout(): WorldLayout = JSONObject(DEFAULT_WORLD_LAYOUT).layout()
@@ -46,7 +48,7 @@ data class WorldLayout(
                     WorldModuleAddition(m.kind, m.x, m.y, m.turns, m.name, m.configuration, m.coreOwned)
                 },
                 world.belts, world.corePlacement,
-                world.coreSources.associate { it.slot to indices.getValue(it.moduleId) },
+                world.coreSources.associate { it.slot to indices.getValue(it.moduleId) }, world.pipes,
             )
         }
     }
@@ -57,10 +59,11 @@ data class WorldBlueprint(
     val description: String,
     val layout: WorldLayout,
     val shareCode: String? = null,
+    val shareToken: String? = null,
 ) {
     init { require(name.isNotBlank() && layout.portable) }
 
-    // 只有本机设置保留分享码。导入的副本不能管理原作者的分享。
+    // 只有本机设置保留分享码和删除令牌。导入的副本不能管理原作者的分享。
     internal fun document(): JSONObject = JSONObject().put("isBlueprint", true)
         .put("name", name).put("description", description).put("layout", layout.json())
 
@@ -108,6 +111,8 @@ private fun WorldLayout.validatePlacement() {
         val ry = if (swap) w else h
         for (dx in -rx..rx) for (dy in -ry..ry) occupy(m.x + dx, m.y + dy)
     }
+    require(pipes.all { it.cell.x in -8388607..8388607 && it.cell.y in -8388607..8388607 })
+    validatePipeSpace(modules, belts.map { it.cell }, pipes.map { it.cell }, core)
     for (belt in belts) occupy(belt.cell.x, belt.cell.y)
 }
 
@@ -160,7 +165,7 @@ class WorldLayoutSetting : ValueSetting<WorldLayout?>("worldLayout", null) {
 
 class WorldBlueprintsSetting : ValueSetting<List<WorldBlueprint>>("worldBlueprints", emptyList()) {
     override fun toJsonValue() = JSONArray().apply {
-        for (item in current) put(item.document().put("shareCode", item.shareCode))
+        for (item in current) put(item.document().put("shareCode", item.shareCode).put("shareToken", item.shareToken))
     }
 
     override fun loadFromJsonValue(value: Any?) {
@@ -169,7 +174,7 @@ class WorldBlueprintsSetting : ValueSetting<List<WorldBlueprint>>("worldBlueprin
             runCatching {
                 val item = checkNotNull(array).getJSONObject(index)
                 WorldBlueprint(item.getString("name"), item.optString("description"), item.getJSONObject("layout").layout(),
-                    item.opt("shareCode") as? String)
+                    item.opt("shareCode") as? String, item.opt("shareToken") as? String)
             }.getOrNull()
         }.filterNotNull())
     }
@@ -190,6 +195,9 @@ private fun WorldLayout.json() = JSONObject().apply {
     put("belts", JSONArray().apply {
         for (belt in belts) put(JSONArray().put(belt.cell.x).put(belt.cell.y).put(belt.type.connections))
     })
+    put("pipes", JSONArray().apply {
+        for (pipe in pipes) put(JSONArray().put(pipe.cell.x).put(pipe.cell.y).put(pipe.type.connections))
+    })
     core?.let {
         put("core", JSONObject().put("x", it.x).put("y", it.y).put("turns", it.turns)
             .put("sources", JSONArray().apply { repeat(6) { slot -> put(sources[slot] ?: JSONObject.NULL) } }))
@@ -200,6 +208,7 @@ private fun JSONObject.layout(): WorldLayout {
     val kinds = worldModuleKinds.associateBy { it.id }
     val modules = getJSONArray("modules")
     val belts = getJSONArray("belts")
+    val pipes = optJSONArray("pipes") ?: JSONArray()
     val core = optJSONObject("core")
     val sources = core?.getJSONArray("sources")
     return WorldLayout(
@@ -218,10 +227,28 @@ private fun JSONObject.layout(): WorldLayout {
         buildMap {
             if (sources != null) for (slot in 0..5) if (!sources.isNull(slot)) put(slot, sources.getInt(slot))
         },
+        List(pipes.length()) { i ->
+            val cell = pipes.getJSONArray(i)
+            WorldBelt(WorldCell(cell.getInt(0), cell.getInt(1)), WorldBeltType(cell.getInt(2)))
+        },
     )
 }
 
+private fun NetworkSegment.json() = JSONObject().put("ipv4", ipv4).put("ipv6", ipv6).put("enabled", enabled)
+private fun JSONObject.segment() = NetworkSegment(getString("ipv4"), getString("ipv6"), getBoolean("enabled"))
+
 private fun WorldConfiguration.json(): JSONObject = when (this) {
+    is HotspotConfig -> JSONObject().put("outputs", JSONArray().apply { outputs.forEach { put(it.json()) } })
+        .put("accessPoints", JSONArray().apply {
+            for (ap in accessPoints) put(JSONObject().put("input", ap.input).put("segment", ap.segment.json())
+                .put("ssid", ap.ssid).put("passphrase", ap.passphrase).put("channel", ap.channel)
+                .put("band", ap.band.name).put("auth", ap.auth.name))
+        })
+        .put("fixed", fixed).put("requestedV4", requestedV4).put("requestedV6", requestedV6)
+        .put("forwards", JSONArray().apply {
+            for (rule in forwards) put(JSONObject().put("protocol", rule.protocol).put("external", rule.external)
+                .put("destination", rule.destination).put("internal", rule.internalPort))
+        })
     is WorldConfiguration.Filter -> JSONObject().put("types", JSONArray(types.map { it.name }))
     is WorldConfiguration.Valve -> JSONObject().put("limit", limit ?: JSONObject.NULL)
     is LogicGeneratorConfiguration -> JSONObject().put("types", JSONArray(types.map { it.name })).put("match", match.name)
@@ -236,6 +263,18 @@ private fun JSONObject.configuration(default: WorldConfiguration?): WorldConfigu
         List(values.length()) { FlowType.valueOf(values.getString(it)) }.toSet()
     }
     return when (default) {
+        is HotspotConfig -> HotspotConfig(List(3) { getJSONArray("outputs").getJSONObject(it).segment() },
+            getJSONArray("accessPoints").let { aps -> List(aps.length()) { i ->
+                val ap = aps.getJSONObject(i)
+                WirelessAccessPoint(ap.getString("input"), ap.getJSONObject("segment").segment(),
+                    ap.getString("ssid"), ap.getString("passphrase"), HotspotBand.valueOf(ap.getString("band")),
+                    ap.getInt("channel"), HotspotAuth.valueOf(ap.getString("auth")))
+            } },
+            getBoolean("fixed"), getString("requestedV4"), getString("requestedV6"),
+            getJSONArray("forwards").let { rules -> List(rules.length()) { i ->
+                val rule = rules.getJSONObject(i)
+                PortForward(rule.getString("protocol"), rule.getInt("external"), rule.getString("destination"), rule.getInt("internal"))
+            } })
         is WorldConfiguration.Filter -> WorldConfiguration.Filter(types())
         is WorldConfiguration.Valve -> WorldConfiguration.Valve(if (isNull("limit")) null else getInt("limit"))
         is LogicGeneratorConfiguration -> LogicGeneratorConfiguration(types(), LogicMatch.valueOf(getString("match")))

@@ -32,6 +32,7 @@ internal fun WorldPublishedFlow.supplyAll(value: WorldFlow) {
 internal interface WorldModuleFlows {
     fun inputs(portId: String): List<WorldInputSource>
     fun interfaceFlow(portId: String, inputSourceId: String): InterfaceFlow
+    fun networkFlow(portId: String, inputSourceId: String): NetworkFlow
     fun managedFlow(portId: String, inputSourceId: String): ManagedFlow
     fun monitorFlow(portId: String, inputSourceId: String): MonitorFlow
     fun scanFlow(portId: String, inputSourceId: String): ScanFlow
@@ -208,7 +209,7 @@ internal class WorldFlowRuntime(
     private inner class Access(
         val module: Long,
         val ports: Map<String, WorldPort>,
-        val outputs: Set<String>,
+        val outputs: Map<String, WorldModulePort>,
         val changed: () -> Unit,
     ) : WorldModuleFlows {
         private fun input(portId: String): Input = requireNotNull(inputs[ports[portId]]) { "输入口不存在" }
@@ -219,7 +220,8 @@ internal class WorldFlowRuntime(
 
         override fun publish(portId: String, type: FlowType, name: String) = synchronized(lock) {
             check(modules[module] === this) { "模块已移除" }
-            require(portId in outputs) { "输出口不存在" }
+            val output = requireNotNull(outputs[portId]) { "输出口不存在" }
+            require(output.pipe == (type == FlowType.NETWORK)) { "流与管口类型不符" }
             publish(ports.getValue(portId), type, setOf(module), name)
         }
 
@@ -245,6 +247,8 @@ internal class WorldFlowRuntime(
 
         override fun interfaceFlow(portId: String, inputSourceId: String) =
             adapters.interfaceFlow(channel(portId, inputSourceId))
+        override fun networkFlow(portId: String, inputSourceId: String) =
+            channel(portId, inputSourceId).read() as NetworkFlow
         override fun managedFlow(portId: String, inputSourceId: String) =
             adapters.managed(channel(portId, inputSourceId))
         override fun monitorFlow(portId: String, inputSourceId: String) =
@@ -282,7 +286,8 @@ internal class WorldFlowRuntime(
     fun attach(item: WorldModule, topology: WorldTopology, changed: () -> Unit): WorldModuleFlows = synchronized(lock) {
         val contract = worldModuleContract(item.kind)
         val ports = contract.ports.associate { it.id to topology.port(item.id, it.id) }
-        val outputs = contract.outputPorts.mapTo(mutableSetOf()) { it.id }
+        // 模块构造时就可能发布流，此时新拓扑尚未提交，使用本次注册的端口定义。
+        val outputs = contract.outputPorts.associateBy { it.id }
         val access = Access(item.id, ports, outputs, changed)
         modules[item.id] = access
         if (!contract.map.inlineValve) {

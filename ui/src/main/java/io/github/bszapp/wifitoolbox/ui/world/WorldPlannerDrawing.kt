@@ -46,6 +46,8 @@ internal fun List<WorldBeltFlow>.signal(): Signal = when {
 /** 输出只看本阀的公布。外部电位上逆向灌入的流只点亮线路。 */
 internal class PlannerSignals(world: WorldSnapshot) {
     val byPort = buildMap { for (p in world.connections) for (port in p.ports) put(port, p) }
+    val byPipe = buildMap { for (potential in world.connections) for (tile in potential.pipes)
+        put(tile.beltCell(), potential.flows.signal()) }
     val byCell = world.beltFlows.associate { it.cell.beltCell() to it.flows.signal() }
     private val lamps = world.sockets.associate { socket ->
         val visible = byPort[socket.external]?.flows.orEmpty()
@@ -157,6 +159,19 @@ private fun DrawScope.segment(a: Offset, b: Offset, unit: Float, signal: Signal,
 }
 
 /** 按两条开边绘制轨道。弯带采用相切的四分之一圆，带面横纹没有方向。 */
+internal fun DrawScope.drawNetworkPipe(at: Offset, unit: Float, type: WorldBeltType, signal: Signal, p: PlannerPaint) {
+    val ends = WorldBeltEdge.entries.filter { type.connects(it.dx, it.dy) }
+        .map { at + Offset(it.dx.toFloat(), it.dy.toFloat()) * (unit * .5f) }
+    val path = Path().apply {
+        moveTo(ends.first().x, ends.first().y)
+        quadraticTo(at.x, at.y, ends.last().x, ends.last().y)
+    }
+    drawPath(path, p.ink, style = Stroke(unit * .34f))
+    drawPath(path, p.paper, style = Stroke(unit * .285f))
+    drawPath(path, p.color(signal), style = Stroke(unit * .16f))
+    for (end in ends) drawCircle(p.color(signal), unit * .085f, end)
+}
+
 internal fun DrawScope.drawTrack(at: Offset, unit: Float, type: WorldBeltType, signal: Signal, p: PlannerPaint) {
     val turn = when (type.connections) {
         WorldBeltEdge.EAST.mask or WorldBeltEdge.WEST.mask -> 0
@@ -231,6 +246,12 @@ private fun DrawScope.lineDevice(kind: ModuleKind, at: Offset, u: Float, turns: 
         segment(at, a, u, signal, p)
     }
     val bridge = kind == LogisticsBridgeModule.kind
+    if (kind.id == "pipeJunction") {
+        for (edge in WorldBeltEdge.entries) leg(edge)
+        drawCircle(p.accent, u * .32f, at)
+        drawCircle(p.paper, u * .21f, at)
+        return
+    }
     if (bridge || kind == JunctionModule.kind) {
         val horizontal = WorldBeltEdge.EAST.rotated(turns)
         val vertical = WorldBeltEdge.NORTH.rotated(turns)
@@ -305,6 +326,13 @@ internal fun DrawScope.moduleGlyph(kind: ModuleKind?, at: Offset, side: Float, p
                 dot(12, 12, 9.5f); dot(12, 12, 5f)
                 wire(12, 12, 20, 4, p.accent)
             }
+            "pipeJunction" -> {
+                wire(1, 12, 23, 12); wire(12, 1, 12, 23); dot(12, 12, 6f)
+            }
+            "hotspot" -> {
+                frame(2, 14, 20, 7); wire(5, 3, 5, 14); wire(19, 3, 19, 14)
+                dot(12, 9, 2f); wire(7, 17, 11, 17, p.accent)
+            }
             "connection" -> {
                 for (n in 1..3) drawArc(p.ink, 220f, 100f, false, Offset(12f - n * 4.6f, 18f - n * 4.6f),
                     Size(n * 9.2f, n * 9.2f), style = stroke)
@@ -355,6 +383,14 @@ private fun DrawScope.drawSocket(at: Offset, edge: WorldBeltEdge, u: Float, p: P
     socket: BeltSocket, hints: Boolean, measurer: TextMeasurer) {
     val axis = Offset(edge.dx.toFloat(), edge.dy.toFloat())
     val end = at + axis * (u / 2)
+    if (socket.pipe) {
+        val socketCenter = end - axis * (u * .16f)
+        drawCircle(p.accent, u * .23f, socketCenter)
+        drawCircle(p.paper, u * .17f, socketCenter)
+        drawCircle(p.color(signal), u * .115f, socketCenter)
+        if (hints) socket.label?.let { label(it, at, u * .54f, u * .19f, p.ink, measurer) }
+        return
+    }
     rotate(edge.ordinal * 90f, end) {
         val body = end - Offset(u * .237f, 0f)
         drawRoundRect(p.paper, body, Size(.474f * u, .215f * u), CornerRadius(.054f * u))

@@ -58,6 +58,8 @@ object WorldTransport {
             snapshot.belts.forEachIndexed { index, belt ->
                 item(belt, "传送带[${index + 1}/${snapshot.belts.size}] 坐标=${belt.cell.x},${belt.cell.y}")
             }
+            out.writeInt(snapshot.pipes.size)
+            snapshot.pipes.forEach { item(it, "管线") }
             out.writeInt(snapshot.beltFlows.size)
             snapshot.beltFlows.forEachIndexed { index, flows ->
                 item(flows, "传送带数据[${index + 1}/${snapshot.beltFlows.size}] 坐标=${flows.cell.x},${flows.cell.y}")
@@ -82,6 +84,11 @@ object WorldTransport {
                 potential.ports.forEach { item(it, "电位端口") }
                 out.writeInt(potential.belts.size)
                 for (cell in potential.belts) {
+                    out.writeInt(cell.x)
+                    out.writeInt(cell.y)
+                }
+                out.writeInt(potential.pipes.size)
+                for (cell in potential.pipes) {
                     out.writeInt(cell.x)
                     out.writeInt(cell.y)
                 }
@@ -149,6 +156,8 @@ object WorldTransport {
                         Log.d(TAG, "$trace $entry 坐标=${belt.cell.x},${belt.cell.y} 下一偏移=${counted.offset}")
                     }
                 }
+                stage = "管线"
+                val pipes = List(input.readInt()) { item(WorldBelt::class.java, "管线") }
                 stage = "传送带数据数"
                 val beltFlowCount = input.readInt()
                 val beltFlows = buildList {
@@ -184,6 +193,7 @@ object WorldTransport {
                         id = input.readUTF(),
                         ports = List(input.readInt()) { item(WorldPort::class.java, "电位端口") },
                         belts = List(input.readInt()) { WorldCell(input.readInt(), input.readInt()) },
+                        pipes = List(input.readInt()) { WorldCell(input.readInt(), input.readInt()) },
                         flows = List(input.readInt()) { item(WorldBeltFlow::class.java, "电位数据流") },
                     )
                 }
@@ -191,7 +201,7 @@ object WorldTransport {
                 check(input.read() == -1) { "世界快照含有多余数据" }
                 Log.i(TAG, "$trace 读取完成 字节数=${counted.offset}")
                 WorldSnapshot(revision, modules, belts, beltFlows, connections, corePlacement, coreSources,
-                    interfaces, paused, sockets, valves, potentials, canUndo, canRedo)
+                    interfaces, paused, sockets, valves, potentials, canUndo, canRedo, pipes)
             }
         } catch (error: Exception) {
             Log.e(TAG, "$trace 读取失败 阶段=$stage 已读字节数=${counted.offset}", error)

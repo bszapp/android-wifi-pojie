@@ -26,6 +26,7 @@ data class WorldModulePort(
     val id: String,
     val direction: WorldModulePortDirection,
     val side: WorldPortSide = if (direction == WorldModulePortDirection.OUTPUT) WorldPortSide.RIGHT else WorldPortSide.LEFT,
+    val pipe: Boolean = false,
 ) : Parcelable
 
 /** 地图上的一个物理插口。它通过所在的[WorldModuleMap.ports]条目映射到一个逻辑端口。 */
@@ -105,6 +106,8 @@ val worldModuleContracts: List<WorldModuleContract> = listOf(
     SecurityAuditModule,
     CaptureModule,
     JunctionModule,
+    PipeJunctionModule,
+    HotspotModule,
     LogisticsBridgeModule,
     FilterModule,
     OneWayValveModule,

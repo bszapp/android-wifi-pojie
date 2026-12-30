@@ -62,21 +62,24 @@ internal class PlannerProjection(yaw: Float, pitch: Float, private val inverseFo
 }
 
 internal const val railHeight = .295f
+internal const val pipeHeight = 1.16f
 internal const val coreTowerHeight = 4.08f
 
 // 端口和选框贴在电路盖板上。外露机构仅占底座中央的一部分。
 internal val BeltDevice.deck: Float get() = when {
     isCore -> .74f
     kind == LogisticsBridgeModule.kind -> .82f
+    pipeHub -> pipeHeight + .21f
     singleCell -> .77f
     kind == ControlValveModule.kind -> .855f
-    kind?.id == "connection" || kind?.id == "capture" || kind?.id == "securityAudit" -> .45f
+    kind?.id == "hotspot" || kind?.id == "connection" || kind?.id == "capture" || kind?.id == "securityAudit" -> .45f
     kind?.id == "logicCalculator" -> 1.30f
     else -> .86f
 }
 
 internal val BeltDevice.modelTop: Float get() = when {
     isCore -> coreTowerHeight
+    kind?.id == "hotspot" -> 1.86f
     kind?.id == "connection" -> 1.58f
     kind?.id == "capture" -> 2.34f
     kind?.id == "securityAudit" -> 2.01f
@@ -85,6 +88,8 @@ internal val BeltDevice.modelTop: Float get() = when {
 
 internal fun BeltEditorState.pickMapPoint(pixel: Offset, view: PlannerScene3D): Offset {
     if (view.modelAlpha == 0f) return view.grid(pixel)
+    val high = view.grid(pixel, pipeHeight)
+    if (piping || !wiring && high.beltCell() in pipeCells) return high
     if (previewActive) return view.grid(pixel, preview?.deck ?: railHeight)
     val floor = view.grid(pixel)
     val ray = view.grid(pixel, 1f) - floor
@@ -197,6 +202,7 @@ internal class PlannerScene3D(
         val device = editor.selected?.device
         val cell = editor.candidateAnchor ?: editor.activeSocket?.cell ?: device?.center ?: editor.selected?.cell ?: return null
         val height = when {
+            editor.pipeHit || editor.activeSocket?.pipe == true -> pipeHeight
             editor.candidateAnchor != null -> editor.deviceAt(cell)?.deck
             editor.activeSocket != null -> device?.deck
             else -> device?.modelTop

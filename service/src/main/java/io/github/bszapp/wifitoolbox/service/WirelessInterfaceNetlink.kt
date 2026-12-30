@@ -4,6 +4,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.system.StructTimeval
 import io.github.bszapp.wifitoolbox.contract.wifilist.WifiMode
+import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.PhysicalInterface
 import java.net.NetworkInterface
 import java.io.File
 import java.net.SocketAddress
@@ -29,6 +30,7 @@ internal object WirelessInterfaceNetlink {
         val phy: String?,
         val mode: Int,
         val directAccess: Boolean = true,
+        val index: Int = 0,
     )
 
     fun worldInterfaces(): Map<String, RadioInterface> =
@@ -36,15 +38,42 @@ internal object WirelessInterfaceNetlink {
             val directory = File("/sys/class/net/$name")
             val link = File(directory, "phy80211")
             val wireless = File(directory, "wireless")
-            val index = NetworkInterface.getByName(name)?.index?.takeIf { it > 0 }
-                ?: runCatching { File(directory, "ifindex").readText().trim().toInt() }.getOrNull()
+            val index = interfaceIndex(name)
             val radio = index?.let { runCatching { readRadio(it) }.getOrNull() }
             if (radio != null) return@mapNotNull name to radio
             if (!link.exists() && !wireless.exists() && !name.startsWith("wlan")) return@mapNotNull null
             val phy = runCatching { link.canonicalFile.name }.getOrNull()?.takeUnless { it == link.name }
             // 保留实际观察到的接口。无法读取模式时，依赖该模式的配方不会匹配。
-            name to RadioInterface(phy, 0, directAccess = false)
+            name to RadioInterface(phy, 0, directAccess = false, index = index ?: 0)
         }.toMap()
+
+    private fun interfaceIndex(name: String): Int? =
+        runCatching { NetworkInterface.getByName(name)?.index }.getOrNull()?.takeIf { it > 0 }
+            ?: runCatching { File("/sys/class/net/$name/ifindex").readText().trim().toInt() }.getOrNull()
+
+    fun physicalRadios(): List<String> = File("/sys/class/ieee80211").list().orEmpty()
+        .filter { it.matches(Regex("phy[0-9]+")) }.sorted()
+
+    // 没有关联到网络时operstate也可能为down。编辑器的开关只反映管理标志IFF_UP。
+    fun interfaceStatus(): List<PhysicalInterface> = worldInterfaces().map { (name, radio) ->
+        val flags = runCatching { File("/sys/class/net/$name/flags").readText().trim().removePrefix("0x").toInt(16) }.getOrNull()
+        val mode = when (radio.mode) {
+            1 -> "IBSS"
+            2 -> "managed"
+            3 -> "AP"
+            4 -> "AP VLAN"
+            5 -> "WDS"
+            6 -> "monitor"
+            7 -> "mesh"
+            8 -> "P2P Client"
+            9 -> "P2P GO"
+            10 -> "P2P Device"
+            11 -> "OCB"
+            12 -> "NAN"
+            else -> "未知"
+        }
+        PhysicalInterface(name, radio.index, radio.phy, mode, flags?.let { it and 1 != 0 })
+    }
 
     private fun systemInterfaceNames(): List<String> = buildSet {
         NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().forEach { add(it.name) }
@@ -104,7 +133,7 @@ internal object WirelessInterfaceNetlink {
             val attrs = request(familyId, 5, 2, attribute(3, ByteBuffer.allocate(4).order(ByteOrder.nativeOrder()).putInt(index).array()))
             fun intField(id: Int): Int? = attrs.firstOrNull { it.first == id && it.second.size >= 4 }
                 ?.let { ByteBuffer.wrap(it.second).order(ByteOrder.nativeOrder()).int }
-            return RadioInterface(intField(1)?.let { "phy$it" }, requireNotNull(intField(5)))
+            return RadioInterface(intField(1)?.let { "phy$it" }, requireNotNull(intField(5)), index = index)
         } finally {
             Os.close(fd)
         }

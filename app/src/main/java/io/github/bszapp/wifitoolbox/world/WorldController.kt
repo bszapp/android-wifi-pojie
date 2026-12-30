@@ -127,7 +127,7 @@ internal class WorldController(
         edits.withLock {
             if (service !== remote || state.value != null) return@withLock
             val initial = remote.getWorldSnapshot(-1L)?.let(WorldTransport::readGraph) ?: return@withLock
-            val empty = !initial.canUndo && !initial.canRedo && initial.modules.isEmpty() && initial.belts.isEmpty() && initial.coreSources.isEmpty() &&
+            val empty = !initial.canUndo && !initial.canRedo && initial.modules.isEmpty() && initial.belts.isEmpty() && initial.pipes.isEmpty() && initial.coreSources.isEmpty() &&
                 initial.corePlacement == WorldCorePlacement(0, 0, 0)
             val layout = WorldLayout.capture(initial)
             if (!empty) {

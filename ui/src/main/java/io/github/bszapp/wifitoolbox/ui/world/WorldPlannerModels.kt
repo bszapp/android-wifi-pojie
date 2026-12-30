@@ -320,6 +320,21 @@ internal class PlannerModels(
             { a + axis * it }, { side })
     }
 
+    fun networkPipe(tile: BeltCell, type: WorldBeltType, signal: Signal) {
+        depth.clear()
+        origin = scene.position(tile)
+        val ends = WorldBeltEdge.entries.filter { type.connects(it.dx, it.dy) }
+            .map { Offset(it.dx.toFloat(), it.dy.toFloat()) * .5f }
+        val a = ends.first()
+        val b = ends.last()
+        val points = if (type.straight) ends else List(9) { i ->
+            val t = i / 8f
+            a * ((1f-t)*(1f-t)) + b * (t*t)
+        }
+        pipe(points, pipeHeight, .155f, signal)
+        for (end in ends) pipe(listOf(end * .86f, end), pipeHeight, .186f, signal)
+    }
+
     fun belt(tile: BeltCell, type: WorldBeltType, signal: Signal) {
         depth.clear()
         origin = scene.position(tile)
@@ -854,6 +869,13 @@ internal class PlannerModels(
             val across = normal.turn(1)
             val edge = (socket.cell-device.center).point.turn(scene.basisTurns) + normal*.5f
             val state = signals[socket.port]
+            if (socket.pipe) {
+                val at = edge - normal * .28f
+                disc(at, .195f, device.deck - .04f, pipeHeight, steel)
+                pipe(listOf(at, edge), pipeHeight, .16f, state)
+                disc(at, .17f, pipeHeight, pipeHeight + .12f, p.color(state))
+                continue
+            }
             val tint = p.color(state)
             val a = edge - normal*.047f
             if (scene.facing(origin + a * u, normal) > 0f) {
@@ -918,6 +940,15 @@ internal class PlannerModels(
         val w = rect.width / u
         val h = rect.height / u
         val base = plate(Offset.Zero, w - .08f, h - .08f, if (device.singleCell) .095f else .18f)
+        if (device.pipeHub) {
+            solid(base, 0f, .15f, steel)
+            disc(Offset.Zero, .26f, .15f, pipeHeight, graphite)
+            for (socket in sockets) pipe(listOf(Offset.Zero, socket.outward.point.turn(scene.basisTurns) * .5f),
+                pipeHeight, .16f, signals[socket.port])
+            disc(Offset.Zero, .31f, pipeHeight-.2f, pipeHeight+.18f, steel)
+            disc(Offset.Zero, .22f, pipeHeight+.18f, pipeHeight+.21f, p.accent)
+            return
+        }
         if (device.kind == LogisticsBridgeModule.kind) return smallDevice(device, phase)
         enclosure(device,w,h,back = true)
         if (device.singleCell || device.kind == ControlValveModule.kind) {
@@ -971,6 +1002,17 @@ internal class PlannerModels(
             depth.clear()
             when (device.kind?.id) {
                 null -> coreTower(phase, running, device.deck)
+                "hotspot" -> {
+                    solid(plate(Offset.Zero, 1.75f, .88f, .13f), .45f, .78f, steel)
+                    for (side in listOf(-1f, 1f)) {
+                        val at = Offset(.72f * side, -.22f)
+                        disc(at, .12f, .77f, .95f, graphite)
+                        disc(at, .065f, .95f, 1.85f, ceramic)
+                        disc(at, .067f, 1.78f, 1.86f, p.accent)
+                    }
+                    for (i in -2..2) disc(Offset(i * .2f, .21f), .05f, .78f, .815f,
+                        if (running && sin(phase + i) > 0f) p.live else graphite)
+                }
                 "connection" -> plug(phase, running)
                 "capture" -> dish(phase)
                 "securityAudit" -> archery(phase, running)

@@ -156,14 +156,14 @@ internal fun WorldBeltCanvas(
         fun highlight(tile: BeltCell) = with(view) {
             val at = position(tile)
             val moving = tile in editor.previewBeltCells
-            if (tile in editor.selectedRoute) {
+            if (!editor.pipeHit && tile in editor.selectedRoute) {
                 val box = square(at, cell)
                 drawRect(p.accent, box.topLeft, box.size, alpha = .24f)
             }
-            if (moving || tile in editor.selectedBelts || editor.selected?.cell == tile) {
+            if (moving || tile in editor.selectedBelts || !editor.pipeHit && editor.selected?.cell == tile) {
                 mark(square(at, cell), editor.beltPreviewInvalid(tile), moving)
             }
-            if (tile == editor.selected?.cell && !moving) {
+            if (!editor.pipeHit && tile == editor.selected?.cell && !moving) {
                 drawCircle(p.paper, cell * .22f, at, style = Stroke(focusWidth * 2.4f))
                 drawCircle(p.accent, cell * .22f, at, style = Stroke(focusWidth * 1.35f))
             }
@@ -180,8 +180,8 @@ internal fun WorldBeltCanvas(
                     val tile = item.tile
                     val state = if (tile in editor.previewBeltCells) Signal.Idle else signals.byCell[tile] ?: Signal.Idle
                     models.belt(tile, editor.beltTypeAt(tile).rotated(view.basisTurns), state)
-                    if (tile in editor.selectedRoute || tile in editor.selectedBelts ||
-                        tile in editor.previewBeltCells || tile == editor.selected?.cell) {
+                    if (!editor.pipeHit && tile in editor.selectedRoute || tile in editor.selectedBelts ||
+                        tile in editor.previewBeltCells || !editor.pipeHit && tile == editor.selected?.cell) {
                         with(view) { plane(railHeight) { highlight(tile) } }
                     }
                     continue
@@ -207,7 +207,7 @@ internal fun WorldBeltCanvas(
             }
         }
         with(view) { plane(railHeight) {
-            hoverStart?.let { start ->
+            hoverStart?.takeUnless { it.pipe }?.let { start ->
                 val cell = start.outside
                 if (cell !in editor.beltCells && editor.deviceAt(cell) == null) {
                     val edge = checkNotNull(start.cell.edgeTo(cell)).rotated(view.basisTurns)
@@ -244,6 +244,22 @@ internal fun WorldBeltCanvas(
                     }
                 }
             }
+        }
+        val pipes = editor.pipeCells.filterKeys { it.x in view.columns && it.y in view.rows }
+        if (pipes.isNotEmpty()) {
+            val preview = editor.pipePreview
+            layer(view.modelAlpha) {
+                for ((tile, type) in pipes) models?.networkPipe(tile, type.rotated(view.basisTurns), signals.byPipe[tile] ?: Signal.Idle)
+            }
+            with(view) { plane(pipeHeight) {
+                layer(1f - modelAlpha) {
+                    for ((tile, type) in pipes) drawNetworkPipe(position(tile), cell, type.rotated(basisTurns), signals.byPipe[tile] ?: Signal.Idle, p)
+                }
+                for (tile in pipes.keys) if (tile in preview || tile in editor.selectedPipes || editor.pipeHit && tile in editor.selectedRoute) {
+                    mark(square(position(tile), cell * if (editor.selected?.cell == tile) .98f else .78f),
+                        tile in preview && (editor.wireError != null || editor.placementInvalid), tile in preview)
+                }
+            } }
         }
         if (view.modelAlpha < 1f) layer(1f - view.modelAlpha) {
             for (device in ordered) {

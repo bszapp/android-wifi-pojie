@@ -23,12 +23,15 @@ internal class WorldRouter {
 
     fun prepare(request: WorldPatch): PreparedPatch {
         if (request.mode == WorldEditMode.RESTORE) {
-            check(!history.canUndo && !history.canRedo && topology.modules.isEmpty() && topology.belts.isEmpty() &&
+            check(!history.canUndo && !history.canRedo && topology.modules.isEmpty() && topology.belts.isEmpty() && topology.pipes.isEmpty() &&
                 topology.corePlacement == WorldCorePlacement(0, 0, 0)) { "世界已有布局" }
         }
         val patch = history.resolve(request)
         val modules = topology.modules.toMutableMap()
         val belts = topology.belts.toMutableMap()
+        val pipes = topology.pipes.toMutableMap()
+        for (cell in patch.removePipes) requireNotNull(pipes.remove(cell)) { "管线坐标不存在" }
+        for (piece in patch.addPipes) pipes[piece.cell] = piece
         val coreSources = topology.coreSources.toMutableMap()
         val addedModuleIds = patch.addModules.map { nextModuleId++ }
 
@@ -103,6 +106,7 @@ internal class WorldRouter {
         val candidate = WorldTopology(
             modules = modules,
             belts = belts,
+            pipes = pipes,
             coreSources = coreSources,
             corePlacement = corePlacement,
             paused = patch.paused ?: topology.paused,
@@ -125,6 +129,7 @@ internal class WorldRouter {
             revision = published.revision,
             modules = topology.modules.values.map(display),
             belts = topology.belts.values.toList(),
+            pipes = topology.pipes.values.toList(),
             beltFlows = potentials.flatMap { p -> p.belts.map { WorldBeltFlows(it, p.flows) } },
             sockets = topology.sockets,
             valves = topology.valves.values.toList(),

@@ -54,6 +54,7 @@ internal data class BeltSocket(
     val flexible: Boolean,
     val label: String? = null,
     val direction: WorldModulePortDirection,
+    val pipe: Boolean = false,
 ) {
     val outside get() = cell + outward
     val output get() = direction == WorldModulePortDirection.OUTPUT
@@ -71,7 +72,9 @@ internal data class BeltDevice(
     val isCore get() = kind == null
     private val map get() = kind?.let(::worldModuleContract)?.map
     val singleCell get() = map?.singleCell == true
-    val junction get() = singleCell && map?.fixedRotation == true
+    val pipeHub get() = kind == io.github.bszapp.wifitoolbox.contract.world.modules.PipeJunctionModule.kind
+    val blocksPipe get() = !singleCell || pipeHub
+    val junction get() = !pipeHub && singleCell && map?.fixedRotation == true
     val label get() = name
     val halfWidth get() = when {
         isCore -> 4
@@ -109,7 +112,7 @@ internal data class BeltDevice(
                     WorldPort(id, mapped.port.side, mapped.index),
                     center + BeltCell(value.x, value.y).rotated(socketTurns),
                     BeltCell(value.outward.dx, value.outward.dy).rotated(socketTurns),
-                    value.flexible, value.label, mapped.port.direction,
+                    value.flexible, value.label, mapped.port.direction, mapped.port.pipe,
                 ))
             }
         }
@@ -215,7 +218,9 @@ internal data class BeltDraft(
     val devices: List<BeltDevice> = listOf(BeltDevice(0L, null, BeltCell(0, 0))),
     val belts: Map<BeltCell, WorldBeltType> = emptyMap(),
     val sources: Map<Int, String> = emptyMap(),
+    val pipes: Map<BeltCell, WorldBeltType> = emptyMap(),
 ) : Parcelable {
+    fun pipeComponent(seed: BeltCell) = copy(belts = pipes).beltComponent(seed)
     fun beltComponent(seed: BeltCell): Set<BeltCell> {
         if (seed !in belts) return emptySet()
         val result = linkedSetOf<BeltCell>()

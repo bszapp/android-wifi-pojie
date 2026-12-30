@@ -8,6 +8,8 @@ import io.github.bszapp.wifitoolbox.contract.world.flow.WorldLinkInfo
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldNetwork
 import io.github.bszapp.wifitoolbox.service.wifilog.WifiLogEvent
 
+internal data class ManagedNetwork(val ip: String, val prefix: Int, val gateway: String, val owned: Boolean, val dns: List<String>)
+
 internal data class ManagedState(
     val available: Boolean,
     val scanning: Boolean,
@@ -15,6 +17,7 @@ internal data class ManagedState(
     val link: WorldLinkInfo?,
     val supportsWps: Boolean,
     val supportsLocalMac: Boolean,
+    val network: ManagedNetwork? = null,
 )
 
 internal enum class ManagedConnectionOutcome { SUCCESS, FAILED, TIMEOUT, REJECTED, ERROR }

@@ -17,6 +17,7 @@ internal class ControlValve(private val host: WorldModuleHost) : WorldServiceMod
 
 internal val lineModuleFactories: List<WorldServiceModuleFactory> = listOf(
     LineFactory(JunctionModule),
+    LineFactory(PipeJunctionModule),
     LineFactory(LogisticsBridgeModule),
     LineFactory(FilterModule),
     LineFactory(OneWayValveModule),

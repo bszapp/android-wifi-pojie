@@ -80,13 +80,13 @@ fun ToolsScreen(bottomInnerPadding: Dp = 0.dp) {
                             .fillMaxWidth(),
                     ) {
                         ArrowPreference(
-                            title = "网卡模式",
-                            summary = "切换到monitor模式或恢复普通模式",
+                            title = "物理网卡接口编辑器",
+                            summary = "新增、删除、开关接口和切换网卡模式",
                             startAction = {
                                 Icon(
                                     imageVector = Icons.Rounded.SettingsInputAntenna,
                                     modifier = Modifier.padding(end = 6.dp),
-                                    contentDescription = "网卡模式",
+                                    contentDescription = "物理网卡接口编辑器",
                                     tint = colorScheme.onBackground,
                                 )
                             },

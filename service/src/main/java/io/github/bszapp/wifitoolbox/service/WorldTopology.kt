@@ -23,6 +23,7 @@ internal class WorldTopology(
     val corePlacement: WorldCorePlacement = WorldCorePlacement(0, 0, 0),
     val paused: Boolean = false,
     previous: WorldTopology? = null,
+    val pipes: Map<WorldCell, WorldBelt> = emptyMap(),
 ) {
     private val contracts = modules.mapValues { worldModuleContract(it.value.kind) }
     private val ports = contracts.mapValues { (id, contract) ->
@@ -47,6 +48,12 @@ internal class WorldTopology(
         val endpoints = linkedSetOf<WorldPhysicalEndpoint>()
         ports.values.forEach { group -> group.values.mapTo(endpoints, ::Port) }
         belts.keys.mapTo(endpoints) { Belt(it) }
+        pipes.keys.mapTo(endpoints) { Belt(it, 1) }
+        if (pipes.isNotEmpty() || modules.values.any { it.kind == PipeJunctionModule.kind }) {
+            validatePipeSpace(modules.values.filterNot { it.coreOwned }.map {
+                WorldModuleAddition(it.kind, it.x, it.y, it.turns)
+            }, belts.keys, pipes.keys, corePlacement)
+        }
 
         fun key(endpoint: WorldPhysicalEndpoint): String = when (endpoint) {
             is Port -> endpoint.port.let { "M${it.moduleId}:${it.side}:${it.index}" }
@@ -99,7 +106,7 @@ internal class WorldTopology(
                 val offset = WorldCell(socket.x, socket.y).rotated(turns)
                 register(WorldSocketView(physical, port(id, definition.id), physical, definition.id,
                     definition.direction, WorldCell(module.x + offset.x, module.y + offset.y),
-                    socket.outward.rotated(turns)), map.inlineValve)
+                    socket.outward.rotated(turns), definition.pipe), map.inlineValve)
             }
         }
         for (socket in corePlacement.sockets()) {
@@ -116,19 +123,20 @@ internal class WorldTopology(
         for (socket in mapped) {
             val outside = socket.cell + socket.outward
             val opposite = socket.outward.opposite()
-            if (belts[outside]?.type?.connects(opposite.dx, opposite.dy) == true) {
-                connect(Port(socket.external), Belt(outside))
+            val layer = if (socket.pipe) pipes else belts
+            if (layer[outside]?.type?.connects(opposite.dx, opposite.dy) == true) {
+                connect(Port(socket.external), Belt(outside, if (socket.pipe) 1 else 0))
             }
             for (other in byCell[outside].orEmpty()) {
-                if (socket.mapPort.moduleId >= other.mapPort.moduleId || other.outward != opposite) continue
+                if (socket.pipe != other.pipe || socket.mapPort.moduleId >= other.mapPort.moduleId || other.outward != opposite) continue
                 if (single(socket) || single(other)) connect(Port(socket.external), Port(other.external))
             }
         }
-        for ((cell, belt) in belts) {
+        for ((lane, layer) in listOf(belts, pipes).withIndex()) for ((cell, belt) in layer) {
             for (edge in listOf(WorldBeltEdge.EAST, WorldBeltEdge.SOUTH)) {
                 if (!belt.type.connects(edge.dx, edge.dy)) continue
                 val other = cell + edge
-                if (belts[other]?.type?.connects(-edge.dx, -edge.dy) == true) connect(Belt(cell), Belt(other))
+                if (layer[other]?.type?.connects(-edge.dx, -edge.dy) == true) connect(Belt(cell, lane), Belt(other, lane))
             }
         }
         physicalConnections = edges
@@ -151,17 +159,18 @@ internal class WorldTopology(
                 if (!visited.add(start)) continue
                 val members = mutableListOf<WorldPort>()
                 val cells = mutableListOf<WorldCell>()
+                val tubes = mutableListOf<WorldCell>()
                 pending.add(start)
                 while (pending.isNotEmpty()) {
                     val endpoint = pending.removeFirst()
                     when (endpoint) {
                         is Port -> members.add(endpoint.port)
-                        is Belt -> cells.add(endpoint.cell)
+                        is Belt -> (if (endpoint.lane == 1) tubes else cells).add(endpoint.cell)
                     }
                     // 同一电位只遍历一次，孤立端点仍可在调试界面查看。
                     for (neighbor in adjacent.getValue(endpoint)) if (visited.add(neighbor)) pending.add(neighbor)
                 }
-                add(WorldPotentialView("P${size + 1}", members, cells, emptyList()))
+                add(WorldPotentialView("P${size + 1}", members, cells, emptyList(), tubes))
             }
         }
     }

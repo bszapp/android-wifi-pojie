@@ -62,7 +62,10 @@ internal class WorldEditHistory {
         val indices = removed.mapIndexed { index, module -> module.id to index }.toMap()
         val slots = (before.coreSources.keys + after.coreSources.keys).filter { before.coreSources[it] != after.coreSources[it] }
         val changedBelts = (before.belts.keys + after.belts.keys).filter { before.belts[it] != after.belts[it] }
+        val changedPipes = (before.pipes.keys + after.pipes.keys).filter { before.pipes[it] != after.pipes[it] }
         val inverse = WorldPatch(
+            addPipes = changedPipes.mapNotNull(before.pipes::get),
+            removePipes = changedPipes.filter { it in after.pipes },
             addModules = removed.map {
                 WorldModuleAddition(it.kind, it.x, it.y, it.turns, it.name, it.configuration, it.coreOwned)
             },

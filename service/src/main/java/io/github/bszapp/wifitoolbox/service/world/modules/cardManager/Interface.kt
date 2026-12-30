@@ -7,6 +7,10 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManag
 import io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerOutputPort
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
 import io.github.bszapp.wifitoolbox.contract.world.ModuleStatus
+import io.github.bszapp.wifitoolbox.service.NetworkEdge
+import io.github.bszapp.wifitoolbox.service.NetworkOutlet
+import io.github.bszapp.wifitoolbox.service.NetworkRouter
+import io.github.bszapp.wifitoolbox.contract.world.NetworkSegment
 import io.github.bszapp.wifitoolbox.service.ManagedFlow
 import io.github.bszapp.wifitoolbox.service.MonitorFlow
 import io.github.bszapp.wifitoolbox.service.WorldPublishedFlow
@@ -40,9 +44,17 @@ private class CardManagerRuntime(
     private var managedPublication: WorldPublishedFlow? = null
     private var monitorPublication: WorldPublishedFlow? = null
 
+    private val router = NetworkRouter()
+    private val outlet = NetworkOutlet(host, "lan", router)
+    private val edge = NetworkEdge(host, router)
+    private val lan = NetworkSegment("192.168.100.0/24", "fd00:100::/64")
+
     override fun start() = controller.start(host::dispatch)
     override fun refresh() {
         val state = routingState()
+        val network = if (state.recipe == CardManagerManagedRecipe) controller.state(host.moduleId)?.network else null
+        outlet.update(if (network != null) lan else null)
+        edge.station(state.outputName, network?.takeIf { outlet.active })
         when (state.recipe) {
             CardManagerManagedRecipe -> {
                 host.flows.refreshManagedState(managedFlow)
@@ -96,7 +108,10 @@ private class CardManagerRuntime(
             CardManagerMonitorRecipe -> monitorPublication
             else -> null
         }
-        return if (matched.recipe != null && publication?.demands?.value?.isNotEmpty() != true) {
+        edge.failure?.let { error ->
+            if (matched.recipe == CardManagerManagedRecipe) return matched.copy(status = ModuleStatus.ERROR, error = error)
+        }
+        return if (matched.recipe != null && !outlet.active && publication?.demands?.value?.isNotEmpty() != true) {
             matched.copy(status = ModuleStatus.BLOCKED)
         } else {
             matched
@@ -106,6 +121,9 @@ private class CardManagerRuntime(
     override fun close() {
         managedPublication?.close()
         monitorPublication?.close()
+        edge.close()
+        outlet.close()
+        router.close()
         controller.close()
     }
 }

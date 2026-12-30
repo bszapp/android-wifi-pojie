@@ -16,6 +16,7 @@ enum class FlowType(val label: String) {
     MONITOR("monitor控制流"),
     SCAN("扫描控制流"),
     LOGIC("逻辑流"),
+    NETWORK("网络流"),
 }
 
 @Parcelize
@@ -40,6 +41,7 @@ data class WorldModule(
     val status: ModuleStatus = ModuleStatus.IDLE,
     val recipe: WorldRecipe? = null,
     val error: String? = null,
+    val interfaceInputs: List<String> = emptyList(),
 ) : Parcelable
 
 enum class WorldPortSide { LEFT, RIGHT }
@@ -164,6 +166,7 @@ data class WorldSocketView(
     val direction: WorldModulePortDirection,
     val cell: WorldCell,
     val outward: WorldBeltEdge,
+    val pipe: Boolean = false,
 ) : Parcelable
 
 /** 手动阀沿用模块身份，自动阀关联到唯一的地图口。两侧始终分开参与电位计算。 */
@@ -182,6 +185,7 @@ data class WorldPotentialView(
     val ports: List<WorldPort>,
     val belts: List<WorldCell>,
     val flows: List<WorldBeltFlow>,
+    val pipes: List<WorldCell> = emptyList(),
 ) : Parcelable {
     val types get() = flows.map { it.type }.distinct().sorted()
 }
@@ -237,6 +241,7 @@ data class WorldSnapshot(
     val connections: List<WorldPotentialView> = emptyList(),
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
+    val pipes: List<WorldBelt> = emptyList(),
 ) : Parcelable {
     val errors: Map<Long, String> get() = modules.mapNotNull { module ->
         module.error?.let { module.id to it }
@@ -296,6 +301,8 @@ data class WorldPatch(
     val coreSources: List<WorldCoreSourceChange> = emptyList(),
     val paused: Boolean? = null,
     val mode: WorldEditMode = WorldEditMode.EDIT,
+    val addPipes: List<WorldBelt> = emptyList(),
+    val removePipes: List<WorldCell> = emptyList(),
 ) : Parcelable
 
 @Parcelize

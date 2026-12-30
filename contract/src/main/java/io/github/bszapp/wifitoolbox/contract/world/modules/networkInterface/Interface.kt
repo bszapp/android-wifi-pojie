@@ -18,6 +18,7 @@ object NetworkInterfaceModule : WorldModuleContract {
         CreateInterfaceAction,
         DeleteInterfaceAction,
         InterfaceModeAction,
+        InterfacePowerAction,
     )
 }
 
@@ -30,3 +31,4 @@ val NetworkInterfaceRadioRecipe = WorldRecipe(
 val CreateInterfaceAction = WorldAction("networkInterface.create")
 val DeleteInterfaceAction = WorldAction("networkInterface.delete")
 val InterfaceModeAction = WorldAction("networkInterface.mode")
+val InterfacePowerAction = WorldAction("networkInterface.power")

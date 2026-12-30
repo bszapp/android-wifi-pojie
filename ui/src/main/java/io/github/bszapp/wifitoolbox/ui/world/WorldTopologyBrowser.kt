@@ -96,6 +96,7 @@ private class Topology(val world: WorldSnapshot) {
     private val terminals = mutableMapOf<WorldPort, String>()
     private fun types(module: WorldModule?, port: WorldModulePort): String {
         val contract = module?.let { worldModuleContract(it.kind) } ?: return "未分配"
+        if (port.pipe) return "管口网络流"
         if (port.direction == LINE) return "不限类型"
         if (module.kind == ControlValveModule.kind && port.id == "logic") return FlowType.LOGIC.label
         val types = linkedSetOf<FlowType>()
@@ -122,9 +123,9 @@ private class Topology(val world: WorldSnapshot) {
 
     init {
         for (p in world.connections) {
-            val caption = if (p.belts.isNotEmpty()) "${p.belts.size}节带" else "${p.ports.size}个端口"
+            val caption = if (p.pipes.isNotEmpty()) "${p.pipes.size}节管线" else if (p.belts.isNotEmpty()) "${p.belts.size}节带" else "${p.ports.size}个端口"
             network.add(Node(p.id, Shape.Potential, "电位${p.id}", "$caption，${p.flows.size}条流",
-                "${p.ports.size}个端口，${p.belts.size}节带", p.flows))
+                "${p.ports.size}个端口，${p.belts.size}节带，${p.pipes.size}节管线", p.flows))
         }
         for (v in world.valves) {
             val a = byPort.getValue(v.input)
@@ -272,13 +273,13 @@ private class Topology(val world: WorldSnapshot) {
         return result
     }
 
-    fun initial(id: Long?, cell: WorldCell?, port: WorldPort?): String? {
+    fun initial(id: Long?, cell: WorldCell?, port: WorldPort?, pipe: Boolean): String? {
         val socket = sockets[port]
         if (socket != null) {
             val gate = gates[socket.external.moduleId]
             if (gate != null) return "V${gate.id}"
         }
-        return byCell[cell]?.id ?: firstByModule[id]
+        return if (pipe) world.connections.find { cell in it.pipes }?.id else byCell[cell]?.id ?: firstByModule[id]
     }
 
     // 展开单个电位时显示每条真实物理边，包括模块内合并的口和相邻带格。
@@ -316,6 +317,7 @@ private class Topology(val world: WorldSnapshot) {
                 } else diagram.connect(terminal, owner, link.directed, link.signal)
             }
         }
+        for (tile in p.pipes) add(WorldPhysicalEndpoint.Belt(tile, 1), "管线", tile.at())
         for (tile in p.belts) add(WorldPhysicalEndpoint.Belt(tile), "传送带", tile.at())
         // 物理边在快照内按端点编号规范化，排序与传输无关。仅为排版从最近的输出端向外分层。
         val neighbors = keys.values.associateWith { mutableListOf<String>() }
@@ -761,10 +763,10 @@ private fun DrawScope.drawNode(box: Rect, node: Node, selected: Boolean, p: Plan
 
 @Composable
 internal fun WorldTopologyBrowser(world: WorldSnapshot, selectedId: Long?, cell: WorldCell?,
-    selectedPort: WorldPort? = null, insets: PaddingValues = PaddingValues(0.dp), close: () -> Unit) {
+    selectedPort: WorldPort? = null, insets: PaddingValues = PaddingValues(0.dp), pipe: Boolean = false, close: () -> Unit) {
     val topology = remember(world) { Topology(world) }
     val p = plannerPaint()
-    val initial = topology.initial(selectedId, cell, selectedPort)
+    val initial = topology.initial(selectedId, cell, selectedPort, pipe)
     var picked by remember { mutableStateOf(initial) }
     var expanded by remember { mutableStateOf<String?>(null) }
     var overview by remember { mutableStateOf<Viewport?>(null) }
