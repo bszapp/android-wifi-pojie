@@ -1,6 +1,7 @@
 package io.github.bszapp.wifitoolbox.contract.world.modules.cardManager
 
 import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
+import io.github.bszapp.wifitoolbox.contract.world.NetworkSegment
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.WorldRecipe
 import io.github.bszapp.wifitoolbox.contract.world.WorldFlowRequirement
@@ -14,6 +15,7 @@ import io.github.bszapp.wifitoolbox.contract.world.WorldBeltEdge
 
 object CardManagerModule : WorldModuleContract {
     override val kind = CardManagerKind
+    override val defaultConfiguration = NetworkSegment("192.168.100.0/24", "fd00:100::/64")
     override val recipes = listOf(CardManagerManagedRecipe, CardManagerMonitorRecipe)
     override val ports = listOf(CardManagerInputPort, CardManagerOutputPort,
         WorldModulePort("lan", WorldModulePortDirection.OUTPUT, pipe = true))

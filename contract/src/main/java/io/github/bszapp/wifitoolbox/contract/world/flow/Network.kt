@@ -24,6 +24,7 @@ data class WorldLinkInfo(
     val signal: Int? = null, val security: String? = null, val androidSecurity: Int? = null,
     val standard: Int? = null, val speed: Int? = null, val txSpeed: Int? = null, val rxSpeed: Int? = null,
     val hidden: Boolean? = null, val mldAddress: String? = null, val mloId: Int? = null,
+    val ipv6: String? = null,
 ) : Parcelable
 
 @Parcelize

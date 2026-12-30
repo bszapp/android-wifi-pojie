@@ -179,6 +179,11 @@ private fun BlueprintProperties(device: BeltDevice) {
     Caption("朝向${device.turns * 90}度", size = 12, color = p.muted)
     fun Set<FlowType>.labels() = joinToString("，") { it.label }.ifEmpty { "未选择类型" }
     when (val config = device.configuration) {
+        is NetworkSegment -> {
+            Caption(if (config.enabled) "下游网段" else "下游已关闭", bold = true)
+            Caption(config.ipv4)
+            Caption(config.ipv6, lines = 3)
+        }
         is HotspotConfig -> {
             Caption(if (config.fixed) "上游固定IP" else "上游自动分配", bold = true)
             if (config.fixed) {

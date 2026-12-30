@@ -37,24 +37,23 @@ private class CardManagerRuntime(
         terminals = host.terminalManager(),
         deviceName = { host.androidService().getDeviceName() },
     )
-    private val managedBackend = CardManagedBackend(host.moduleId, controller)
+    private val router = NetworkRouter()
+    private val outlet = NetworkOutlet(host, "lan", router)
+    private val edge = NetworkEdge(host, router)
+    private val managedBackend = CardManagedBackend(host.moduleId, controller, edge::stationIpv6)
     private val monitorBackend = CardMonitorBackend(host.moduleId, controller)
     private val managedFlow: ManagedFlow = host.flows.managedBackend(host.moduleId, managedBackend)
     private val monitorFlow: MonitorFlow = host.flows.monitorBackend(host.moduleId, monitorBackend)
     private var managedPublication: WorldPublishedFlow? = null
     private var monitorPublication: WorldPublishedFlow? = null
 
-    private val router = NetworkRouter()
-    private val outlet = NetworkOutlet(host, "lan", router)
-    private val edge = NetworkEdge(host, router)
-    private val lan = NetworkSegment("192.168.100.0/24", "fd00:100::/64")
-
     override fun start() = controller.start(host::dispatch)
     override fun refresh() {
         val state = routingState()
         val network = if (state.recipe == CardManagerManagedRecipe) controller.state(host.moduleId)?.network else null
-        outlet.update(if (network != null) lan else null)
-        edge.station(state.outputName, network?.takeIf { outlet.active })
+        outlet.update(if (network != null) host.configuration as NetworkSegment else null)
+        edge.station(state.outputName, network, outlet.active)
+        router.forwardingError = edge.failure
         when (state.recipe) {
             CardManagerManagedRecipe -> {
                 host.flows.refreshManagedState(managedFlow)
@@ -107,9 +106,6 @@ private class CardManagerRuntime(
             CardManagerManagedRecipe -> managedPublication
             CardManagerMonitorRecipe -> monitorPublication
             else -> null
-        }
-        edge.failure?.let { error ->
-            if (matched.recipe == CardManagerManagedRecipe) return matched.copy(status = ModuleStatus.ERROR, error = error)
         }
         return if (matched.recipe != null && !outlet.active && publication?.demands?.value?.isNotEmpty() != true) {
             matched.copy(status = ModuleStatus.BLOCKED)

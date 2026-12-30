@@ -575,7 +575,8 @@ internal fun WorldFunctionPanel(
                 val summary = buildList {
                     add(if (input.available) input.link?.state ?: if (connected) "已连接" else "未连接" else "当前不可用")
                     input.link?.ssid?.takeIf(String::isNotBlank)?.let { add("网络:" + it.removeSurrounding("\"")) }
-                    input.link?.ipv4?.takeIf(String::isNotBlank)?.let { add("IP:" + it) }
+                    input.link?.ipv4?.takeIf(String::isNotBlank)?.let { add("IPv4地址：" + it) }
+                    input.link?.ipv6?.takeIf(String::isNotBlank)?.let { add("IPv6地址：" + it) }
                 }.joinToString("\n")
                 Card(Modifier.fillMaxWidth()) {
                     BasicComponent(title = input.displayName(), summary = summary,

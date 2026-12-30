@@ -63,6 +63,9 @@ internal class NetworkRouter : AutoCloseable {
         private fun now() = System.nanoTime() / 1_000_000
     }
     private var parent: NetworkFlow? = null
+    // 只有直接使用此出口的热点需要报告链路故障，局域网仍可独立运转。
+    @Volatile var forwardingError: String? = null
+    fun upstreamError(): String? = synchronized(lock) { parent?.router?.forwardingError }
     private val addresses = mutableMapOf<InetAddress, NetworkFlow>()
     private data class Route(val from: InetAddress, val to: InetAddress)
     private val replies = LinkedHashMap<Route, NetworkFlow>(32, .75f, true)
@@ -99,12 +102,19 @@ internal class NetworkRouter : AutoCloseable {
 
     fun bind(v4: InetAddress?, v6: InetAddress?, send: ((ByteArray) -> Boolean)?, nameservers: List<String> = emptyList()) = synchronized(lock) {
         dns = nameservers
-        fragments.clear()
+        // IPv6路由通告晚于DHCP到达，不能因此中断已建立的IPv4会话。
+        if (v4 != external[0] || send == null) {
+            fragments.clear()
+            sessions.clear()
+            forwarded.clear()
+        } else if (v6 != external[1]) {
+            fragments.keys.removeAll { it.src.address.size == 16 }
+            sessions.keys.removeAll { it.key.v6 }
+            forwarded.keys.removeAll { it.inside.ip.address.size == 16 }
+        }
         external[0] = v4
         external[1] = v6
         output = send
-        sessions.clear()
-        forwarded.clear()
     }
 
     fun publicIp(v6: Boolean): String? = synchronized(lock) {

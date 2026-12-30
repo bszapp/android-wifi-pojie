@@ -10,13 +10,16 @@ import io.github.bszapp.wifitoolbox.service.world.flow.managed.ManagedState
 internal class CardManagedBackend(
     private val module: Long,
     private val controller: CardManagerController,
+    private val ipv6: (String) -> String?,
 ) : ManagedFlowBackend {
     override fun accepts(endpoint: Long): Boolean =
         endpoint == module && controller.acceptsManaged(endpoint)
 
     override fun state(endpoint: Long): ManagedState? {
         check(accepts(endpoint)) { "MANAGED输入已移除" }
-        return controller.state(endpoint)
+        val state = controller.state(endpoint) ?: return null
+        val address = state.network?.ip?.let(ipv6) ?: return state
+        return state.copy(link = state.link?.copy(ipv6 = address))
     }
 
     override fun execute(

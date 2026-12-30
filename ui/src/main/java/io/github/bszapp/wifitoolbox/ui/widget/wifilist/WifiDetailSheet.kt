@@ -744,6 +744,7 @@ private fun WifiConnectionInfoPage(
                 info.txSpeed?.let { add("发送链路速率" to "$it Mbps") }
                 info.rxSpeed?.let { add("接收链路速率" to "$it Mbps") }
                 info.ipv4?.let { add("IPv4地址" to it) }
+                info.ipv6?.let { add("IPv6地址" to it) }
                 info.hidden?.let { add("隐藏网络" to if (it) "是" else "否") }
                 info.mldAddress?.let { add("AP MLD地址" to it) }
                 info.mloId?.let { add("MLO Link ID" to it.toString()) }

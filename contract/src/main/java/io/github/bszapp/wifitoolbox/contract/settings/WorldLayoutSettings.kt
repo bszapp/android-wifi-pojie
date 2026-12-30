@@ -120,9 +120,9 @@ private fun WorldLayout.validatePlacement() {
 private const val DEFAULT_WORLD_LAYOUT = """
 {
     "modules": [
-        {"kind":"cardManager","name":"网卡管理器","x":8,"y":0,"turns":3},
+        {"kind":"cardManager","name":"网卡管理器","x":8,"y":0,"turns":3,"configuration":{"ipv4":"192.168.100.0/24","ipv6":"fd00:100::/64","enabled":true}},
         {"kind":"scanner","name":"扫描控制器","x":8,"y":-3,"turns":3},
-        {"kind":"cardManager","name":"网卡管理器","x":8,"y":3,"turns":3},
+        {"kind":"cardManager","name":"网卡管理器","x":8,"y":3,"turns":3,"configuration":{"ipv4":"192.168.100.0/24","ipv6":"fd00:100::/64","enabled":true}},
         {"kind":"androidNetwork","name":"Android网络管理","x":-6,"y":9,"turns":0,"coreOwned":true},
         {"kind":"networkInterface","name":"wlan0","x":-6,"y":12,"turns":0,"coreOwned":true},
         {"kind":"networkInterface","name":"wlan1","x":-6,"y":15,"turns":0,"coreOwned":true},
@@ -238,6 +238,7 @@ private fun NetworkSegment.json() = JSONObject().put("ipv4", ipv4).put("ipv6", i
 private fun JSONObject.segment() = NetworkSegment(getString("ipv4"), getString("ipv6"), getBoolean("enabled"))
 
 private fun WorldConfiguration.json(): JSONObject = when (this) {
+    is NetworkSegment -> json()
     is HotspotConfig -> JSONObject().put("outputs", JSONArray().apply { outputs.forEach { put(it.json()) } })
         .put("accessPoints", JSONArray().apply {
             for (ap in accessPoints) put(JSONObject().put("input", ap.input).put("segment", ap.segment.json())
@@ -263,6 +264,7 @@ private fun JSONObject.configuration(default: WorldConfiguration?): WorldConfigu
         List(values.length()) { FlowType.valueOf(values.getString(it)) }.toSet()
     }
     return when (default) {
+        is NetworkSegment -> segment()
         is HotspotConfig -> HotspotConfig(List(3) { getJSONArray("outputs").getJSONObject(it).segment() },
             getJSONArray("accessPoints").let { aps -> List(aps.length()) { i ->
                 val ap = aps.getJSONObject(i)

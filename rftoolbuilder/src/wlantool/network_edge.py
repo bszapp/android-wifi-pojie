@@ -31,6 +31,7 @@ class Channel:
         self.path = path
         with open(path + '/control') as stream:
             self.cfg = json.loads(stream.readline())
+        self.forward = self.cfg.get('forward', True)
         self.rx = open(path + '/rx', 'wb', buffering=0)
         self.tx = open(path + '/tx', 'rb', buffering=0)
         self.lock = threading.Lock()
@@ -72,6 +73,9 @@ class Channel:
                 at += size + 2
                 if frame[:1] == b'{':
                     event = json.loads(frame)
+                    if event.get('op') == 'forward':
+                        self.forward = event['active']
+                        continue
                     wait = self.pending.get(event['id'])
                     if wait:
                         wait.put_nowait(event)
@@ -361,11 +365,13 @@ def packet_loop(bus, resources):
     from scapy.layers.l2 import Ether, ARP
     from scapy.layers.inet import IP as V4, UDP
     from scapy.layers.inet6 import (IPv6, ICMPv6ND_RA, ICMPv6ND_RS, ICMPv6ND_NS, ICMPv6ND_NA,
-                                   ICMPv6NDOptPrefixInfo, ICMPv6NDOptSrcLLAddr, ICMPv6NDOptDstLLAddr)
+                                   ICMPv6NDOptPrefixInfo, ICMPv6NDOptSrcLLAddr, ICMPv6NDOptDstLLAddr,
+                                   ICMPv6NDOptRDNSS)
     from scapy.layers.dhcp import BOOTP, DHCP
     cfg = bus.cfg
     dev = cfg['iface']
     ap = cfg['mode'] == 'ap'
+    forwarding = ap
     if ap:
         proc = start_ap(cfg, bus.path, resources)
         net = NET(cfg['v4'])
@@ -379,15 +385,22 @@ def packet_loop(bus, resources):
         net = NET(own+'/'+str(cfg['prefix']), strict=False)
         own6 = None
         prefix = None
-        if not cfg['owned']:
-            raise ValueError('网卡地址已由其他会话管理')
-        # 转交当前会话自己添加的租约，避免内核同时响应同一地址的TCP连接。
         addr = own+'/'+str(cfg['prefix'])
-        run('ip', 'addr', 'del', addr, 'dev', dev)
-        def restore():
-            if 'Connected to' in run('iw', 'dev', dev, 'link'):
+
+        def set_forwarding(active):
+            nonlocal forwarding
+            if forwarding == active:
+                return
+            if active:
+                # DHCP可能续租网卡原有地址。转发期间统一交给包通道，避免内核同时响应。
+                run('ip', 'addr', 'del', addr, 'dev', dev)
+            elif not cfg['owned'] or 'Connected to' in run('iw', 'dev', dev, 'link'):
+                # 断开下游时归还地址，原有地址在断网后也需要恢复。
                 cleanup('ip', 'addr', 'add', addr, 'dev', dev)
-        resources.callback(restore)
+            forwarding = active
+
+        resources.callback(set_forwarding, False)
+        set_forwarding(bus.forward)
         bus.ask('link', v4=own, dns=cfg['dns'])
     link = resources.enter_context(socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)))
     link.bind((dev, 0))
@@ -511,34 +524,78 @@ def packet_loop(bus, resources):
         reply = IPv6(src=ll, dst=packet[IPv6].src)/UDP(sport=547, dport=546)/response
         emit(source, bytes(reply), b'\x86\xdd')
 
+    # 一条WiFi链路可能通告多个前缀，独立跟踪地址、默认路由和DNS的有效期。
+    prefixes, gateways, resolvers = {}, {}, {}
+    announced = (None, ())
+    on_link = True
+    refresh_at = float('inf')
+
+    def refresh_ipv6():
+        nonlocal prefix, own6, announced, on_link, refresh_at
+        now = clock()
+        for records in (prefixes, gateways, resolvers):
+            for key, until in list(records.items()):
+                if until <= now:
+                    del records[key]
+        if routes.get(6) not in gateways:
+            routes[6] = next(iter(gateways), None)
+        # 优先使用可路由的公网前缀。同一前缀的通告续期不改变地址。
+        candidate = min(prefixes, key=lambda n: (not n[0].network_address.is_global, n[0] != prefix), default=None)
+        if not candidate:
+            prefix = own6 = None
+        else:
+            selected, on_link = candidate
+            if selected != prefix:
+                prefix = selected
+                own6 = str(prefix.network_address + int.from_bytes(os.urandom(8), 'big'))
+        refresh_at = min([*prefixes.values(), *gateways.values(), *resolvers.values()], default=float('inf'))
+        current = (own6, tuple(resolvers) if own6 else ())
+        if announced != current:
+            bus.ask('link', v4=own, v6=own6 or '', dns=cfg['dns']+list(current[1]))
+            announced = current
+
     def advertise():
         opts = ICMPv6NDOptSrcLLAddr(lladdr=hw)
         if ap:
             msg = IPv6(src=ll, dst='ff02::1', hlim=255)/ICMPv6ND_RA(routerlifetime=1800, M=1, O=1)/opts/ICMPv6NDOptPrefixInfo(
                 prefix=str(prefix.network_address), prefixlen=prefix.prefixlen, L=1, A=int(prefix.prefixlen == 64), validlifetime=3600, preferredlifetime=1800)
+            servers = [ip for ip in bus.ask('dns')['servers'] if IP(ip).version == 6]
+            if servers:
+                msg /= ICMPv6NDOptRDNSS(lifetime=90, dns=servers[:3])
             emit(b'\x33\x33\x00\x00\x00\x01', bytes(msg), b'\x86\xdd')
-        elif own6 is None:
+        elif own6 is None or not routes.get(6):
             msg = IPv6(src=ll, dst='ff02::2', hlim=255)/ICMPv6ND_RS()/opts
             emit(b'\x33\x33\x00\x00\x00\x02', bytes(msg), b'\x86\xdd')
 
     def neighbor(frame, source):
-        nonlocal own6, prefix
         packet = Ether(frame)
         src = packet[IPv6].src
         if packet[IPv6].hlim != 255:
             return
         if ap and ICMPv6ND_RS in packet:
             advertise()
-        if not ap and ICMPv6ND_RA in packet and ICMPv6NDOptPrefixInfo in packet:
-            info = packet[ICMPv6NDOptPrefixInfo]
-            if info.prefixlen == 64 and info.A and info.validlifetime and IP(src).is_link_local:
-                prefix = NET(info.prefix+'/64')
-                # 独立的接口标识，避免与内核的自动配置地址冲突。
-                if own6 is None or IP(own6) not in prefix:
-                    own6 = str(prefix.network_address + int.from_bytes(os.urandom(8), 'big'))
-                    bus.ask('link', v4=own, v6=own6, dns=cfg['dns'])
-                routes[6] = src
-                remember(src, source)
+        if not ap and ICMPv6ND_RA in packet and IP(src).is_link_local:
+            now = clock()
+            ra = packet[ICMPv6ND_RA]
+            gateways[src] = now + ra.routerlifetime
+            remember(src, source)
+            option = ra.payload
+            while option:
+                if isinstance(option, ICMPv6NDOptPrefixInfo) and option.prefixlen == 64 and option.A:
+                    subnet = NET(option.prefix+'/64', strict=False)
+                    if not subnet.network_address.is_link_local and not subnet.network_address.is_multicast:
+                        for key in list(prefixes):
+                            if key[0] == subnet:
+                                del prefixes[key]
+                        prefixes[(subnet, bool(option.L))] = now + option.validlifetime
+                elif isinstance(option, ICMPv6NDOptRDNSS):
+                    for addr6 in option.dns:
+                        ip = IP(addr6)
+                        if not (ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_loopback):
+                            resolvers[str(ip)] = now + option.lifetime
+                option = option.payload
+            refresh_ipv6()
+            return
         if not ap and ICMPv6ND_NA in packet:
             target = packet[ICMPv6ND_NA].tgt
             if target in backlog:
@@ -563,6 +620,8 @@ def packet_loop(bus, resources):
              bytes(msg/ICMPv6NDOptDstLLAddr(lladdr=hw)), b'\x86\xdd')
 
     def receive(frame):
+        if not forwarding and not (len(frame) >= 55 and frame[12:14] == b'\x86\xdd' and frame[20] == 58 and frame[54] in (134, 135, 136)):
+            return
         if len(frame) < 34 or frame[6:12] == mac:
             return
         source = frame[6:12]
@@ -617,7 +676,9 @@ def packet_loop(bus, resources):
         v6 = data[0] >> 4 == 6
         target = IP(data[24:40] if v6 else data[16:20])
         addr = str(target)
-        if not ap and target not in (prefix if v6 else net):
+        if not forwarding or (v6 and not own6):
+            return
+        if not ap and (target not in (prefix if v6 else net) or (v6 and not on_link)):
             addr = routes.get(6) if v6 else cfg['gateway']
         if not addr:
             return
@@ -637,6 +698,11 @@ def packet_loop(bus, resources):
 
     next_ad = 0
     while True:
+        if not ap:
+            if bus.forward != forwarding:
+                set_forwarding(bus.forward)
+            if clock() >= refresh_at:
+                refresh_ipv6()
         if proc and proc.poll() is not None:
             raise RuntimeError('hostapd启动失败或已退出')
         if clock() >= next_ad:

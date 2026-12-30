@@ -19,7 +19,12 @@ private class HotspotRuntime(private val host: WorldModuleHost) : WorldServiceMo
     @Volatile private var state = WorldModuleRoutingState()
 
     override fun setContainerAvailable(available: Boolean) { this.available = available }
-    override fun routingState() = state
+    override fun routingState(): WorldModuleRoutingState {
+        val snapshot = state
+        val fault = router.upstreamError() ?: return snapshot
+        return snapshot.copy(status = ModuleStatus.ERROR, outputName = null,
+            error = listOfNotNull(snapshot.error, "上游网络转发失败，$fault").joinToString("，"))
+    }
 
     override fun refresh() {
         val config = host.configuration as HotspotConfig

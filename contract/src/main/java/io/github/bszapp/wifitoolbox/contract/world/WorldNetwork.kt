@@ -43,7 +43,7 @@ class NetworkPrefix(value: String, val bits: Int) {
 }
 
 @Parcelize
-data class NetworkSegment(val ipv4: String, val ipv6: String, val enabled: Boolean = true) : Parcelable {
+data class NetworkSegment(val ipv4: String, val ipv6: String, val enabled: Boolean = true) : WorldConfiguration {
     init {
         NetworkPrefix(ipv4, 32)
         NetworkPrefix(ipv6, 128)

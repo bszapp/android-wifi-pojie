@@ -21,11 +21,23 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
     @Volatile var failure: String? = null
         private set
 
-    fun station(name: String?, network: ManagedNetwork?) {
+    @Volatile private var stationAddresses: Pair<String, String?>? = null
+    private var forwarding = false
+
+    fun stationIpv6(ip: String): String? = stationAddresses?.takeIf { it.first == ip }?.second
+
+    fun station(name: String?, network: ManagedNetwork?, active: Boolean) {
         if (name == null || network == null) return close()
-        start(JSONObject().put("mode", "station").put("iface", name).put("ip", network.ip)
+        val config = JSONObject().put("mode", "station").put("iface", name).put("ip", network.ip)
             .put("prefix", network.prefix).put("gateway", network.gateway).put("owned", network.owned)
-            .put("dns", JSONArray(network.dns)), null)
+            .put("dns", JSONArray(network.dns))
+        // WiFi关联期间持续发现IPv6。增减下游只切换转发，保留同一IPv6地址。
+        if (forwarding != active && failure != null) close()
+        start(config, null, active)
+        if (forwarding != active) {
+            val change = JSONObject().put("op", "forward").put("active", active)
+            if (running?.commands?.offer(change.toString().toByteArray()) == true) forwarding = active
+        }
     }
 
     fun hotspot(name: String, config: WirelessAccessPoint) {
@@ -36,7 +48,7 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
             .put("v4", config.segment.ipv4).put("v6", config.segment.ipv6), config.segment)
     }
 
-    private fun start(config: JSONObject, segment: NetworkSegment?) {
+    private fun start(config: JSONObject, segment: NetworkSegment?, active: Boolean = true) {
         val signature = config.toString()
         if (key == signature) return
         close()
@@ -44,7 +56,8 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
         val session = Session(segment)
         running = session
         try {
-            session.start(signature)
+            forwarding = active
+            session.start(config.put("forward", active).toString())
         } catch (e: Exception) {
             session.close()
             failure = e.message ?: "网卡通道启动失败"
@@ -159,9 +172,17 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
             val reply = JSONObject()
             when (q.getString("op")) {
                 "error" -> fail(q.getString("reason"))
-                "link" -> router.bind(numericAddress(q.getString("v4")),
-                    q.optString("v6").takeIf { it.isNotEmpty() }?.let(::numericAddress), packets::offer,
-                    q.optJSONArray("dns")?.let { addresses -> List(addresses.length()) { addresses.getString(it) } }.orEmpty())
+                "link" -> {
+                    check(segment == null)
+                    val ipv4 = q.getString("v4")
+                    val ipv6 = q.optString("v6").takeIf { it.isNotEmpty() }
+                    router.bind(numericAddress(ipv4), ipv6?.let(::numericAddress), packets::offer,
+                        q.optJSONArray("dns")?.let { addresses -> List(addresses.length()) { addresses.getString(it) } }.orEmpty())
+                    if (stationAddresses != (ipv4 to ipv6)) {
+                        stationAddresses = ipv4 to ipv6
+                        host.dispatch {}
+                    }
+                }
                 "dns" -> reply.put("servers", JSONArray(router.dnsServers()))
                 "leave" -> clients.remove(q.getString("client"))?.close()
                 "local" -> reply.put("found", router.lookup(numericAddress(q.getString("ip"))) != null)
@@ -191,7 +212,10 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
                 directory.delete()
             }
             clients.values.forEach { it.close() }
-            if (segment == null) router.bind(null, null, null)
+            if (segment == null) {
+                stationAddresses = null
+                router.bind(null, null, null)
+            }
         }
     }
 }
