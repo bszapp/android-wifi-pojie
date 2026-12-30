@@ -340,7 +340,7 @@ def start_ap(cfg, path, resources):
     net = NET(cfg['v4'])
     gateway = str(net[-2])
     name = path + '/hostapd.conf'
-    content = hostapd_config(cfg)
+    content = hostapd_config(cfg) + 'ctrl_interface=' + path + '/ctrl\n'
     with open(name, 'x', encoding='utf8') as conf:
         conf.write(content)
     resources.callback(os.unlink, name)
@@ -359,6 +359,64 @@ def start_ap(cfg, path, resources):
     run('ip', 'addr', 'add', addr, 'dev', dev)
     resources.callback(cleanup, 'ip', 'addr', 'del', addr, 'dev', dev)
     return process
+
+
+def radio_monitor(bus, hw, leases, names, stop):
+    """Read hostapd's own association table off the packet loop. Leases can outlive a station."""
+    dev = bus.cfg['iface']
+    local = bus.path + '/monitor'
+    remote = bus.path + '/ctrl/' + dev
+
+    def query(sock, command):
+        sock.send(command.encode())
+        return sock.recv(16384).decode('utf8', 'replace').splitlines()
+
+    def fields(lines):
+        return dict(line.split('=', 1) for line in lines if '=' in line)
+
+    def report(sock):
+        status = fields(query(sock, 'STATUS'))
+        if 'state' not in status:
+            raise ValueError('hostapd状态不可用')
+        rows = {}
+        seen = set()
+        line = query(sock, 'STA-FIRST')
+        while line and line[0] != 'FAIL' and not stop.is_set():
+            mac = line[0].lower()
+            if mac in seen or len(mac) != 17:
+                raise ValueError('关联表已变化')
+            seen.add(mac)
+            info = fields(line[1:])
+            if '[AUTHORIZED]' in info.get('flags', ''):
+                rows[mac] = dict(online=True, seconds=info.get('connected_time'), signal=info.get('signal'), ips=[])
+            line = query(sock, 'STA-NEXT ' + mac)
+        for key, ip in leases.copy().items():
+            mac = bytes.fromhex(key[:12]).hex(':')
+            rows.setdefault(mac, dict(online=False, ips=[]))['ips'].append(ip)
+        clients = []
+        for mac, row in rows.items():
+            clients.append(dict(row, mac=mac, name=names.get(mac, '')))
+        # The channel uses a two-byte length. Publish only complete snapshots on the other side.
+        header = dict(op='radio', iface=dev, state=status['state'], mac=status.get('bssid[0]', hw),
+                      channel=status.get('channel'), freq=status.get('freq'))
+        for i in range(0, max(1, len(clients)), 24):
+            bus.write(json.dumps(dict(header, first=i == 0, last=i+24 >= len(clients),
+                                      clients=clients[i:i+24]), ensure_ascii=False).encode())
+
+    while not stop.is_set():
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(1)
+                sock.bind(local)
+                sock.connect(remote)
+                while not stop.is_set():
+                    report(sock)
+                    stop.wait(2)
+        except (OSError, ValueError):
+            stop.wait(1)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(local)
 
 
 def packet_loop(bus, resources):
@@ -409,6 +467,14 @@ def packet_loop(bus, resources):
     ident = int.from_bytes(bytes([mac[0] ^ 2]) + mac[1:3] + b'\xff\xfe' + mac[3:], 'big')
     ll = str(IP(int(IP('fe80::')) + ident))
     nodes, routes, clients, expires, backlog = {}, {}, {}, {}, {}
+    names = {}
+    if ap:
+        stop = threading.Event()
+        monitor = threading.Thread(target=radio_monitor, args=(bus, hw, clients, names, stop), daemon=True)
+        monitor.start()
+        resources.callback(monitor.join, 1.5)
+        resources.callback(stop.set)
+
     def emit(dst, payload, typ):
         link.send(dst + mac + typ + payload)
 
@@ -442,6 +508,8 @@ def packet_loop(bus, resources):
         if addr:
             nodes.pop(addr, None)
             expires.pop(token, None)
+            if not any(key.startswith(token[:12]) for key in clients):
+                names.pop(bytes.fromhex(token[:12]).hex(':'), None)
             bus.ask('leave', client=token)
 
     def dhcp(frame, source):
@@ -456,6 +524,11 @@ def packet_loop(bus, resources):
             return leave(source.hex()+'4')
         if message not in (1, 3):
             return
+        hostname = opts.get('hostname')
+        if isinstance(hostname, bytes):
+            name = ''.join(c for c in hostname.decode('utf8', 'replace') if c.isprintable()).strip()
+            if name:
+                names[source.hex(':')] = name[:64]
         asked = opts.get('requested_addr', pkt[BOOTP].ciaddr)
         wanted = '' if asked == '0.0.0.0' else asked
         try:

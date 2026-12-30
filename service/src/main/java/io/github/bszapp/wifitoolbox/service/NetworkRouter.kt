@@ -11,7 +11,8 @@ internal data class PortLease(
 )
 
 /** 供给随需求销毁。地址申请和虚拟端口登记均不需要终端。 */
-internal class NetworkFlow(val router: NetworkRouter, val segment: NetworkSegment) : WorldFlow, AutoCloseable {
+internal class NetworkFlow(val router: NetworkRouter, val segment: NetworkSegment, val port: String? = null) : WorldFlow, AutoCloseable {
+    var assignedAt = 0L
     var ipv4: InetAddress? = null
     var ipv6: InetAddress? = null
     var child: NetworkRouter? = null
@@ -44,7 +45,7 @@ internal class NetworkOutlet(private val host: WorldModuleHost, private val port
             pub.withdraw(id)
             clients.remove(id)?.close()
         }
-        for (id in demands) pub.supply(id, clients.getOrPut(id) { NetworkFlow(router, segment) })
+        for (id in demands) pub.supply(id, clients.getOrPut(id) { NetworkFlow(router, segment, port) })
     }
     fun close() {
         output?.close()
@@ -55,7 +56,7 @@ internal class NetworkOutlet(private val host: WorldModuleHost, private val port
     }
 }
 
-internal class NetworkRouter : AutoCloseable {
+internal class NetworkRouter(private val name: String = "路由器") : AutoCloseable {
     companion object {
         // 只在内存中查表及修改包头，实际收发在锁外。
         private val lock = Any()
@@ -117,6 +118,19 @@ internal class NetworkRouter : AutoCloseable {
         output = send
     }
 
+    fun status(radios: List<RouterRadio>): RouterStatus = synchronized(lock) {
+        val top = root()
+        val time = now()
+        val wired = addresses.values.toSet().mapNotNull { flow ->
+            val port = flow.port ?: return@mapNotNull null
+            RouterClient(port, flow.child?.name ?: "管线设备",
+                listOfNotNull(flow.ipv4?.hostAddress, flow.ipv6?.hostAddress),
+                (time - flow.assignedAt) / 1000)
+        }
+        RouterStatus(parent?.ipv4?.hostAddress, parent?.ipv6?.hostAddress,
+            top.external[0]?.hostAddress, top.external[1]?.hostAddress, top.dns.toList(), wired, radios)
+    }
+
     fun publicIp(v6: Boolean): String? = synchronized(lock) {
         val root = root()
         (root.external[if (v6) 1 else 0] ?: parent?.address(v6))?.hostAddress
@@ -174,6 +188,7 @@ internal class NetworkRouter : AutoCloseable {
             sessions.values.removeAll { it.inside.ip == old }
             fragments.clear()
         }
+        if (client.ipv4 == null && client.ipv6 == null) client.assignedAt = now()
         client.ipv4 = a
         client.ipv6 = b
         if (a != null) addresses[a] = client

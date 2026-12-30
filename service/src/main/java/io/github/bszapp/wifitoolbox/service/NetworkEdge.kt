@@ -17,7 +17,11 @@ import kotlin.concurrent.thread
 /** 仅在实体边界创建。控制FIFO传入会话参数，双向二进制FIFO传送整包及少量请求响应。 */
 internal class NetworkEdge(private val host: WorldModuleHost, private val router: NetworkRouter) : AutoCloseable {
     private var key: String? = null
-    private var running: Session? = null
+    @Volatile private var running: Session? = null
+    fun radioStatus(): RouterRadio? {
+        val sample = running?.radio ?: return null
+        return sample.second.takeIf { System.nanoTime() - sample.first < 8_000_000_000L }
+    }
     @Volatile var failure: String? = null
         private set
 
@@ -168,9 +172,31 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
             }
         }
 
+        @Volatile var radio: Pair<Long, RouterRadio>? = null
+        private val stations = mutableListOf<RouterClient>()
+
+        private fun readRadio(q: JSONObject) {
+            check(segment != null)
+            if (q.getBoolean("first")) stations.clear()
+            val input = q.getString("iface")
+            val rows = q.getJSONArray("clients")
+            for (i in 0 until rows.length()) {
+                val row = rows.getJSONObject(i)
+                val ips = row.getJSONArray("ips")
+                stations += RouterClient(input, row.getString("name"), List(ips.length()) { ips.getString(it) },
+                    row.optString("seconds").toLongOrNull(), row.getString("mac"),
+                    row.optString("signal").toIntOrNull(), row.getBoolean("online"))
+            }
+            if (q.getBoolean("last")) {
+                radio = System.nanoTime() to RouterRadio(input, q.getString("state"), q.getString("mac"),
+                    q.optString("channel").toIntOrNull(), q.optString("freq").toIntOrNull(), stations.toList())
+            }
+        }
+
         private fun control(q: JSONObject): JSONObject {
             val reply = JSONObject()
             when (q.getString("op")) {
+                "radio" -> readRadio(q)
                 "error" -> fail(q.getString("reason"))
                 "link" -> {
                     check(segment == null)

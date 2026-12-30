@@ -46,6 +46,8 @@ import io.github.bszapp.wifitoolbox.ui.world.modules.capture.PcapPasswordScreen
 import io.github.bszapp.wifitoolbox.ui.world.modules.securityAudit.PskSecurityAuditHistoryScreen
 import io.github.bszapp.wifitoolbox.ui.screen.HomeScreen
 import io.github.bszapp.wifitoolbox.ui.world.WorldFunctionsScreen
+import io.github.bszapp.wifitoolbox.ui.world.modules.RouterPage
+import io.github.bszapp.wifitoolbox.ui.world.modules.RouterDestination
 import io.github.bszapp.wifitoolbox.ui.world.WorldRoutesScreen
 import io.github.bszapp.wifitoolbox.ui.screen.LogScreen
 import io.github.bszapp.wifitoolbox.ui.screen.SettingsScreen
@@ -169,6 +171,7 @@ fun DefaultUI(
                                     snackbarHostState = snackbarHostState,
                                 )
                             }
+                            entry<RouterPage> { page -> RouterDestination(viewModel.world, page) }
                             entry<Route.WifiMode> { WifiModeScreen(viewModel) }
                             entry<Route.PcapParser> { route ->
                                 // 已出栈的页面在退出动画期间仍会重组，继续持有其原来的显示快照。

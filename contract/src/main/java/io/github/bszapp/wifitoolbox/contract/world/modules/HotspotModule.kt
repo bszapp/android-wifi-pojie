@@ -4,7 +4,7 @@ import io.github.bszapp.wifitoolbox.contract.world.*
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection.*
 
 object HotspotModule : WorldModuleContract {
-    override val kind = ModuleKind("hotspot", "热点管理器")
+    override val kind = ModuleKind("hotspot", "路由器", panel = true)
     val outlets = listOf("lan1", "lan2", "lan3")
     override val ports = listOf(WorldModulePort("interface", INPUT), WorldModulePort("wan", INPUT, pipe = true)) +
         outlets.map { WorldModulePort(it, OUTPUT, pipe = true) }

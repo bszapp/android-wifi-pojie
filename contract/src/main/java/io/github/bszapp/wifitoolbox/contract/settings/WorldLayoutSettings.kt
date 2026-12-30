@@ -217,7 +217,8 @@ private fun JSONObject.layout(): WorldLayout {
             val kind = kinds.getValue(m.getString("kind"))
             val config = m.optJSONObject("configuration")?.configuration(worldModuleContract(kind).defaultConfiguration)
             WorldModuleAddition(kind, m.getInt("x"), m.getInt("y"), m.getInt("turns"),
-                m.getString("name"), config, m.optBoolean("coreOwned"))
+                m.getString("name").let { if (config is HotspotConfig && it == "热点管理器") kind.label else it },
+                config, m.optBoolean("coreOwned"))
         },
         List(belts.length()) { i ->
             val cell = belts.getJSONArray(i)

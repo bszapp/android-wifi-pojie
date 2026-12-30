@@ -1,5 +1,8 @@
 package io.github.bszapp.wifitoolbox.service.world.modules
 
+import android.os.ParcelFileDescriptor
+import android.os.Parcelable
+import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.world.*
 import io.github.bszapp.wifitoolbox.contract.world.modules.HotspotModule
 import io.github.bszapp.wifitoolbox.service.*
@@ -11,14 +14,26 @@ internal object HotspotServiceModule : WorldServiceModuleFactory {
 
 private class HotspotRuntime(private val host: WorldModuleHost) : WorldServiceModule {
     override val contract = HotspotModule
-    private val router = NetworkRouter()
+    private val router = NetworkRouter("路由器（${host.moduleId}）")
+    @Volatile private var publishedEdges = emptyList<NetworkEdge>()
     private val outlets = contract.outlets.map { NetworkOutlet(host, it, router) }
     private val edges = mutableMapOf<String, NetworkEdge>()
     private var current: HotspotConfig? = null
     private var available = false
     @Volatile private var state = WorldModuleRoutingState()
 
-    override fun setContainerAvailable(available: Boolean) { this.available = available }
+    // 冷启动时没有容器操作回调。维护结束也可能是卸载或安装失败。
+    override fun start() = setContainerAvailable(true)
+    override fun setContainerAvailable(available: Boolean) {
+        this.available = available && host.terminalManager().isContainerSystemInstalled()
+    }
+
+    override fun request(request: Parcelable, attachment: ParcelFileDescriptor?): ParcelFileDescriptor? {
+        if (request !is ReadRouterStatus) return null
+        require(attachment == null)
+        return PagedDataTransport.encode(router.status(publishedEdges.mapNotNull { it.radioStatus() }))
+    }
+
     override fun routingState(): WorldModuleRoutingState {
         val snapshot = state
         val fault = router.upstreamError() ?: return snapshot
@@ -66,6 +81,7 @@ private class HotspotRuntime(private val host: WorldModuleHost) : WorldServiceMo
             edge.hotspot(name, ap)
             edge.failure?.let { errors += "${name}，$it" }
         }
+        publishedEdges = edges.values.toList()
         state = WorldModuleRoutingState(interfaceInputs = names,
             outputName = if (errors.isEmpty()) upstream?.ipv4?.hostAddress else null,
             recipe = contract.recipes.single(), error = errors.takeIf { it.isNotEmpty() }?.joinToString("，"),
@@ -78,6 +94,7 @@ private class HotspotRuntime(private val host: WorldModuleHost) : WorldServiceMo
 
     override fun close() {
         edges.values.forEach { it.close() }
+        publishedEdges = emptyList()
         edges.clear()
         outlets.forEach { it.close() }
         router.close()
