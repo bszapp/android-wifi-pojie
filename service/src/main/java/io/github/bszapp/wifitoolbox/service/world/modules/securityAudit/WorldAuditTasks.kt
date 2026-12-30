@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import io.github.bszapp.wifitoolbox.contract.task.*
 import io.github.bszapp.wifitoolbox.contract.wifilist.createScanResultCompat
+import io.github.bszapp.wifitoolbox.contract.world.WorldConfiguration
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldNetwork
 internal class WorldAuditTasks(
     private val flows: WorldModuleFlows,
@@ -18,7 +19,7 @@ internal class WorldAuditTasks(
     private val logs: ModuleTaskLogs,
     private val reportError: (String, Throwable) -> Unit,
     private val module: Long,
-    private val configuration: () -> PskSecurityAuditConfig,
+    private val configuration: () -> WorldConfiguration?,
     private val onChanged: () -> Unit,
 ) : AutoCloseable {
     private val lock = Any()
@@ -61,10 +62,11 @@ internal class WorldAuditTasks(
         return config.copy(selectedInterfaces = emptyList())
     }
 
-    private fun currentConfig(): PskSecurityAuditConfig = normalize(configuration())
+    private fun currentConfig(): PskSecurityAuditConfig =
+        normalize(configuration() as? PskSecurityAuditConfig ?: PskSecurityAuditConfig())
 
-    fun configure(config: PskSecurityAuditConfig) {
-        val normalized = normalize(config)
+    fun configure(config: WorldConfiguration?) {
+        val normalized = normalize(config as? PskSecurityAuditConfig ?: PskSecurityAuditConfig())
         val target = synchronized(lock) {
             if (lastAppliedConfig == normalized) return
             lastAppliedConfig = normalized

@@ -1,17 +1,14 @@
 package io.github.bszapp.wifitoolbox.service.world.modules.securityAudit
 
-import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.*
-
 import android.os.ParcelFileDescriptor
 import android.os.Parcelable
-import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
-import io.github.bszapp.wifitoolbox.contract.task.TaskLogTransport
-import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
+import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldManagedInputState
 import io.github.bszapp.wifitoolbox.contract.world.flow.WorldScan
-import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.*
-import io.github.bszapp.wifitoolbox.contract.wifilist.SavedWifiList
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.SecurityAuditInputPort
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.SecurityAuditModule
+import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.SecurityAuditScanAction
 import io.github.bszapp.wifitoolbox.service.FlowCommandResult
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldModuleHost
 import io.github.bszapp.wifitoolbox.service.world.modules.WorldServiceModule
@@ -43,15 +40,23 @@ private class SecurityAuditRuntime(
         logs = host.taskLogs(),
         reportError = host::report,
         module = module,
-        configuration = { host.configuration as PskSecurityAuditConfig },
+        configuration = { host.configuration },
         onChanged = host::notifyChanged,
     )
-
-    override fun refresh() = auditTasks.configure(host.configuration as PskSecurityAuditConfig)
+    private val requestRouter = SecurityAuditRequestRouter(
+        auditTasks = auditTasks,
+        prepare = ::prepare,
+        scanState = ::scanState,
+        scan = ::scan,
+        managedInputStates = ::managedInputStates,
+        savedWifiConfigurations = host::savedWifiConfigurations,
+    )
 
     override fun auditTasks(): WorldAuditTasks = auditTasks
 
     override fun prepare() = auditTasks.prepare()
+
+    override fun refresh() = auditTasks.configure(host.configuration)
 
     override fun activitySummary(): String? = auditTasks.activitySummary()
 
@@ -128,74 +133,5 @@ private class SecurityAuditRuntime(
     override fun request(
         request: Parcelable,
         attachment: ParcelFileDescriptor?,
-    ): ParcelFileDescriptor? = when (request) {
-        is SecurityAuditRunPasswords -> {
-            prepare()
-            val dictionary = requireNotNull(attachment) { "弱密码检测请求缺少字典附件" }
-            PagedDataTransport.encode(SecurityAuditLong(
-                auditTasks.runPasswords(request.request, dictionary, request.taskCount),
-            ))
-        }
-        is SecurityAuditJoinPasswords -> {
-            require(attachment == null) { "共享候选池请求不接受附件" }
-            prepare()
-            PagedDataTransport.encode(SecurityAuditLong(
-                auditTasks.joinPasswords(request.request, request.taskCount),
-            ))
-        }
-        is SecurityAuditRunPins -> {
-            require(attachment == null) { "PIN检测请求不接受附件" }
-            prepare()
-            PagedDataTransport.encode(SecurityAuditLong(
-                auditTasks.runPins(request.request),
-            ))
-        }
-        is SecurityAuditReadCurrentTask -> PagedDataTransport.encode(
-            SecurityAuditLong(auditTasks.current()),
-        )
-        is SecurityAuditReadTaskIds -> PagedDataTransport.encode(
-            SecurityAuditLongs(auditTasks.taskIds(request.offset)),
-        )
-        is SecurityAuditReadTask -> PagedDataTransport.encode(
-            auditTasks.snapshot(request.taskId),
-        )
-        is SecurityAuditReadRecords -> PagedDataTransport.encode(
-            auditTasks.records(request.taskId, request.fromIndex),
-        )
-        is SecurityAuditReadLogRange -> PagedDataTransport.encode(
-            auditTasks.range(request.taskId).let {
-                SecurityAuditLongs(longArrayOf(
-                    it.generation,
-                    it.oldestAvailableId,
-                    it.latestId,
-                    it.lineCount.toLong(),
-                ))
-            },
-        )
-        is SecurityAuditReadLogs -> TaskLogTransport.encode(
-            auditTasks.logs(
-                request.taskId,
-                request.fromIdInclusive,
-                request.toIdInclusive,
-            ),
-        )
-        is SecurityAuditStopTask -> PagedDataTransport.encode(
-            SecurityAuditBoolean(auditTasks.stop(request.taskId)),
-        )
-        is SecurityAuditUpdateTask -> PagedDataTransport.encode(
-            SecurityAuditBoolean(auditTasks.update(request.taskId, request.update)),
-        )
-        is SecurityAuditReadScan -> PagedDataTransport.encode(scanState())
-        is SecurityAuditReadManagedInputs -> PagedDataTransport.encode(
-            SecurityAuditManagedInputs(managedInputStates()),
-        )
-        is SecurityAuditReadSavedNetworks -> PagedDataTransport.encode(
-            SavedWifiList(host.savedWifiConfigurations()),
-        )
-        is SecurityAuditRequestScan -> {
-            val result = scan()
-            PagedDataTransport.encode(SecurityAuditScanResult(result.message.takeUnless { result.success }))
-        }
-        else -> null
-    }
+    ): ParcelFileDescriptor? = requestRouter.handle(request, attachment)
 }

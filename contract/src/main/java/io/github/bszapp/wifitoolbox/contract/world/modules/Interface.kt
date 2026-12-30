@@ -18,6 +18,7 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.logicCalculator.Logic
 import io.github.bszapp.wifitoolbox.contract.settings.SettingItem
 import android.os.Parcelable
 import kotlinx.parcelize.Parcelize
+import org.json.JSONObject
 
 enum class WorldModulePortDirection { INPUT, OUTPUT, LINE }
 
@@ -62,6 +63,8 @@ interface WorldModuleContract {
     val map: WorldModuleMap
     val actions: Set<WorldAction>
     val defaultConfiguration: WorldConfiguration? get() = null
+    fun encodeConfiguration(configuration: WorldConfiguration): JSONObject? = null
+    fun decodeConfiguration(json: JSONObject): WorldConfiguration? = null
     fun settings(): List<SettingItem> = emptyList()
 }
 

@@ -5,9 +5,6 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.logicCalculator.Logic
 import io.github.bszapp.wifitoolbox.contract.world.modules.logicCalculator.LogicRow
 import io.github.bszapp.wifitoolbox.contract.world.modules.logicGenerator.LogicGeneratorConfiguration
 import io.github.bszapp.wifitoolbox.contract.world.modules.logicGenerator.LogicMatch
-import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.PskSecurityAuditConfig
-import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.toJson
-import io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit.toPskSecurityAuditConfig
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleKinds
 import org.json.JSONArray
@@ -192,7 +189,9 @@ private fun WorldLayout.json() = JSONObject().apply {
             put("y", m.y)
             put("turns", m.turns)
             if (m.coreOwned) put("coreOwned", true)
-            m.configuration?.let { put("configuration", it.json()) }
+            m.configuration?.let {
+                put("configuration", worldModuleContract(m.kind).encodeConfiguration(it) ?: it.json())
+            }
         })
     })
     put("belts", JSONArray().apply {
@@ -218,7 +217,10 @@ private fun JSONObject.layout(): WorldLayout {
         List(modules.length()) { i ->
             val m = modules.getJSONObject(i)
             val kind = kinds.getValue(m.getString("kind"))
-            val config = m.optJSONObject("configuration")?.configuration(worldModuleContract(kind).defaultConfiguration)
+            val contract = worldModuleContract(kind)
+            val config = m.optJSONObject("configuration")?.let {
+                contract.decodeConfiguration(it) ?: it.configuration(contract.defaultConfiguration)
+            }
             WorldModuleAddition(kind, m.getInt("x"), m.getInt("y"), m.getInt("turns"),
                 m.getString("name").let { if (config is HotspotConfig && it == "热点管理器") kind.label else it },
                 config, m.optBoolean("coreOwned"))
@@ -260,7 +262,6 @@ private fun WorldConfiguration.json(): JSONObject = when (this) {
     is LogicCalculatorConfiguration -> JSONObject().put("rows", JSONArray().apply {
         for (row in rows) put(JSONObject().put("c", row.c).put("d", row.d))
     })
-    is PskSecurityAuditConfig -> toJson()
     else -> error("未知的地图配置")
 }
 
@@ -289,7 +290,6 @@ private fun JSONObject.configuration(default: WorldConfiguration?): WorldConfigu
             val row = getJSONArray("rows").getJSONObject(index)
             LogicRow(row.getBoolean("c"), row.getBoolean("d"))
         })
-        is PskSecurityAuditConfig -> toPskSecurityAuditConfig()
         else -> error("模块没有对应的地图配置")
     }
 }

@@ -1,5 +1,6 @@
 package io.github.bszapp.wifitoolbox.contract.world.modules.securityAudit
 
+import io.github.bszapp.wifitoolbox.contract.world.WorldConfiguration
 import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionConfig
 import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionFailureConditions
 import io.github.bszapp.wifitoolbox.contract.world.flow.ManagedHandshakeAttemptsCondition
@@ -8,6 +9,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 安全测试模块运行配置与世界布局 JSON 之间的编解码。 */
+internal fun defaultSecurityAuditConfiguration(): WorldConfiguration = PskSecurityAuditConfig()
+
+internal fun encodeSecurityAuditConfiguration(configuration: WorldConfiguration): JSONObject? =
+    (configuration as? PskSecurityAuditConfig)?.toJson()
+
+internal fun decodeSecurityAuditConfiguration(json: JSONObject): WorldConfiguration =
+    json.toPskSecurityAuditConfig()
+
 fun PskSecurityAuditConfig.toJson(): JSONObject = JSONObject().apply {
     put("connectionMethod", connectionMethod.name)
     put("connection", JSONObject().apply {
