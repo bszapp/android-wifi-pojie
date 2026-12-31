@@ -21,10 +21,10 @@ mkdir -p "$MDK4_SOURCE" "$MDK4_DEPS"
 # Keep the original vendored files untouched, as in the pixiewps build.
 cp -R "$ROOT_DIR/src/mdk4/." "$MDK4_SOURCE/"
 for pkg in \
-  libnl3-dev-3.11.0-r0.apk \
-  libnl3-static-3.11.0-r0.apk \
-  libpcap-dev-1.10.7-r0.apk \
-  linux-headers-6.16.12-r0.apk; do
+  libnl3-dev-3.12.0-r0.apk \
+  libnl3-static-3.12.0-r0.apk \
+  libpcap-dev-1.11.1-r0.apk \
+  linux-headers-7.2.1-r0.apk; do
   tar -xzf "$ROOT_DIR/distfiles/alpine/$pkg" -C "$MDK4_DEPS"
 done
 

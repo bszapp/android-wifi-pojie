@@ -15,7 +15,7 @@ test -f "$MUSL/lib/Scrt1.o"
 # come from development packages. Link against exactly the staged libraries.
 mkdir -p "$WORK/source" "$WORK/deps" "$WORK/lib"
 cp -R "$ROOT/src/hostapd/." "$WORK/source/"
-for pkg in linux-headers-6.16.12-r0 libnl3-dev-3.11.0-r0 openssl-dev-3.5.10-r0; do
+for pkg in linux-headers-7.2.1-r0 libnl3-dev-3.12.0-r0 openssl-dev-3.5.10-r0; do
   tar -xzf "$ROOT/distfiles/alpine/$pkg.apk" -C "$WORK/deps" usr/include
 done
 for lib in nl-3.so.200 nl-genl-3.so.200 nl-route-3.so.200 crypto.so.3 ssl.so.3; do
