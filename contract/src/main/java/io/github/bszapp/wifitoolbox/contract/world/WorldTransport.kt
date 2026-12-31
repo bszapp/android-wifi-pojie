@@ -94,6 +94,13 @@ object WorldTransport {
                 }
                 out.writeInt(potential.flows.size)
                 potential.flows.forEach { item(it, "电位数据流") }
+                out.writeInt(potential.loads.size)
+                for (load in potential.loads) {
+                    out.writeInt(load.index)
+                    out.writeLong(load.flowId)
+                    out.writeInt(load.demands)
+                    out.writeInt(load.supplies)
+                }
             }
             out.size()
         }.also { size ->
@@ -195,6 +202,14 @@ object WorldTransport {
                         belts = List(input.readInt()) { WorldCell(input.readInt(), input.readInt()) },
                         pipes = List(input.readInt()) { WorldCell(input.readInt(), input.readInt()) },
                         flows = List(input.readInt()) { item(WorldBeltFlow::class.java, "电位数据流") },
+                        loads = List(input.readInt()) {
+                            WorldPathLoad(
+                                index = input.readInt(),
+                                flowId = input.readLong(),
+                                demands = input.readInt(),
+                                supplies = input.readInt(),
+                            )
+                        },
                     )
                 }
                 stage = "流结尾"
