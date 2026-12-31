@@ -212,6 +212,12 @@ private fun BlueprintProperties(device: BeltDevice) {
             Caption(config.ipv4)
             Caption(config.ipv6, lines = 3)
         }
+        is NetworkConverterConfig -> {
+            Caption(if (config.enabled) "下游网段" else "下游已关闭", bold = true)
+            Caption("目标UID${config.uid}", bold = true)
+            Caption(config.ipv4)
+            Caption(config.ipv6, lines = 3)
+        }
         is HotspotConfig -> {
             Caption(if (config.fixed) "上游固定IP" else "上游自动分配", bold = true)
             if (config.fixed) {

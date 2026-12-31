@@ -50,6 +50,21 @@ data class NetworkSegment(val ipv4: String, val ipv6: String, val enabled: Boole
     }
 }
 
+/** 网络导出器配置：外连套接字先降权到目标UID，使其受该UID的VPN与网络策略管辖。 */
+@Parcelize
+data class NetworkConverterConfig(
+    val ipv4: String,
+    val ipv6: String,
+    val enabled: Boolean = true,
+    val uid: Int = 2000,
+) : WorldConfiguration {
+    init {
+        NetworkPrefix(ipv4, 32)
+        NetworkPrefix(ipv6, 128)
+        require(uid >= 1000) { "目标UID不能是root或保留UID" }
+    }
+}
+
 fun numericAddress(text: String): InetAddress {
     require(if (':' in text) text.matches(Regex("[0-9a-fA-F:.]+"))
         else text.split('.').let { parts -> parts.size == 4 && parts.all {

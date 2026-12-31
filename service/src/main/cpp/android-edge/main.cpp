@@ -6,18 +6,30 @@
 #include <cstring>
 #include <grp.h>
 #include <limits>
+#include <sys/prctl.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 static bool assumeAppIdentity(const char* value) {
     uid_t uid = 0;
     const char* end = value + strlen(value);
     auto result = std::from_chars(value, end, uid);
-    if (result.ec != std::errc{} || result.ptr != end || uid < 10000 ||
+    if (result.ec != std::errc{} || result.ptr != end || uid < 1000 ||
         uid > std::numeric_limits<int>::max()) return false;
 
-    // Do this before starting lwIP or opening any network socket.
+    // Drop real, effective and saved root before starting lwIP or opening any socket.
+    // Only the standard inet group remains so the socket still reaches Android's network stack.
     const gid_t inet = 3003;
-    if (getuid() == 0 && (setgroups(1, &inet) || setgid(uid) || setuid(uid))) return false;
-    return getuid() == uid && geteuid() == uid && getgid() == uid && getegid() == uid;
+    if (getuid() == 0 && (setgroups(1, &inet) || setresgid(uid, uid, uid) ||
+                          setresuid(uid, uid, uid))) return false;
+    uid_t ruid, euid, suid;
+    gid_t rgid, egid, sgid;
+    if (getresuid(&ruid, &euid, &suid) || getresgid(&rgid, &egid, &sgid) ||
+        ruid != uid || euid != uid || suid != uid ||
+        rgid != uid || egid != uid || sgid != uid) return false;
+    // Prevent processes sharing the target UID from ptracing or dumping this binary.
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return false;
+    return true;
 }
 
 int main(int argc, char** argv) {

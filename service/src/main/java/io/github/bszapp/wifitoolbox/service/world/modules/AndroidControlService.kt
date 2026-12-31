@@ -36,38 +36,6 @@ internal object AndroidConverterService : WorldServiceModuleFactory {
     override fun create(host: WorldModuleHost): WorldServiceModule = DeviceRuntime(host, contract)
 }
 
-private object SharingNotification {
-    private val users = mutableSetOf<Any>()
-
-    private fun command(start: Boolean, user: Int) {
-        val pkg = "io.github.bszapp.wifitoolbox"
-        val operation = if (start) "start-foreground-service" else "stopservice"
-        val process = ProcessBuilder("/system/bin/am", operation, "--user", user.toString(),
-            "-n", "$pkg/.NetworkSharingService").redirectErrorStream(true).start()
-        if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
-            process.destroy()
-            error("网络共享服务超时")
-        }
-        val output = process.inputStream.bufferedReader().use { it.readText() }
-        check(process.exitValue() == 0 && "Error:" !in output && "Exception" !in output) {
-            "网络共享服务启动失败，$output"
-        }
-    }
-
-    private var userId = 0
-    @Synchronized fun acquire(owner: Any, uid: Int) {
-        if (users.isEmpty()) {
-            userId = uid / 100000
-            command(true, userId)
-        }
-        users.add(owner)
-    }
-
-    @Synchronized fun release(owner: Any) {
-        if (users.remove(owner) && users.isEmpty()) runCatching { command(false, userId) }
-    }
-}
-
 private class DeviceRuntime(
     private val host: WorldModuleHost,
     override val contract: AndroidNetworkDevice,
@@ -77,7 +45,7 @@ private class DeviceRuntime(
     private var lease: AndroidControlFlow? = null
     private var upstream: NetworkFlow? = null
     private var edge: AndroidNetworkEdge? = null
-    private var segment: NetworkSegment? = null
+    private var configuration: WorldConfiguration? = null
     private var error: String? = null
     private var dnsWorker: Thread? = null
     @Volatile private var state = WorldModuleRoutingState()
@@ -89,15 +57,16 @@ private class DeviceRuntime(
         val input = if (contract.converter) null else host.flows.inputs("network").singleOrNull()
             ?.takeIf { it.type == FlowType.NETWORK }
             ?.let { runCatching { host.flows.networkFlow("network", it.id) }.getOrNull() }
-        val config = host.configuration as? NetworkSegment
-        if (lease !== control || upstream !== input || segment != config) {
+        val config = host.configuration
+        if (lease !== control || upstream !== input || configuration != config) {
             stop()
             lease = control
             upstream = input
-            segment = config
+            configuration = config
             error = null
         }
-        if (control == null || (if (contract.converter) config?.enabled != true else input == null)) {
+        val converterConfig = config as? NetworkConverterConfig
+        if (control == null || (if (contract.converter) converterConfig?.enabled != true else input == null)) {
             state = WorldModuleRoutingState()
             return
         }
@@ -106,10 +75,13 @@ private class DeviceRuntime(
                 check(android.os.Process.myUid() == 0) { "Android网络控制需要root服务" }
                 val app = host.terminalManager().trustedApplication()
                 val serviceApk = File(requireNotNull(app.sourceDir))
+                val targetUid = if (contract.converter) {
+                    requireExistingUid(requireNotNull(converterConfig).uid)
+                } else app.uid
                 input?.router?.claimAndroidAccess(input)
                 fun createSession(): AndroidNetworkEdge {
                     lateinit var channel: AndroidNetworkEdge
-                    channel = AndroidNetworkEdge(serviceApk, app.uid, input, router) { message ->
+                    channel = AndroidNetworkEdge(serviceApk, targetUid, input, router) { message ->
                         host.dispatch {
                             if (edge === channel) {
                                 stop()
@@ -120,22 +92,21 @@ private class DeviceRuntime(
                     return channel
                 }
                 var session = createSession()
-                if (contract.converter) SharingNotification.acquire(this, app.uid)
                 control.open(session)
                 edge = session
                 if (contract.converter) {
-                    // 内部地址只用于匹配回包。实际外连由应用UID的套接字选择源地址。
+                    // 内部地址只用于匹配回包。实际外连由目标UID降权后的套接字选择源地址。
                     val v4 = numericAddress("192.0.2.10")
                     val v6 = numericAddress("2001:db8::10")
                     fun bind(dns: List<String>) = router.bind(v4, v6, session::offer, dns)
-                    val initial = applicationLink(app.uid)
+                    val initial = applicationLink(targetUid)
                     bind(initial.dns)
                     dnsWorker = kotlin.concurrent.thread(name = "android-network-dns", isDaemon = true) {
                         var current = initial
                         var active = session
                         while (!Thread.currentThread().isInterrupted) {
                             try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
-                            val link = runCatching { applicationLink(app.uid) }.getOrNull() ?: continue
+                            val link = runCatching { applicationLink(targetUid) }.getOrNull() ?: continue
                             if (link == current) continue
                             val changed = link.network != current.network
                             current = link
@@ -162,7 +133,8 @@ private class DeviceRuntime(
                 }
             }
             edge?.refreshNetwork()
-            if (edge != null) downstream?.update(config)
+            if (edge != null) downstream?.update(
+                converterConfig?.let { NetworkSegment(it.ipv4, it.ipv6, it.enabled) })
         } catch (e: Exception) {
             stop()
             error = e.message ?: "Android网络启动失败"
@@ -177,7 +149,6 @@ private class DeviceRuntime(
         edge?.let { lease?.release(it) }
         edge = null
         upstream?.let { it.router.releaseAndroidAccess(it) }
-        if (contract.converter) SharingNotification.release(this)
         downstream?.close()
         router.close()
     }

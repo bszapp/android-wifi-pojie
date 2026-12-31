@@ -77,7 +77,7 @@ interface WorldModuleUi {
     ) = Unit
 }
 
-private object AndroidNetworkDeviceUi : WorldModuleUi {
+private object AndroidAccessDeviceUi : WorldModuleUi {
     override val displaysInEditor = true
     override fun EditorPresentation(module: WorldModule) = standardEditorPresentation(module, module.error)
 
@@ -86,6 +86,18 @@ private object AndroidNetworkDeviceUi : WorldModuleUi {
         if (module.configuration is io.github.bszapp.wifitoolbox.contract.world.NetworkSegment) {
             io.github.bszapp.wifitoolbox.ui.world.modules.cardManager.DownstreamSettings(module, update)
         }
+    }
+}
+
+private object NetworkConverterUi : WorldModuleUi {
+    override val displaysInEditor = true
+    override fun EditorPresentation(module: WorldModule) = standardEditorPresentation(module, module.error)
+
+    @Composable
+    override fun EditorProperties(module: WorldModule, update: (WorldConfiguration) -> Unit) {
+        val config = module.configuration as? io.github.bszapp.wifitoolbox.contract.world.NetworkConverterConfig
+            ?: return
+        ConverterSettings(config, update)
     }
 }
 
@@ -98,8 +110,8 @@ val worldModuleUis: Map<ModuleKind, WorldModuleUi> =
     io.github.bszapp.wifitoolbox.contract.world.modules.warehouseKinds.associateWith { WarehouseUi } + mapOf(
     io.github.bszapp.wifitoolbox.contract.world.modules.PipeJunctionModule.kind to JunctionModuleUi,
     io.github.bszapp.wifitoolbox.contract.world.modules.HotspotModule.kind to HotspotModuleUi,
-    io.github.bszapp.wifitoolbox.contract.world.modules.NetworkAccessModule.kind to AndroidNetworkDeviceUi,
-    io.github.bszapp.wifitoolbox.contract.world.modules.NetworkConverterModule.kind to AndroidNetworkDeviceUi,
+    io.github.bszapp.wifitoolbox.contract.world.modules.NetworkAccessModule.kind to AndroidAccessDeviceUi,
+    io.github.bszapp.wifitoolbox.contract.world.modules.NetworkConverterModule.kind to NetworkConverterUi,
     CardManagerKind to CardManagerModuleUi,
     ScannerKind to ScannerModuleUi,
     ConnectionKind to ConnectionModuleUi,

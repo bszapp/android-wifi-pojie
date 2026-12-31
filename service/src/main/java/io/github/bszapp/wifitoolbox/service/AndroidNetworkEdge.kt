@@ -86,6 +86,31 @@ internal class AndroidControlFlow : WorldFlow {
 
 internal data class ApplicationLink(val network: Network?, val dns: List<String>)
 
+/** 目标UID必须真实存在且不是root/保留身份；应用UID查包管理器，系统UID查/etc/passwd。 */
+internal fun requireExistingUid(uid: Int): Int {
+    require(uid >= 1000) { "目标UID无效：$uid，不能小于1000" }
+    val installed = runCatching {
+        val binder = Class.forName("android.os.ServiceManager")
+            .getMethod("getService", String::class.java).invoke(null, "package") as? IBinder
+            ?: error("PackageManager服务不可用")
+        val manager = Class.forName("android.content.pm.IPackageManager\$Stub")
+            .getMethod("asInterface", IBinder::class.java).invoke(null, binder)
+        val packages = Class.forName("android.content.pm.IPackageManager")
+            .getMethod("getPackagesForUid", Int::class.javaPrimitiveType)
+            .invoke(manager, uid) as? Array<*> ?: emptyArray<Any?>()
+        packages.isNotEmpty()
+    }.getOrDefault(false)
+    if (installed) return uid
+    val systemAccount = File("/etc/passwd").useLines { lines ->
+        lines.any { line ->
+            val fields = line.split(':')
+            fields.size >= 3 && fields[2].trim().toIntOrNull() == uid
+        }
+    }
+    check(systemAccount) { "目标UID不存在：$uid" }
+    return uid
+}
+
 internal fun applicationLink(uid: Int): ApplicationLink {
     val binder = Class.forName("android.os.ServiceManager")
         .getMethod("getService", String::class.java).invoke(null, "connectivity") as IBinder
