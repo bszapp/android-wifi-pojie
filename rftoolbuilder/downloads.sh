@@ -89,7 +89,6 @@ alpine/libnl3-static-3.12.0-r0.apk|d7d22b2edd80ee923af0ee15dc0d8e3867e31af5293b4
 alpine/libpcap-dev-1.11.1-r0.apk|70917a88c949c6855317e814b6b1ae1680510b5d7b5971cc1da8bb9e752cb7a1|https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/libpcap-dev-1.11.1-r0.apk
 alpine/linux-headers-7.2.1-r0.apk|cd00f781bfefe8d3d54c68231392e7c3d73adeb9bfa6c18a78ff6f9cb0f7f04c|https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/linux-headers-7.2.1-r0.apk
 talloc-2.4.3.tar.gz|dc46c40b9f46bb34dd97fe41f548b0e8b247b77a918576733c528e83abd854dd|https://www.samba.org/ftp/talloc/talloc-2.4.3.tar.gz
-zlib-1.3.1.tar.gz|9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23|https://zlib.net/fossils/zlib-1.3.1.tar.gz
 alpine/alpine-minirootfs-3.25.1-aarch64.tar.gz|ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964|https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz
 alpine/gdbm-1.26-r0.apk|2c77dce55ddb6f62ad9c6e24683fa79e0658f93fce32cb7cc018fb5c8bd32b29|https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/gdbm-1.26-r0.apk
 alpine/dbus-libs-1.16.6-r0.apk|5bbf09fc955a2f0af7daa29ea1c84b10d936cf55a948c40ee6091e1d4c2bba62|https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/dbus-libs-1.16.6-r0.apk
