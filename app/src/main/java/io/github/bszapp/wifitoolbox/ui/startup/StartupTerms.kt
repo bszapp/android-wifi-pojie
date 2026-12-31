@@ -46,7 +46,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.core.app.LocaleManagerCompat
 
-private const val SOURCE_URL = "https://example.com/"
+private const val SOURCE_URL = "https://github.com/bszapp/android-wifi-pojie/"
 private const val READING_TIME_MS = 5_000L
 
 private enum class TermsPage { Welcome, Usage, Alpha }

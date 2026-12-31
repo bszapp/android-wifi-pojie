@@ -34,52 +34,52 @@ esac
 
 for required in \
   "$DIST_DIR/musl-1.2.6.tar.gz" \
-  "$DIST_DIR/alpine/libnl3-dev-3.11.0-r0.apk" \
-  "$DIST_DIR/alpine/libnl3-static-3.11.0-r0.apk" \
-  "$DIST_DIR/alpine/libpcap-dev-1.10.7-r0.apk" \
-  "$DIST_DIR/alpine/linux-headers-6.16.12-r0.apk" \
-  "$DIST_DIR/alpine/alpine-minirootfs-3.23.4-aarch64.tar.gz" \
-  "$DIST_DIR/alpine/dbus-libs-1.16.2-r1.apk" \
+  "$DIST_DIR/alpine/libnl3-dev-3.12.0-r0.apk" \
+  "$DIST_DIR/alpine/libnl3-static-3.12.0-r0.apk" \
+  "$DIST_DIR/alpine/libpcap-dev-1.11.1-r0.apk" \
+  "$DIST_DIR/alpine/linux-headers-7.2.1-r0.apk" \
+  "$DIST_DIR/alpine/alpine-minirootfs-3.25.1-aarch64.tar.gz" \
+  "$DIST_DIR/alpine/dbus-libs-1.16.6-r0.apk" \
   "$DIST_DIR/alpine/gdbm-1.26-r0.apk" \
   "$DIST_DIR/alpine/libbz2-1.0.8-r6.apk" \
-  "$DIST_DIR/alpine/libcrypto3-3.5.7-r0.apk" \
-  "$DIST_DIR/alpine/libexpat-2.8.2-r0.apk" \
-  "$DIST_DIR/alpine/libffi-3.5.2-r0.apk" \
-  "$DIST_DIR/alpine/libgcc-15.2.0-r2.apk" \
-  "$DIST_DIR/alpine/libncursesw-6.5_p20251123-r0.apk" \
-  "$DIST_DIR/alpine/libnl3-3.11.0-r0.apk" \
-  "$DIST_DIR/alpine/libpanelw-6.5_p20251123-r0.apk" \
-  "$DIST_DIR/alpine/libssl3-3.5.7-r0.apk" \
-  "$DIST_DIR/alpine/libstdc++-15.2.0-r2.apk" \
+  "$DIST_DIR/alpine/libcrypto3-3.5.10-r0.apk" \
+  "$DIST_DIR/alpine/libexpat-2.11.0-r0.apk" \
+  "$DIST_DIR/alpine/libffi-3.8.3-r0.apk" \
+  "$DIST_DIR/alpine/libgcc-15.2.0-r9.apk" \
+  "$DIST_DIR/alpine/libncursesw-6.6_p20261114-r0.apk" \
+  "$DIST_DIR/alpine/libnl3-3.12.0-r0.apk" \
+  "$DIST_DIR/alpine/libpanelw-6.6_p20261114-r0.apk" \
+  "$DIST_DIR/alpine/libssl3-3.5.10-r0.apk" \
+  "$DIST_DIR/alpine/libstdc++-15.2.0-r9.apk" \
   "$DIST_DIR/alpine/mpdecimal-4.0.1-r0.apk" \
-  "$DIST_DIR/alpine/musl-1.2.5-r23.apk" \
-  "$DIST_DIR/alpine/ncurses-terminfo-base-6.5_p20251123-r0.apk" \
-  "$DIST_DIR/alpine/pcsc-lite-libs-2.4.0-r1.apk" \
-  "$DIST_DIR/alpine/python3-3.12.13-r0.apk" \
-  "$DIST_DIR/alpine/py3-cparser-2.22-r1.apk" \
-  "$DIST_DIR/alpine/py3-cffi-1.17.1-r1.apk" \
-  "$DIST_DIR/alpine/py3-cryptography-46.0.7-r0.apk" \
-  "$DIST_DIR/alpine/py3-wcwidth-0.2.13-r1.apk" \
-  "$DIST_DIR/alpine/libpcap-1.10.5-r1.apk" \
-  "$DIST_DIR/alpine/readline-8.3.1-r0.apk" \
-  "$DIST_DIR/alpine/sqlite-libs-3.51.2-r0.apk" \
-  "$DIST_DIR/alpine/tcpdump-4.99.5-r1.apk" \
+  "$DIST_DIR/alpine/musl-1.2.6-r9.apk" \
+  "$DIST_DIR/alpine/ncurses-terminfo-base-6.6_p20261114-r0.apk" \
+  "$DIST_DIR/alpine/pcsc-lite-libs-2.5.2-r0.apk" \
+  "$DIST_DIR/alpine/python3-3.14.11-r0.apk" \
+  "$DIST_DIR/alpine/py3-cparser-3.0-r1.apk" \
+  "$DIST_DIR/alpine/py3-cffi-2.1.1-r0.apk" \
+  "$DIST_DIR/alpine/py3-cryptography-50.0.0-r0.apk" \
+  "$DIST_DIR/alpine/py3-wcwidth-0.6.0-r1.apk" \
+  "$DIST_DIR/alpine/libpcap-1.11.1-r0.apk" \
+  "$DIST_DIR/alpine/readline-8.3.3-r1.apk" \
+  "$DIST_DIR/alpine/sqlite-libs-3.54.1-r2.apk" \
+  "$DIST_DIR/alpine/tcpdump-4.99.7-r0.apk" \
   "$DIST_DIR/alpine/iw-6.17-r0.apk" \
   "$DIST_DIR/alpine/openssl-dev-3.5.10-r0.apk" \
-  "$DIST_DIR/alpine/wpa_supplicant-2.11-r3.apk" \
+  "$DIST_DIR/alpine/wpa_supplicant-2.12.2-r0.apk" \
   "$DIST_DIR/alpine/libmnl-1.0.5-r2.apk" \
-  "$DIST_DIR/alpine/ethtool-6.15-r0.apk" \
+  "$DIST_DIR/alpine/ethtool-7.2-r0.apk" \
   "$DIST_DIR/alpine/wireless-tools-libs-30_pre9-r5.apk" \
   "$DIST_DIR/alpine/wireless-tools-30_pre9-r5.apk" \
   "$DIST_DIR/alpine/pcre-8.45-r4.apk" \
-  "$DIST_DIR/alpine/pcre2-10.47-r0.apk" \
+  "$DIST_DIR/alpine/pcre2-10.49-r0.apk" \
   "$DIST_DIR/alpine/grep-3.12-r0.apk" \
-  "$DIST_DIR/alpine/sqlite-3.51.2-r0.apk" \
-  "$DIST_DIR/alpine/aircrack-ng-1.7-r3.apk" \
-  "$DIST_DIR/alpine/scapy-2.6.1-r0.apk" \
-  "$DIST_DIR/alpine/py3-pyroute2-0.9.5-r0.apk" \
-  "$DIST_DIR/alpine/xz-libs-5.8.3-r0.apk" \
-  "$DIST_DIR/alpine/zlib-1.3.2-r0.apk"; do
+  "$DIST_DIR/alpine/sqlite-3.54.1-r2.apk" \
+  "$DIST_DIR/alpine/aircrack-ng-1.7-r5.apk" \
+  "$DIST_DIR/alpine/scapy-2.8.0-r0.apk" \
+  "$DIST_DIR/alpine/py3-pyroute2-0.9.7-r0.apk" \
+  "$DIST_DIR/alpine/xz-libs-5.8.5-r0.apk" \
+  "$DIST_DIR/alpine/zlib-1.4-r0.apk"; do
   [ -f "$required" ] || die "missing distfile: $required"
 done
 
@@ -87,49 +87,49 @@ rm -rf "$BUILD_DIR"
 mkdir -p "$OUT_DIR"
 
 mkdir -p "$ROOTFS_STAGE"
-tar -xzf "$DIST_DIR/alpine/alpine-minirootfs-3.23.4-aarch64.tar.gz" -C "$ROOTFS_STAGE"
+tar -xzf "$DIST_DIR/alpine/alpine-minirootfs-3.25.1-aarch64.tar.gz" -C "$ROOTFS_STAGE"
 
 for pkg in \
-  dbus-libs-1.16.2-r1.apk \
+  dbus-libs-1.16.6-r0.apk \
   gdbm-1.26-r0.apk \
   libbz2-1.0.8-r6.apk \
-  libcrypto3-3.5.7-r0.apk \
-  libexpat-2.8.2-r0.apk \
-  libffi-3.5.2-r0.apk \
-  libgcc-15.2.0-r2.apk \
-  libncursesw-6.5_p20251123-r0.apk \
-  libnl3-3.11.0-r0.apk \
-  libpanelw-6.5_p20251123-r0.apk \
-  libssl3-3.5.7-r0.apk \
-  libstdc++-15.2.0-r2.apk \
+  libcrypto3-3.5.10-r0.apk \
+  libexpat-2.11.0-r0.apk \
+  libffi-3.8.3-r0.apk \
+  libgcc-15.2.0-r9.apk \
+  libncursesw-6.6_p20261114-r0.apk \
+  libnl3-3.12.0-r0.apk \
+  libpanelw-6.6_p20261114-r0.apk \
+  libssl3-3.5.10-r0.apk \
+  libstdc++-15.2.0-r9.apk \
   mpdecimal-4.0.1-r0.apk \
-  musl-1.2.5-r23.apk \
-  ncurses-terminfo-base-6.5_p20251123-r0.apk \
-  pcsc-lite-libs-2.4.0-r1.apk \
-  python3-3.12.13-r0.apk \
-  py3-cparser-2.22-r1.apk \
-  py3-cffi-1.17.1-r1.apk \
-  py3-cryptography-46.0.7-r0.apk \
-  py3-wcwidth-0.2.13-r1.apk \
-  libpcap-1.10.5-r1.apk \
-  readline-8.3.1-r0.apk \
-  sqlite-libs-3.51.2-r0.apk \
-  tcpdump-4.99.5-r1.apk \
+  musl-1.2.6-r9.apk \
+  ncurses-terminfo-base-6.6_p20261114-r0.apk \
+  pcsc-lite-libs-2.5.2-r0.apk \
+  python3-3.14.11-r0.apk \
+  py3-cparser-3.0-r1.apk \
+  py3-cffi-2.1.1-r0.apk \
+  py3-cryptography-50.0.0-r0.apk \
+  py3-wcwidth-0.6.0-r1.apk \
+  libpcap-1.11.1-r0.apk \
+  readline-8.3.3-r1.apk \
+  sqlite-libs-3.54.1-r2.apk \
+  tcpdump-4.99.7-r0.apk \
   iw-6.17-r0.apk \
-  wpa_supplicant-2.11-r3.apk \
+  wpa_supplicant-2.12.2-r0.apk \
   libmnl-1.0.5-r2.apk \
-  ethtool-6.15-r0.apk \
+  ethtool-7.2-r0.apk \
   wireless-tools-libs-30_pre9-r5.apk \
   wireless-tools-30_pre9-r5.apk \
   pcre-8.45-r4.apk \
-  pcre2-10.47-r0.apk \
+  pcre2-10.49-r0.apk \
   grep-3.12-r0.apk \
-  sqlite-3.51.2-r0.apk \
-  aircrack-ng-1.7-r3.apk \
-  scapy-2.6.1-r0.apk \
-  py3-pyroute2-0.9.5-r0.apk \
-  xz-libs-5.8.3-r0.apk \
-  zlib-1.3.2-r0.apk; do
+  sqlite-3.54.1-r2.apk \
+  aircrack-ng-1.7-r5.apk \
+  scapy-2.8.0-r0.apk \
+  py3-pyroute2-0.9.7-r0.apk \
+  xz-libs-5.8.5-r0.apk \
+  zlib-1.4-r0.apk; do
   tar -xzf "$DIST_DIR/alpine/$pkg" -C "$ROOTFS_STAGE"
 done
 
