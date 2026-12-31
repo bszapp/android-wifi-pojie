@@ -23,8 +23,11 @@ android {
         applicationId = "io.github.bszapp.wifitoolbox"
         minSdk = 24
         targetSdk = 37
+
+        //！！！升级版本需要改下面配置！！！
         versionCode = 4
         versionName = "3.1.0-Alpha.10"
+        //！！！！！！！！！！！！！！！！！
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
