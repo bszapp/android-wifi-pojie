@@ -76,7 +76,6 @@ for required in \
   "$DIST_DIR/alpine/grep-3.12-r0.apk" \
   "$DIST_DIR/alpine/sqlite-3.54.1-r2.apk" \
   "$DIST_DIR/alpine/aircrack-ng-1.7-r5.apk" \
-  "$DIST_DIR/alpine/scapy-2.8.0-r0.apk" \
   "$DIST_DIR/alpine/py3-pyroute2-0.9.7-r0.apk" \
   "$DIST_DIR/alpine/xz-libs-5.8.5-r0.apk" \
   "$DIST_DIR/alpine/zlib-1.4-r0.apk"; do
@@ -126,7 +125,6 @@ for pkg in \
   grep-3.12-r0.apk \
   sqlite-3.54.1-r2.apk \
   aircrack-ng-1.7-r5.apk \
-  scapy-2.8.0-r0.apk \
   py3-pyroute2-0.9.7-r0.apk \
   xz-libs-5.8.5-r0.apk \
   zlib-1.4-r0.apk; do

@@ -108,6 +108,9 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
         }
 
         val clients = mutableMapOf<String, NetworkFlow>()
+        private val gateway = GatewaySoap { query ->
+            mappingRequest(router, query) { segment != null && it.segment === segment && it in clients.values }
+        }
         val packets = ArrayBlockingQueue<ByteArray>(512)
         val commands = ArrayBlockingQueue<ByteArray>(64)
         val ready = java.util.concurrent.Semaphore(0)
@@ -138,14 +141,24 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
             val control = fifo("control")
             val from = fifo("rx")
             val to = fifo("tx")
-            val bytes = (config + "\n").toByteArray()
-            check(Os.write(control, bytes, 0, bytes.size) == bytes.size)
-            terminal = manager.createChrootTerminal(onExit = { _, code ->
+            val mode = if (segment == null) "station" else "hotspot"
+            terminal = manager.createNetworkEdge(mode, id) { _, code ->
                 if (!stopped) fail("网卡通道已退出($code)")
-            })
-            manager.writeInput(requireNotNull(terminal), "exec python network_edge.py /tmp/wlantool-ipc/$id")
+            }
             worker = thread(name = "network-edge-$id", isDaemon = true) {
                 try {
+                    val bytes = (config + "\n").toByteArray()
+                    val poll = arrayOf(StructPollfd().also { it.fd = control; it.events = OsConstants.POLLOUT.toShort() })
+                    var offset = 0
+                    while (!stopped && offset < bytes.size) {
+                        try {
+                            offset += Os.write(control, bytes, offset, bytes.size - offset)
+                        } catch (e: android.system.ErrnoException) {
+                            if (e.errno != OsConstants.EAGAIN) throw e
+                            Os.poll(poll, 100)
+                        }
+                    }
+                    if (stopped) return@thread
                     transfer(from, to)
                 } catch (e: Exception) {
                     if (!stopped) fail(e.message ?: "网络通道异常")
@@ -284,6 +297,14 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
                     reply.put("ip", router.wireless(client, q.optBoolean("v6"), q.optString("ip")))
                 }
                 "public" -> reply.put("ip", router.publicIp(q.optBoolean("v6")) ?: "0.0.0.0")
+                "gateway" -> {
+                    check(segment != null)
+                    reply.put("uuid", gateway.identifier(q.getString("iface")))
+                }
+                "soap" -> {
+                    check(segment != null)
+                    return gateway.respond(q.getString("peer"), q.getString("xml"), router.publicIp(false) ?: "0.0.0.0")
+                }
                 else -> {
                     return mappingRequest(router, q) { segment != null && it.segment === segment && it in clients.values }
                 }

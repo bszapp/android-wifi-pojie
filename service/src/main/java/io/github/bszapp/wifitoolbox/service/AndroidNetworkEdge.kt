@@ -20,6 +20,36 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
+// 只从系统安装记录指定的 APK 提取。父目录及可执行文件均不能由应用或 shell 替换。
+internal fun <T> withNetworkEdgeBinary(serviceApk: File, start: (String) -> T): T {
+    check(android.os.Process.myUid() == 0) { "Android网络控制需要root服务" }
+    val directory = File("/data/local")
+    val stat = Os.lstat(directory.path)
+    check(OsConstants.S_ISDIR(stat.st_mode) && stat.st_uid == 0 &&
+        stat.st_mode and (OsConstants.S_IWGRP or OsConstants.S_IWOTH) == 0) {
+        "网络组件运行目录权限异常"
+    }
+    val path = File(directory, "wft-edge-${UUID.randomUUID()}").path
+    val fd = Os.open(path, OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW or
+        OsConstants.O_WRONLY or OsConstants.O_CLOEXEC, OsConstants.S_IRUSR or OsConstants.S_IWUSR)
+    try {
+        FileOutputStream(fd).use { out ->
+            ZipFile(serviceApk).use { apk ->
+                val entry = requireNotNull(apk.getEntry("assets/service/android-edge")) {
+                    "缺少Android网络组件"
+                }
+                apk.getInputStream(entry).use { it.copyTo(out) }
+            }
+            Os.fchmod(fd, OsConstants.S_IRUSR or OsConstants.S_IXUSR)
+        }
+        if (fd.valid()) Os.close(fd)
+        return start(path)
+    } finally {
+        if (fd.valid()) runCatching { Os.close(fd) }
+        runCatching { Os.remove(path) }
+    }
+}
+
 /** 每份实际供给对应一个可撤销的租约。自动阀复制的流仍追溯到这同一份租约。 */
 internal class AndroidControlFlow : WorldFlow {
     private var edge: AndroidNetworkEdge? = null
@@ -99,35 +129,10 @@ internal class AndroidNetworkEdge(
 
     fun offer(data: ByteArray) = !closed.get() && data.size in 1..65535 && queue.offer(data)
 
-    // 只从系统安装记录指定的 APK 提取。父目录及可执行文件均不能由应用或 shell 替换。
-    private fun launch(vararg args: String, mergeErrors: Boolean = false): Process {
-        check(android.os.Process.myUid() == 0) { "Android网络控制需要root服务" }
-        val directory = File("/data/local")
-        val stat = Os.lstat(directory.path)
-        check(OsConstants.S_ISDIR(stat.st_mode) && stat.st_uid == 0 &&
-            stat.st_mode and (OsConstants.S_IWGRP or OsConstants.S_IWOTH) == 0) {
-            "网络组件运行目录权限异常"
+    private fun launch(vararg args: String, mergeErrors: Boolean = false) =
+        withNetworkEdgeBinary(serviceApk) { path ->
+            ProcessBuilder(path, *args).redirectErrorStream(mergeErrors).start()
         }
-        val path = File(directory, "wft-edge-${UUID.randomUUID()}").path
-        val fd = Os.open(path, OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW or
-            OsConstants.O_WRONLY or OsConstants.O_CLOEXEC, OsConstants.S_IRUSR or OsConstants.S_IWUSR)
-        try {
-            FileOutputStream(fd).use { out ->
-                ZipFile(serviceApk).use { apk ->
-                    val entry = requireNotNull(apk.getEntry("assets/service/android-edge")) {
-                        "缺少Android网络组件"
-                    }
-                    apk.getInputStream(entry).use { it.copyTo(out) }
-                }
-                Os.fchmod(fd, OsConstants.S_IRUSR or OsConstants.S_IXUSR)
-            }
-            if (fd.valid()) Os.close(fd)
-            return ProcessBuilder(path, *args).redirectErrorStream(mergeErrors).start()
-        } finally {
-            if (fd.valid()) runCatching { Os.close(fd) }
-            runCatching { Os.remove(path) }
-        }
-    }
 
     private fun startAccess(flow: NetworkFlow) {
         val name = "world-tun-" + UUID.randomUUID()

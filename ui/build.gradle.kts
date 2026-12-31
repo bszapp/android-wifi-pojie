@@ -6,11 +6,6 @@ plugins {
 
 android {
     namespace = "io.github.bszapp.wifitoolbox.ui"
-    // 地图与设备由Compose绘制，只保留原有的图标许可。
-    androidResources {
-        val plannerImages = project.fileTree("src/main/assets/industrial-planner") { include("**/*.webp") }
-        ignoreAssetsPatterns.addAll(plannerImages.files.map { it.name }.distinct())
-    }
     compileSdk {
         version = release(37) {
             minorApiLevel = 2

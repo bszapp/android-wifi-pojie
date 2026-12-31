@@ -220,6 +220,22 @@ internal class TerminalManager(
         terminal.id
     }
 
+    /** 无线网卡会话复用容器的挂载和退出管理，程序本身来自已安装的服务资源。 */
+    internal fun createNetworkEdge(mode: String, id: String, onExit: (Long, Int) -> Unit): Long {
+        require(mode == "hotspot" || mode == "station")
+        check(isContainerSystemInstalled()) { "容器系统尚未安装" }
+        val apk = File(requireNotNull(trustedApplication().sourceDir))
+        return withNetworkEdgeBinary(apk) { executable ->
+            containerMounts.withMounted { pid ->
+                createTerminal(
+                    command = listOf(executable, mode, pid.toString(), requireRootfsPath(),
+                        "/tmp/wlantool-ipc/$id", HOST_TOOL_PATH),
+                    onExit = onExit, containerMountPid = pid,
+                )
+            }
+        }
+    }
+
     fun createChrootTerminal(
         onOutputLines: (terminalId: Long, lines: List<String>) -> Unit = { _, _ -> },
         onExit: (terminalId: Long, exitCode: Int) -> Unit = { _, _ -> },

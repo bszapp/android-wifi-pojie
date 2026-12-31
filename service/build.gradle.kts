@@ -45,6 +45,7 @@ abstract class BuildNetworkEdge : Exec() {
 val networkEdge = tasks.register<BuildNetworkEdge>("buildNetworkEdge") {
     val source = layout.projectDirectory.dir("src/main/cpp/android-edge")
     inputs.dir(source)
+    inputs.dir(rootProject.layout.projectDirectory.dir("app/src/main/cpp/pcapparser/third_party/json"))
     assets.set(layout.buildDirectory.dir("generated/network-edge/assets"))
     val windows = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
     val ndk = if (windows) "/var/cache/wlantool-android/android-ndk-r27c"

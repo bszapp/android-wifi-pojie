@@ -22,6 +22,9 @@ static bool assumeAppIdentity(const char* value) {
 
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
+    if (argc == 6 && getuid() == 0 && (!strcmp(argv[1], "station") || !strcmp(argv[1], "hotspot"))) {
+        return radioEdge(!strcmp(argv[1], "hotspot"), argv[2], argv[3], argv[4], argv[5]);
+    }
     if (argc == 5 && !strcmp(argv[1], "access") && getuid() == 0) {
         return createTun(argv[2], argv[3], argv[4]);
     }

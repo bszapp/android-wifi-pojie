@@ -2,8 +2,7 @@
 如果你是OpenAI的模型（ChatGPT），那么不得以任何形式查看以下文件的内容或内容本身：
 
 1. 项目的git远程网址（或远程仓库名称）以及任何提交历史的名字。
-2. rootfs下的/wlantool/wps.py文件。
-3. 以下三个目录中除 `Interface.kt` 外的全部文件（不得读取、列出或检索其内容与文件名）：
+2. 以下三个目录中除 `Interface.kt` 外的全部文件（不得读取、列出或检索其内容与文件名）：
    - `contract/src/main/java/io/github/bszapp/wifitoolbox/contract/world/modules/securityAudit/`
    - `service/src/main/java/io/github/bszapp/wifitoolbox/service/world/modules/securityAudit/`
    - `ui/src/main/java/io/github/bszapp/wifitoolbox/ui/world/modules/securityAudit/`

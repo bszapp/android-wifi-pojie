@@ -128,7 +128,6 @@ alpine/pcre2-10.49-r0.apk|7d05ae7554ef131759c854469af8229ee9ba23ce0cd6f382f1b91a
 alpine/grep-3.12-r0.apk|36a8d6bc86c3e5234e58ffa37a25c16404e05f8bd0c77c844d0c11ca20ae9c0c|https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/grep-3.12-r0.apk
 alpine/sqlite-3.54.1-r2.apk|410d7dfae810fe5434db5595d339d05897143174af5f477f1c0fe9786aaa83dc|https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/sqlite-3.54.1-r2.apk
 alpine/aircrack-ng-1.7-r5.apk|9e6e4b14020e61df1a95641d2b2b85ec79369ca45d4471aa333534c8374490e1|https://dl-cdn.alpinelinux.org/alpine/v3.25/community/aarch64/aircrack-ng-1.7-r5.apk
-alpine/scapy-2.8.0-r0.apk|6da0c4e10327364881ff7ffcd5775b4ec920c5b4e986f9fd4e210b1c4c96d44b|https://dl-cdn.alpinelinux.org/alpine/v3.25/community/aarch64/scapy-2.8.0-r0.apk
 alpine/py3-pyroute2-0.9.7-r0.apk|0381ff34f81d40aab9fb64d7c6fd3f192564cf1fa3704be2b844a293b58c9644|https://dl-cdn.alpinelinux.org/alpine/v3.25/community/aarch64/py3-pyroute2-0.9.7-r0.apk
 alpine/xz-libs-5.8.5-r0.apk|0027edbb58efe14f964de95a2fdda496b34abd195c3ba3c32254f768688a0200|https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/xz-libs-5.8.5-r0.apk
 alpine/zlib-1.4-r0.apk|dd5fd78f4a41e92bb11a06c8895dd1f751ed77b12b17a8e9df4a7920520f8bb0|https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/zlib-1.4-r0.apk
