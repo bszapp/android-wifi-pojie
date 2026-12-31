@@ -1160,8 +1160,6 @@ private fun LazyListScope.itemsDetail(
                     errorText,
                     style = MiuixTheme.textStyles.footnote1,
                     color = MiuixTheme.colorScheme.error,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
