@@ -133,7 +133,7 @@ private class ConnectionRuntime(
 
     override fun actionLabel(action: WorldAction): String? = when (action) {
         ConnectionScanAction -> "扫描"
-        TestConnectionAction, ConnectAction, ConnectSavedAction -> "连接网络"
+        ConnectAction -> "连接网络"
         DisconnectAction -> "断开连接"
         WpsPbcAction, WpsPinAction -> "WPS配对"
         WpsCancelAction -> "取消配对"
@@ -146,9 +146,7 @@ private class ConnectionRuntime(
 
     override fun logsAction(action: WorldAction): Boolean = action !in setOf(
         ConnectionScanAction,
-        TestConnectionAction,
         ConnectAction,
-        ConnectSavedAction,
         WpsPbcAction,
         WpsPinAction,
         WpsCancelAction,
@@ -161,14 +159,8 @@ private class ConnectionRuntime(
     override fun action(action: WorldAction, argument: String, value: String): Boolean {
         if (action !in contract.actions) return false
         when (action) {
-            TestConnectionAction, ConnectAction, ConnectSavedAction -> {
-                connectionTasks.start(resolveConnection(WorldConnectionStart(
-                        action,
-                        ssid = if (action == ConnectSavedAction) "" else argument,
-                        networkId = if (action == ConnectSavedAction) argument.toInt() else -1,
-                        bssid = argument,
-                        credential = value,
-                    )))
+            ConnectAction -> {
+                connectionTasks.start(WorldConnectionStart(action, ssid = argument, credential = value))
             }
             WpsPinAction, WpsPbcAction -> error("WPS任务需要完整的独立启动参数")
             WpsCaptureContinuousAction, WpsAutoSaveAction,
@@ -215,7 +207,7 @@ private class ConnectionRuntime(
     ): ParcelFileDescriptor? = when (request) {
         is WorldConnectionStart -> {
             require(attachment == null) { "连接请求不接受附件" }
-            connectionTasks.start(resolveConnection(request))
+            connectionTasks.start(request)
             PagedDataTransport.encode(request)
         }
         is WorldWpsStart -> {
@@ -252,39 +244,6 @@ private class ConnectionRuntime(
             PagedDataTransport.encode(ConnectionScanResult(result.message.takeUnless { result.success }))
         }
         else -> null
-    }
-
-    private fun resolveConnection(request: WorldConnectionStart): WorldConnectionStart {
-        val configurations = host.savedWifiConfigurations()
-        val stored = when (request.action) {
-            ConnectSavedAction -> configurations.firstOrNull { it.networkId == request.networkId }
-            ConnectAction -> configurations.firstOrNull {
-                it.SSID.orEmpty().removeSurrounding("\"") == request.ssid.removeSurrounding("\"")
-            }
-            else -> return request
-        }
-        if (stored == null) {
-            if (request.action == ConnectSavedAction) {
-                Log.w("WorldSavedConnectTest", "savedConfigMissing module=$module networkId=${request.networkId}")
-            }
-            return request
-        }
-        val ssid = stored.SSID.orEmpty().removeSurrounding("\"")
-        val credential = stored.preSharedKey
-            ?.takeUnless { it == "*" || it == "\"*\"" }
-            ?.removeSurrounding("\"")
-            .orEmpty()
-        Log.i(
-            "WorldSavedConnectTest",
-            "savedConfigResolved module=$module networkId=${stored.networkId} ssid=$ssid " +
-                "credentialAvailable=${credential.isNotEmpty()}",
-        )
-        return request.copy(
-            action = ConnectSavedAction,
-            ssid = request.ssid.ifBlank { ssid },
-            networkId = stored.networkId,
-            credential = request.credential.ifBlank { credential },
-        )
     }
 
     private fun startWps(input: WorldWpsStart) {

@@ -15,7 +15,8 @@ import java.util.concurrent.ArrayBlockingQueue
 import kotlin.concurrent.thread
 
 /** 仅在实体边界创建。控制FIFO传入会话参数，双向二进制FIFO传送整包及少量请求响应。 */
-internal class NetworkEdge(private val host: WorldModuleHost, private val router: NetworkRouter) : AutoCloseable {
+internal class NetworkEdge(private val host: WorldModuleHost, private val router: NetworkRouter,
+                           private val admission: (String, String?) -> Unit = { _, _ -> }) : AutoCloseable {
     private var key: String? = null
     @Volatile private var running: Session? = null
     fun radioStatus(): RouterRadio? {
@@ -40,20 +41,43 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
         start(config, null, active)
         if (forwarding != active) {
             val change = JSONObject().put("op", "forward").put("active", active)
-            if (running?.commands?.offer(change.toString().toByteArray()) == true) forwarding = active
+            if (running?.enqueue(change.toString().toByteArray(), true) == true) forwarding = active
         }
     }
 
-    fun hotspot(name: String, config: WirelessAccessPoint) {
-        require(name == config.input && config.segment.enabled)
-        start(JSONObject().put("mode", "ap").put("iface", name).put("ssid", config.ssid)
-            .put("channel", config.channel).put("password", config.passphrase)
-            .put("band", if (config.band == HotspotBand.BAND_5) "a" else "g").put("auth", config.auth.name)
-            .put("v4", config.segment.ipv4).put("v6", config.segment.ipv6), config.segment)
+    fun startPbc() {
+        val session = checkNotNull(running) { "接入点未启动" }
+        val token = UUID.randomUUID().toString()
+        val result = ArrayBlockingQueue<Boolean>(1)
+        session.pbc[token] = result
+        try {
+            session.command(JSONObject().put("op", "pbc").put("token", token))
+            check(result.poll(4, java.util.concurrent.TimeUnit.SECONDS) == true) { "接入点未能开始配网" }
+        } finally {
+            session.pbc.remove(token)
+        }
     }
 
-    private fun start(config: JSONObject, segment: NetworkSegment?, active: Boolean = true) {
-        val signature = config.toString()
+    private var lastPolicy: RouterAccess? = null
+    fun hotspot(name: String, config: WirelessAccessPoint, policy: RouterAccess) {
+        require(name == config.input && config.segment.enabled)
+        val access = JSONObject().put("whitelist", policy.whitelist)
+            .put("blocked", JSONArray(policy.blocked.map { it.lowercase() }))
+            .put("allowed", JSONArray(policy.allowed.map { it.lowercase() }))
+            .put("names", JSONArray(policy.names))
+        val settings = JSONObject().put("mode", "ap").put("iface", name).put("ssid", config.ssid)
+            .put("channel", config.channel).put("password", config.passphrase)
+            .put("band", if (config.band == HotspotBand.BAND_5) "a" else "g").put("auth", config.auth.name)
+            .put("mac", config.mac).put("wps", config.wps).put("pin", config.pin)
+            .put("v4", config.segment.ipv4).put("v6", config.segment.ipv6).put("whitelist", policy.whitelist)
+        val signature = settings.toString()
+        if (signature == key && failure == null) {
+            if (lastPolicy != policy) running?.command(JSONObject().put("op", "access").put("access", access))
+        } else start(settings.put("access", access), config.segment, signature = signature)
+        lastPolicy = policy
+    }
+
+    private fun start(config: JSONObject, segment: NetworkSegment?, active: Boolean = true, signature: String = config.toString()) {
         if (key == signature) return
         close()
         key = signature
@@ -77,9 +101,21 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
     }
 
     private inner class Session(val segment: NetworkSegment?) {
+        val pbc = java.util.concurrent.ConcurrentHashMap<String, ArrayBlockingQueue<Boolean>>()
+        fun command(value: JSONObject) {
+            val bytes = value.toString().toByteArray()
+            check(!stopped && bytes.size <= 65535 && enqueue(bytes, true)) { "接入点控制通道忙" }
+        }
+
         val clients = mutableMapOf<String, NetworkFlow>()
         val packets = ArrayBlockingQueue<ByteArray>(512)
         val commands = ArrayBlockingQueue<ByteArray>(64)
+        val ready = java.util.concurrent.Semaphore(0)
+        fun enqueue(bytes: ByteArray, command: Boolean = false): Boolean {
+            if (stopped || !(if (command) commands else packets).offer(bytes)) return false
+            ready.release()
+            return true
+        }
         val descriptors = mutableListOf<FileDescriptor>()
         val id = UUID.randomUUID().toString()
         var dir: File? = null
@@ -127,30 +163,51 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
         }
 
         private fun transfer(from: FileDescriptor, to: FileDescriptor) {
+            val writer = thread(name = "network-edge-tx", isDaemon = true) {
+                val buffer = ByteArray(81922)
+                val poll = arrayOf(StructPollfd().also { it.fd = to; it.events = OsConstants.POLLOUT.toShort() })
+                try {
+                    while (!stopped) {
+                        ready.acquire()
+                        var size = 0
+                        do {
+                            val packet = commands.poll() ?: packets.remove()
+                            buffer[size++] = (packet.size ushr 8).toByte()
+                            buffer[size++] = packet.size.toByte()
+                            packet.copyInto(buffer, size)
+                            size += packet.size
+                        } while (size < 16384 && ready.tryAcquire())
+                        var offset = 0
+                        while (offset < size && !stopped) {
+                            try {
+                                offset += Os.write(to, buffer, offset, size - offset)
+                            } catch (e: android.system.ErrnoException) {
+                                if (e.errno != OsConstants.EAGAIN) throw e
+                                Os.poll(poll, 100)
+                            }
+                        }
+                    }
+                } catch (_: InterruptedException) {
+                    // 会话关闭时唤醒队列。
+                } catch (e: Exception) {
+                    if (!stopped) fail(e.message ?: "网络写入失败")
+                }
+            }
+            try {
+                readPackets(from)
+            } finally {
+                writer.interrupt()
+                writer.join(500)
+            }
+        }
+
+        private fun readPackets(from: FileDescriptor) {
             val input = StructPollfd().also { it.fd = from; it.events = OsConstants.POLLIN.toShort() }
-            val output = StructPollfd().also { it.fd = to }
-            val fds = arrayOf(input, output)
+            val fds = arrayOf(input)
             val buffer = ByteArray(131080)
             var count = 0
-            var sending: ByteArray? = null
-            var offset = 0
             while (!stopped) {
-                if (sending == null) {
-                    val data = commands.poll() ?: packets.poll()
-                    if (data != null) {
-                        sending = ByteArray(data.size + 2)
-                        sending[0] = (data.size ushr 8).toByte()
-                        sending[1] = data.size.toByte()
-                        data.copyInto(sending, 2)
-                        offset = 0
-                    }
-                }
-                output.events = if (sending == null) 0 else OsConstants.POLLOUT.toShort()
-                if (Os.poll(fds, 3) == 0) continue
-                if (output.revents.toInt() and OsConstants.POLLOUT != 0 && sending != null) {
-                    offset += Os.write(to, sending, offset, sending.size - offset)
-                    if (offset == sending.size) sending = null
-                }
+                if (Os.poll(fds, 100) == 0) continue
                 if (input.revents.toInt() and OsConstants.POLLIN == 0) continue
                 count += Os.read(from, buffer, count, buffer.size - count)
                 var pos = 0
@@ -163,7 +220,7 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
                     if (frame[0] == 123.toByte()) {
                         val query = JSONObject(String(frame, Charsets.UTF_8))
                         val reply = runCatching { control(query) }.getOrElse { JSONObject().put("error", it.message ?: "请求失败") }
-                        if (query.has("id")) commands.offer(reply.put("id", query.getInt("id")).toString().toByteArray())
+                        if (query.has("id")) enqueue(reply.put("id", query.getInt("id")).toString().toByteArray(), true)
                     } else if (segment == null) router.inbound(frame)
                     else IpHeader.read(frame)?.let { router.lookup(it.source)?.takeIf { f -> f in clients.values }?.send(frame) }
                 }
@@ -189,7 +246,7 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
             }
             if (q.getBoolean("last")) {
                 radio = System.nanoTime() to RouterRadio(input, q.getString("state"), q.getString("mac"),
-                    q.optString("channel").toIntOrNull(), q.optString("freq").toIntOrNull(), stations.toList())
+                    q.optString("channel").toIntOrNull(), q.optString("freq").toIntOrNull(), stations.toList(), q.optString("pbc"))
             }
         }
 
@@ -197,12 +254,17 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
             val reply = JSONObject()
             when (q.getString("op")) {
                 "radio" -> readRadio(q)
+                "pbcResult" -> pbc[q.getString("token")]?.offer(q.getBoolean("ok"))
+                "rejected", "blockedName" -> if (running === this && segment != null) {
+                    val mac = q.getString("mac").lowercase()
+                    if (validRouterMac(mac)) admission(mac, q.optString("name").takeIf { it.isNotBlank() })
+                }
                 "error" -> fail(q.getString("reason"))
                 "link" -> {
                     check(segment == null)
                     val ipv4 = q.getString("v4")
                     val ipv6 = q.optString("v6").takeIf { it.isNotEmpty() }
-                    router.bind(numericAddress(ipv4), ipv6?.let(::numericAddress), packets::offer,
+                    router.bind(numericAddress(ipv4), ipv6?.let(::numericAddress), { enqueue(it) },
                         q.optJSONArray("dns")?.let { addresses -> List(addresses.length()) { addresses.getString(it) } }.orEmpty())
                     if (stationAddresses != (ipv4 to ipv6)) {
                         stationAddresses = ipv4 to ipv6
@@ -214,7 +276,10 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
                 "local" -> reply.put("found", router.lookup(numericAddress(q.getString("ip"))) != null)
                 "address" -> {
                     val client = clients.getOrPut(q.getString("client")) {
-                        NetworkFlow(router, requireNotNull(segment)).also { it.receive = packets::offer }
+                        NetworkFlow(router, requireNotNull(segment)).also {
+                            it.radio = this
+                            it.receive = { bytes -> enqueue(bytes) }
+                        }
                     }
                     reply.put("ip", router.wireless(client, q.optBoolean("v6"), q.optString("ip")))
                 }

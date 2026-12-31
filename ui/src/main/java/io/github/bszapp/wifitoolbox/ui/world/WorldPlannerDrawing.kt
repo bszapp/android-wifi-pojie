@@ -46,13 +46,34 @@ internal fun List<WorldBeltFlow>.signal(): Signal = when {
 /** 输出只看本阀的公布。外部电位上逆向灌入的流只点亮线路。 */
 internal class PlannerSignals(world: WorldSnapshot) {
     val byPort = buildMap { for (p in world.connections) for (port in p.ports) put(port, p) }
-    val byPipe = buildMap { for (potential in world.connections) for (tile in potential.pipes)
-        put(tile.beltCell(), potential.flows.signal()) }
-    val byCell = world.beltFlows.associate { it.cell.beltCell() to it.flows.signal() }
-    private val lamps = world.sockets.associate { socket ->
-        val visible = byPort[socket.external]?.flows.orEmpty()
-        val output = socket.direction == WorldModulePortDirection.OUTPUT
-        socket.mapPort to (if (output) visible.filter { it.owner == socket.external } else visible).signal()
+    val byPipe = mutableMapOf<BeltCell, Signal>()
+    val byCell = mutableMapOf<BeltCell, Signal>()
+    private val lamps = mutableMapOf<WorldPort, Signal>()
+
+    init {
+        val sockets = world.sockets.associateBy { it.external }
+        for (p in world.connections) {
+            val active = p.loads.filter { it.supplies > 0 }.groupBy { it.index }
+            fun signal(index: Int, output: WorldPort? = null): Signal {
+                if (output == null) return when {
+                    index in active -> Signal.Supplied
+                    p.flows.isNotEmpty() -> Signal.Flow
+                    else -> Signal.Idle
+                }
+                val own = p.flows.filter { it.owner == output }
+                return when {
+                    own.isEmpty() -> Signal.Idle
+                    active[index].orEmpty().any { load -> own.any { it.id == load.flowId } } -> Signal.Supplied
+                    else -> Signal.Flow
+                }
+            }
+            p.ports.forEachIndexed { index, port ->
+                val socket = sockets[port] ?: return@forEachIndexed
+                lamps[socket.mapPort] = signal(index, port.takeIf { socket.direction == WorldModulePortDirection.OUTPUT })
+            }
+            p.belts.forEachIndexed { i, tile -> byCell[tile.beltCell()] = signal(p.ports.size + i) }
+            p.pipes.forEachIndexed { i, tile -> byPipe[tile.beltCell()] = signal(p.ports.size + p.belts.size + i) }
+        }
     }
     operator fun get(port: WorldPort) = lamps[port] ?: Signal.Idle
 }
@@ -159,17 +180,34 @@ private fun DrawScope.segment(a: Offset, b: Offset, unit: Float, signal: Signal,
 }
 
 /** 按两条开边绘制轨道。弯带采用相切的四分之一圆，带面横纹没有方向。 */
-internal fun DrawScope.drawNetworkPipe(at: Offset, unit: Float, type: WorldBeltType, signal: Signal, p: PlannerPaint) {
-    val ends = WorldBeltEdge.entries.filter { type.connects(it.dx, it.dy) }
-        .map { at + Offset(it.dx.toFloat(), it.dy.toFloat()) * (unit * .5f) }
-    val path = Path().apply {
-        moveTo(ends.first().x, ends.first().y)
-        quadraticTo(at.x, at.y, ends.last().x, ends.last().y)
+internal fun DrawScope.drawNetworkPipe(at: Offset, end: Offset, unit: Float, type: WorldBeltType,
+    signal: Signal, p: PlannerPaint, tint: Color?, focus: Offset?) {
+    val sides = WorldBeltEdge.entries.filter { type.connects(it.dx, it.dy) }
+        .map { Offset(it.dx.toFloat(), it.dy.toFloat()) }
+    val a = if (type.straight) sides.first { it.x + it.y < 0f } else sides.first()
+    val b = if (type.straight) -a else sides.last()
+    val offset = if (type.straight && (end-at).let { it.x + it.y < 0f }) -1f else 1f
+    fun line(start: Offset, stop: Offset) = Path().apply {
+        val from = start + a * (unit * .5f * offset)
+        val to = stop + b * (unit * .5f * offset)
+        moveTo(from.x, from.y)
+        if (type.straight) lineTo(to.x, to.y) else quadraticTo(start.x, start.y, to.x, to.y)
     }
-    drawPath(path, p.ink, style = Stroke(unit * .34f))
-    drawPath(path, p.paper, style = Stroke(unit * .285f))
-    drawPath(path, p.color(signal), style = Stroke(unit * .16f))
-    for (end in ends) drawCircle(p.color(signal), unit * .085f, end)
+    val path = line(at, end)
+    drawPath(path, tint ?: p.muted, style = Stroke(unit * .34f))
+    drawPath(path, if (tint == null) p.paper else lerp(p.paper, tint, .32f), style = Stroke(unit * .285f))
+    drawPath(path, p.color(signal), style = Stroke(unit * .13f))
+    if (focus != null) {
+        val segment = line(focus, focus)
+        drawPath(segment, p.accent, style = Stroke(unit * .43f))
+        drawPath(segment, lerp(p.paper, p.accent, .33f), style = Stroke(unit * .31f))
+        drawPath(segment, p.color(signal), style = Stroke(unit * .13f))
+        for (side in listOf(a, b)) {
+            val across = Offset(side.y, -side.x) * (.215f * unit)
+            val edge = focus + side * (.48f * unit)
+            drawLine(p.accent, edge - across, edge + across, unit * .055f)
+        }
+    }
 }
 
 internal fun DrawScope.drawTrack(at: Offset, unit: Float, type: WorldBeltType, signal: Signal, p: PlannerPaint) {
@@ -245,10 +283,10 @@ private fun DrawScope.lineDevice(kind: ModuleKind, at: Offset, u: Float, turns: 
         drawLine(p.line, at, a, u * .45f)
         segment(at, a, u, signal, p)
     }
-    val bridge = kind == LogisticsBridgeModule.kind
+    val bridge = kind == LogisticsBridgeModule.kind || kind == PipeBridgeModule.kind
     if (kind.id == "pipeJunction") {
         for (edge in WorldBeltEdge.entries) leg(edge)
-        drawCircle(p.accent, u * .32f, at)
+        drawCircle(p.color(lamps.values.maxOrNull() ?: Signal.Idle), u * .32f, at)
         drawCircle(p.paper, u * .21f, at)
         return
     }
@@ -279,7 +317,7 @@ private fun DrawScope.lineDevice(kind: ModuleKind, at: Offset, u: Float, turns: 
     drawCircle(p.muted, ring, at, style = Stroke(u * .038f))
     rotate(turns * 90f, at) {
         when (kind) {
-            JunctionModule.kind -> drawCircle(p.color(lamps.values.firstOrNull() ?: Signal.Idle), ring * .52f, at)
+            JunctionModule.kind -> drawCircle(p.color(lamps.values.maxOrNull() ?: Signal.Idle), ring * .52f, at)
             OneWayValveModule.kind -> drawPath(Path().apply {
                 moveTo(at.x - u * .16f, at.y - u * .12f)
                 lineTo(at.x + u * .16f, at.y - u * .12f)
@@ -326,8 +364,35 @@ internal fun DrawScope.moduleGlyph(kind: ModuleKind?, at: Offset, side: Float, p
                 dot(12, 12, 9.5f); dot(12, 12, 5f)
                 wire(12, 12, 20, 4, p.accent)
             }
+            "pipeBridge" -> {
+                wire(12, 1, 12, 23); wire(1, 12, 6, 12, p.accent); wire(18, 12, 23, 12, p.accent)
+                drawArc(p.accent, 180f, 180f, false, Offset(6f,6f), Size(12f,12f), style = stroke)
+            }
             "pipeJunction" -> {
                 wire(1, 12, 23, 12); wire(12, 1, 12, 23); dot(12, 12, 6f)
+            }
+            "warehouseSource" -> {
+                frame(3, 3, 18, 18); frame(8, 8, 8, 8, p.accent)
+                wire(12, 1, 12, 7); wire(12, 17, 12, 23)
+                wire(1, 12, 7, 12); wire(17, 12, 23, 12)
+            }
+            "warehouseSegment" -> {
+                frame(1, 5, 22, 14); frame(8, 8, 8, 8, p.accent)
+                wire(2, 12, 8, 12); wire(16, 12, 22, 12)
+            }
+            "warehouseOutlet" -> {
+                frame(1, 4, 22, 9); wire(12, 8, 12, 21, p.accent)
+                wire(7, 16, 12, 21, p.accent); wire(17, 16, 12, 21, p.accent)
+            }
+            "networkAccess", "networkConverter" -> {
+                frame(2, 2, 12, 20)
+                wire(7, 19, 9, 19)
+                val tip = if (kind?.id == "networkAccess") 8 else 22
+                val tail = if (tip == 8) 22 else 8
+                val wing = if (tip == 8) 12 else 18
+                wire(tail, 11, tip, 11, p.accent)
+                wire(wing, 7, tip, 11, p.accent)
+                wire(wing, 15, tip, 11, p.accent)
             }
             "hotspot" -> {
                 frame(2, 14, 20, 7); wire(5, 3, 5, 14); wire(19, 3, 19, 14)
@@ -384,7 +449,8 @@ private fun DrawScope.drawSocket(at: Offset, edge: WorldBeltEdge, u: Float, p: P
     val axis = Offset(edge.dx.toFloat(), edge.dy.toFloat())
     val end = at + axis * (u / 2)
     if (socket.pipe) {
-        val socketCenter = end - axis * (u * .16f)
+        val socketCenter = end - axis * (u * .18f)
+        drawLine(p.muted, socketCenter, end, u * .34f)
         drawCircle(p.accent, u * .23f, socketCenter)
         drawCircle(p.paper, u * .17f, socketCenter)
         drawCircle(p.color(signal), u * .115f, socketCenter)
@@ -437,6 +503,25 @@ internal fun DrawScope.drawMapDevice(
     val extent = Offset(abs(radius.x), abs(radius.y))
     val box = Rect(at - extent, at + extent)
     housing(box, u, p, false)
+    if (kind in warehouseKinds) {
+        val lamp = if (status == ModuleStatus.WORKING) p.live else p.muted
+        val outlet = kind == WarehouseOutlet.kind
+        for (sx in listOf(-1f, 1f)) for (sy in listOf(-1f, 1f)) {
+            val pos = at + Offset(sx * (extent.x - u * .26f), sy * (extent.y - u * .26f))
+            drawCircle(lamp, u * .085f, pos)
+        }
+        if (outlet) {
+            rotate(90f * turns, at) {
+                if (name != null) label(name, at - Offset(0f, u * .08f), u * 2.2f, u * .31f, p.ink, measurer)
+                else moduleGlyph(kind, at, u * .48f, p)
+            }
+            val socket = sockets.single()
+            val edge = socket.outward.rotated(cameraTurns)
+            drawSocket(at, checkNotNull(WorldBeltEdge.fromDelta(edge.x, edge.y)), u, p,
+                signals[socket.port], socket, hints, measurer)
+            return
+        }
+    }
     val scale = if (device.isCore) 1.85f else 1f
     val short = min(box.width, box.height)
     val height = min(short, 3 * u * scale)

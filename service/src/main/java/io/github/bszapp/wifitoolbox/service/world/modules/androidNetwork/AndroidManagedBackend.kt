@@ -15,6 +15,7 @@ import io.github.bszapp.wifitoolbox.service.ManagedFlowBackend
 import io.github.bszapp.wifitoolbox.service.TemporaryWifiNetworkRequest
 import io.github.bszapp.wifitoolbox.service.wifilog.WifiLogAnalyzer
 import io.github.bszapp.wifitoolbox.service.wifilog.WifiLogEvent
+import io.github.bszapp.wifitoolbox.service.wifilog.WifiIpLog
 import io.github.bszapp.wifitoolbox.service.world.flow.managed.*
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Semaphore
@@ -104,14 +105,29 @@ internal class AndroidManagedBackend(
         )
     }
 
+    private data class Signal(
+        val receivedAt: Long,
+        val logId: Long,
+        val event: WifiLogEvent? = null,
+        val ip: WifiIpLog? = null,
+        val rawLine: String = "",
+    )
+
     private fun executeConnection(
         request: ManagedConnectRequest,
         sink: ManagedEventSink,
     ): ManagedResult.Connection {
-        val signals = LinkedBlockingQueue<Pair<WifiLogEvent, Long>>()
-        val subscription = analyzer().subscribe { event ->
-            signals.offer(event to android.os.SystemClock.elapsedRealtime())
+        val waitForIp = request.mode == ManagedConnectionMode.NEW &&
+            request.retainConfiguration && request.retainConnection
+        val logs = analyzer()
+        val signals = LinkedBlockingQueue<Signal>()
+        var submittedAfter = Long.MIN_VALUE
+        val subscription = logs.subscribeAttempt { observed ->
+            signals.offer(Signal(observed.receivedAtElapsed, observed.associationStartId, observed.event))
         }
+        val ipSubscription = if (waitForIp) logs.subscribeIp { ip, record ->
+            signals.offer(Signal(record.receivedAtElapsed, record.entry.id, ip = ip, rawLine = record.entry.rawLine))
+        } else null
         var temporary: TemporaryWifiNetworkRequest? = null
         var retainTemporary = false
         var networkId = request.savedNetworkId
@@ -134,6 +150,7 @@ internal class AndroidManagedBackend(
                     }
                     configurationPrepared = true
                     sink.userLog("已保存网络配置：networkId=$networkId，开始连接")
+                    if (waitForIp) submittedAfter = logs.latestId()
                     check(androidApi().connectWifiByNetworkId(networkId)) { "系统未接受网络连接请求" }
                 } else {
                     temporary = androidApi().requestTemporaryWifiNetwork(
@@ -150,6 +167,27 @@ internal class AndroidManagedBackend(
             val deadline = android.os.SystemClock.elapsedRealtime() + request.timeoutMillis
             var handshakeStarted: Long? = null
             var handshakeCount = 0
+            var associatedBssid: String? = null
+            var systemNetwork: Int? = null
+            var connected = false
+            var nextCheck = 0L
+
+            fun resetIp() {
+                associatedBssid = null
+                systemNetwork = null
+                connected = false
+                nextCheck = 0L
+            }
+
+            fun beginIp(bssid: String) {
+                handshakeStarted = null
+                if (associatedBssid.equals(bssid, ignoreCase = true)) return
+                resetIp()
+                associatedBssid = bssid
+                sink.connectionState(stageState(ManagedConnectionStage.IP_NEGOTIATION))
+                sink.userLog("进入阶段：获取IP地址，MAC=$bssid")
+            }
+
             while (true) {
                 sink.ensureRunning()
                 val handshakeDeadline = handshakeStarted?.let { start ->
@@ -158,6 +196,14 @@ internal class AndroidManagedBackend(
                 val nextDeadline = min(deadline, handshakeDeadline ?: deadline)
                 val now = android.os.SystemClock.elapsedRealtime()
                 if (now >= nextDeadline) {
+                    if (associatedBssid != null) {
+                        sink.userLog("连接失败：获取IP地址超时")
+                        return ManagedResult.Connection(
+                            ManagedConnectionOutcome.TIMEOUT, request.ssid, networkId, configurationPrepared,
+                            failureType = ManagedConnectionFailureType.DHCP_TIMEOUT,
+                            failureReason = "获取IP地址超时",
+                        )
+                    }
                     return ManagedResult.Connection(
                         outcome = if (handshakeDeadline != null && handshakeDeadline <= deadline) {
                             sink.userLog("连接失败：WPA 握手超时 ${request.handshakeTimeoutMillis}ms")
@@ -171,10 +217,41 @@ internal class AndroidManagedBackend(
                         configurationPrepared = configurationPrepared,
                     )
                 }
+                // 系统日志可能先于WifiInfo更新，收到本轮已连接日志后才回读并核对目标。
+                if (connected && signals.isEmpty() && now >= nextCheck) {
+                    nextCheck = now + 250L
+                    val info = androidApi().getConnectionInfo()
+                    if (info.networkId == networkId && info.bssid.equals(associatedBssid, ignoreCase = true) &&
+                        info.supplicantState == android.net.wifi.SupplicantState.COMPLETED && info.ipAddress != 0
+                    ) {
+                        sink.connectionState(ManagedConnectionState(
+                            ManagedConnectionStateType.SUCCEEDED, ManagedConnectionStage.IP_NEGOTIATION,
+                            bssid = associatedBssid, receivedAtElapsed = now,
+                        ))
+                        sink.userLog("连接成功：SSID=${request.ssid}，IP=${info.toWorldLinkInfo().ipv4}")
+                        return ManagedResult.Connection(
+                            ManagedConnectionOutcome.SUCCESS, request.ssid, networkId, configurationPrepared,
+                        )
+                    }
+                }
                 val signal = signals.poll((nextDeadline - now).coerceIn(1L, 100L), TimeUnit.MILLISECONDS)
                     ?: continue
-                val event = signal.first
+                if (signal.logId <= submittedAfter) continue
+                val ip = signal.ip
+                if (ip != null) {
+                    if (associatedBssid == null) continue
+                    // DHCP日志没有接口编号，只作为协商记录，不能单独证明连接成功。
+                    if (ip.network != null) {
+                        if (systemNetwork != null && systemNetwork != ip.network) continue
+                        systemNetwork = ip.network
+                        connected = ip.connected
+                    }
+                    sink.userLog("IP协商日志：${signal.rawLine}")
+                    continue
+                }
+                val event = signal.event ?: continue
                 if (event.ssid != request.ssid) {
+                    if (waitForIp) continue
                     if (temporary != null) continue
                     sink.userLog("WPA 原文：${event.rawLine}")
                     sink.userLog("连接失败：收到其他 Wi-Fi 的分析事件，目标=${request.ssid}，实际=${event.ssid}")
@@ -187,10 +264,17 @@ internal class AndroidManagedBackend(
                 }
                 sink.userLog("WPA 原文：${event.rawLine}")
                 when (event) {
-                    is WifiLogEvent.AssociationStarted -> Unit
-                    is WifiLogEvent.RouterAssociated -> sink.userLog("已与路由器建立连接，MAC=${event.bssid}")
+                    is WifiLogEvent.AssociationStarted -> if (waitForIp) {
+                        resetIp()
+                        handshakeStarted = null
+                        sink.connectionState(stageState(ManagedConnectionStage.ROUTER_COMMUNICATION))
+                    }
+                    is WifiLogEvent.RouterAssociated -> {
+                        sink.userLog("已与路由器建立连接，MAC=${event.bssid}")
+                        if (waitForIp && request.credential.isEmpty()) beginIp(event.bssid)
+                    }
                     is WifiLogEvent.Handshake1Of4 -> {
-                        if (handshakeStarted == null) handshakeStarted = signal.second
+                        if (handshakeStarted == null) handshakeStarted = signal.receivedAt
                         sink.connectionState(stageState(ManagedConnectionStage.WPA_HANDSHAKE_1_OF_4))
                         sink.userLog("进入阶段：WPA 握手 1/4")
                     }
@@ -218,6 +302,10 @@ internal class AndroidManagedBackend(
                         sink.userLog("进入阶段：WPA 握手 4/4")
                     }
                     is WifiLogEvent.KeyNegotiationCompleted -> {
+                        if (waitForIp) {
+                            beginIp(event.bssid)
+                            continue
+                        }
                         sink.connectionState(ManagedConnectionState(
                             ManagedConnectionStateType.SUCCEEDED,
                             ManagedConnectionStage.WPA_HANDSHAKE_4_OF_4,
@@ -267,14 +355,18 @@ internal class AndroidManagedBackend(
                             event.reason,
                         )
                     }
-                    is WifiLogEvent.Disconnected -> sink.userLog(
-                        "连接过程中发生断开" +
-                            event.bssid?.let { "，MAC=$it" }.orEmpty() +
-                            event.reason?.let { "，原因=$it" }.orEmpty(),
-                    )
+                    is WifiLogEvent.Disconnected -> {
+                        if (waitForIp) resetIp()
+                        sink.userLog(
+                            "连接过程中发生断开" +
+                                event.bssid?.let { "，MAC=$it" }.orEmpty() +
+                                event.reason?.let { "，原因=$it" }.orEmpty(),
+                        )
+                    }
                 }
             }
         } finally {
+            ipSubscription?.close()
             subscription.close()
             temporary?.takeUnless { retainTemporary }?.let { handle ->
                 try {
@@ -297,7 +389,7 @@ internal class AndroidManagedBackend(
             else -> null
         }
         return ManagedConnectionState(
-            if (step == null) ManagedConnectionStateType.ASSOCIATION_STARTED
+            if (stage == ManagedConnectionStage.ROUTER_COMMUNICATION) ManagedConnectionStateType.ASSOCIATION_STARTED
             else ManagedConnectionStateType.HANDSHAKE,
             stage,
             step,

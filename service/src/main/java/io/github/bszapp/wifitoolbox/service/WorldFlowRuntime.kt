@@ -32,6 +32,7 @@ internal fun WorldPublishedFlow.supplyAll(value: WorldFlow) {
 internal interface WorldModuleFlows {
     fun inputs(portId: String): List<WorldInputSource>
     fun interfaceFlow(portId: String, inputSourceId: String): InterfaceFlow
+    fun androidControl(portId: String, inputSourceId: String): AndroidControlFlow
     fun networkFlow(portId: String, inputSourceId: String): NetworkFlow
     fun managedFlow(portId: String, inputSourceId: String): ManagedFlow
     fun monitorFlow(portId: String, inputSourceId: String): MonitorFlow
@@ -169,7 +170,10 @@ internal class WorldFlowRuntime(
         override fun withdraw(demandId: String) {
             synchronized(lock) {
                 val previous = supplies.remove(demandId) ?: return
-                (previous as? Supply.Direct)?.notifications?.cancel()
+                if (previous is Supply.Direct) {
+                    previous.notifications?.cancel()
+                    (previous.value as? AndroidControlFlow)?.revoke()
+                }
                 invalidateFlows()
             }
         }
@@ -247,6 +251,8 @@ internal class WorldFlowRuntime(
 
         override fun interfaceFlow(portId: String, inputSourceId: String) =
             adapters.interfaceFlow(channel(portId, inputSourceId))
+        override fun androidControl(portId: String, inputSourceId: String) =
+            channel(portId, inputSourceId).read() as AndroidControlFlow
         override fun networkFlow(portId: String, inputSourceId: String) =
             channel(portId, inputSourceId).read() as NetworkFlow
         override fun managedFlow(portId: String, inputSourceId: String) =
@@ -348,11 +354,26 @@ internal class WorldFlowRuntime(
     /** 每个真实电位只合并一次。供给取当下公布集合，不能用需求或模块工作状态推断。 */
     fun connectionFlows(): List<WorldPotentialView> = synchronized(lock) {
         cachedPotentials?.let { return@synchronized it }
+        val paths = WorldFlowPaths(router.topology)
+        val targets = mutableMapOf<Long, MutableMap<WorldPort, Pair<Int, Int>>>()
+        for ((port, input) in inputs) for (key in input.demands) {
+            val flow = flows[key.flow] ?: continue
+            if (key.demand !in flow.demands.value) continue
+            val byPort = targets.getOrPut(key.flow) { mutableMapOf() }
+            val old = byPort[port] ?: (0 to 0)
+            byPort[port] = old.first + 1 to old.second + if (key.demand in flow.supplies) 1 else 0
+        }
+        for ((id, demands) in targets) {
+            paths.trace(id, flows.getValue(id).port, demands) { module ->
+                val ports = modules.getValue(module).ports
+                id in references[ports.getValue("a")].orEmpty() || id in references[ports.getValue("b")].orEmpty()
+            }
+        }
         val views = mutableMapOf<Long, WorldBeltFlow>()
         router.topology.potentials.map { potential ->
             val ids = sortedSetOf<Long>()
             for (port in potential.ports) references[port]?.let { ids.addAll(it.keys) }
-            if (ids.isEmpty()) potential else potential.copy(flows = ids.map { id ->
+            if (ids.isEmpty()) potential else potential.copy(loads = paths.loads(potential.id), flows = ids.map { id ->
                 views.getOrPut(id) {
                     val flow = flows.getValue(id)
                     WorldBeltFlow(id, flow.type, flow.name, flow.port, flow.demands.value.size,

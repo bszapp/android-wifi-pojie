@@ -4,6 +4,7 @@ import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import io.github.bszapp.wifitoolbox.service.wifilog.WifiIpLog
 import io.github.bszapp.wifitoolbox.contract.log.ServiceLogBatch
 import io.github.bszapp.wifitoolbox.contract.log.ServiceLogEntry
 import java.io.BufferedInputStream
@@ -27,6 +28,7 @@ class LogcatRecorder(
     private val processId: Int? = null,
     private val filterSpecs: List<String> = listOf("*:V"),
     private val redirectStandardStreams: Boolean = false,
+    private val acceptRecord: (String, String) -> Boolean = { _, _ -> true },
 ) {
     private val lock = Any()
     private val entries = ArrayList<ServiceLogEntry>()
@@ -531,6 +533,7 @@ class LogcatRecorder(
     }
 
     private fun append(record: LogcatRecord) {
+        if (!acceptRecord(record.tag, record.message)) return
         val receivedAt = SystemClock.elapsedRealtime()
         val rawLine = formatThreadtimeRecord(record)
         val expanded = expandElidedStackFrames(rawLine.lineSequence().toList())
@@ -961,9 +964,12 @@ internal object ServiceLogRecorders {
         boundaryTag = "WifiLogBoundary",
         filterSpecs = listOf(
             "wpa_supplicant:V",
+            "DhcpClient:D",
+            "ConnectivityService:D",
             "WifiLogBoundary:V",
             "*:S",
         ),
+        acceptRecord = { tag, message -> tag == "wpa_supplicant" || WifiIpLog.parse(tag, message) != null },
     )
 
     fun start() {

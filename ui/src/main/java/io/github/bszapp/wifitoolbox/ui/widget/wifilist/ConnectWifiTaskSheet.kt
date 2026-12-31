@@ -77,52 +77,12 @@ import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 
 internal sealed interface ConnectWifiSheetContent {
-    data class Configuration(
-        val networkId: Int,
-        val ssid: String,
-    ) : ConnectWifiSheetContent
-
-    data class Network(
-        val ssid: String,
-        val hasSavedConfiguration: Boolean,
-        val allowNetworkCardTest: Boolean = false,
-        val initialPassword: String = "",
-        val routed: Boolean = false,
-        val savesOnConnect: Boolean = true,
-        val savedIds: List<Int> = emptyList(),
-    ) : ConnectWifiSheetContent
+    data class Network(val ssid: String, val initialPassword: String = "") : ConnectWifiSheetContent
 
     data object Task : ConnectWifiSheetContent
 }
 
-internal enum class ConnectWifiOperation {
-    TEST_CONNECTIVITY,
-    TEST_CONNECTIVITY_NETWORK_CARD,
-    SAVE_ONLY,
-    SAVE_AND_CONNECT,
-}
-
 internal sealed interface ConnectWifiSheetSubmission {
-    data class UseSavedNetwork(
-        val config: ConnectWifiTaskConfig,
-    ) : ConnectWifiSheetSubmission
-
-    data class TestConnectivity(
-        val password: String,
-        val config: ConnectWifiTaskConfig,
-    ) : ConnectWifiSheetSubmission
-
-    data class SaveOnly(
-        val password: String,
-    ) : ConnectWifiSheetSubmission
-
-    data class NetworkCardTest(
-        val passwords: List<String>,
-        val mac: String?,
-        val name: String?,
-        val config: ConnectWifiTaskConfig,
-    ) : ConnectWifiSheetSubmission
-
     data class SaveAndConnect(
         val password: String,
         val config: ConnectWifiTaskConfig,
@@ -147,8 +107,6 @@ internal fun ConnectWifiTaskSheetConfigPreview() {
         ConnectWifiTaskSheet(
             content = ConnectWifiSheetContent.Network(
                 ssid = "ChinaNet-Home-2.4G",
-                hasSavedConfiguration = false,
-                allowNetworkCardTest = true,
                 initialPassword = "",
             ),
             trackedTask = null,
@@ -224,8 +182,6 @@ internal fun ConnectWifiTaskSheet(
     onDismiss: () -> Unit,
     routedSource: (@Composable () -> Unit)? = null,
     routedAddress: (@Composable () -> Unit)? = null,
-    routedSavesOnConnect: Boolean? = null,
-    onSelectSaved: ((Int) -> Unit)? = null,
 ) {
     /*
      * 内部保存显示状态。
@@ -254,9 +210,7 @@ internal fun ConnectWifiTaskSheet(
     val formState = remember(inputContent) {
         ConnectWifiConfigurationFormState().apply {
             val initial = (inputContent as? ConnectWifiSheetContent.Network)?.initialPassword.orEmpty()
-            if ((inputContent as? ConnectWifiSheetContent.Network)?.routed == true) operation = ConnectWifiOperation.SAVE_AND_CONNECT
             password = initial
-            networkCardPasswords = initial
         }
     }
 
@@ -266,7 +220,6 @@ internal fun ConnectWifiTaskSheet(
     val taskType = (
         snapshot?.request?.payload as? ConnectWifiTaskPayload
         )?.request?.input?.type ?: when (inputContent) {
-        is ConnectWifiSheetContent.Configuration -> ConnectWifiTaskType.USE_SAVED_NETWORK
         is ConnectWifiSheetContent.Network -> ConnectWifiTaskType.CONNECT_TO_NETWORK
         else -> null
     }
@@ -321,8 +274,6 @@ internal fun ConnectWifiTaskSheet(
     SingleOverlayBottomSheet(
         show = showSheet,
         title = when {
-            content is ConnectWifiSheetContent.Configuration ->
-                ConnectWifiTaskType.USE_SAVED_NETWORK.displayName()
             content is ConnectWifiSheetContent.Network -> "连接网络"
             taskType != null -> taskType.displayName()
             else -> "连接网络"
@@ -406,8 +357,6 @@ internal fun ConnectWifiTaskSheet(
                                 formState = formState,
                                 routedSource = routedSource,
                                 routedAddress = routedAddress,
-                                routedSavesOnConnect = routedSavesOnConnect,
-                                onSelectSaved = onSelectSaved,
                             )
                         }
                     }
@@ -446,14 +395,7 @@ internal fun ConnectWifiTaskSheet(
 @Stable
 private class ConnectWifiConfigurationFormState {
     var password by mutableStateOf("")
-    var networkCardPasswords by mutableStateOf("")
-    var networkCardMac by mutableStateOf("")
-    var networkCardName by mutableStateOf("")
-    var advancedExpanded by mutableStateOf(false)
-
-    var operation by mutableStateOf(ConnectWifiOperation.TEST_CONNECTIVITY)
-
-    var timeout by mutableStateOf("8000")
+    var timeout by mutableStateOf("15000")
 
     /*
      * 默认勾选密码错误。
@@ -468,46 +410,10 @@ private class ConnectWifiConfigurationFormState {
 
     var validationMessage by mutableStateOf<String?>(null)
 
-    fun createSubmission(
-        content: ConnectWifiSheetContent,
-    ): ConnectWifiSheetSubmission? = when (content) {
-        is ConnectWifiSheetContent.Configuration -> createConfig()?.let {
-            ConnectWifiSheetSubmission.UseSavedNetwork(it)
-        }
-        is ConnectWifiSheetContent.Network -> when (operation) {
-            ConnectWifiOperation.TEST_CONNECTIVITY -> createConfig()?.let {
-                ConnectWifiSheetSubmission.TestConnectivity(password, it)
-            }
-            ConnectWifiOperation.TEST_CONNECTIVITY_NETWORK_CARD -> createConfig()?.let { config ->
-                val passwords = networkCardPasswords.replace("\r\n", "\n").split('\n')
-                val mac = networkCardMac.trim().takeIf(String::isNotEmpty)
-                validationMessage = when {
-                    !content.allowNetworkCardTest -> "网卡测试仅用于普通模式"
-                    passwords.any { it.toByteArray(Charsets.UTF_8).size !in 8..63 } ->
-                        "每行密码需为 8～63 字节，空行也会被视为一项密码"
-                    mac != null && !Regex("(?i)^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$").matches(mac) ->
-                        "MAC 格式应为 00:11:45:14:19:1a"
-                    mac != null && ((mac.substringBefore(':').toInt(16) and 1) != 0 ||
-                        mac.equals("00:00:00:00:00:00", ignoreCase = true)) -> "MAC 必须为有效单播地址"
-                    else -> null
-                }
-                if (validationMessage != null) null else ConnectWifiSheetSubmission.NetworkCardTest(
-                    passwords = passwords,
-                    mac = mac,
-                    name = networkCardName.takeIf(String::isNotBlank),
-                    config = config,
-                )
-            }
-            ConnectWifiOperation.SAVE_ONLY -> {
-                validationMessage = null
-                ConnectWifiSheetSubmission.SaveOnly(password)
-            }
-            ConnectWifiOperation.SAVE_AND_CONNECT -> createConfig()?.let {
-                ConnectWifiSheetSubmission.SaveAndConnect(password, it)
-            }
-        }
-        is ConnectWifiSheetContent.Task -> null
-    }
+    fun createSubmission(content: ConnectWifiSheetContent): ConnectWifiSheetSubmission? =
+        if (content is ConnectWifiSheetContent.Network) createConfig()?.let {
+            ConnectWifiSheetSubmission.SaveAndConnect(password, it)
+        } else null
 
     fun createConfig(): ConnectWifiTaskConfig? {
         val totalMillis = timeout.toLongOrNull()
@@ -570,14 +476,9 @@ private class ConnectWifiConfigurationFormState {
 private fun ConnectWifiConfigurationContent(
     routedSource: (@Composable () -> Unit)?,
     routedAddress: (@Composable () -> Unit)?,
-    routedSavesOnConnect: Boolean?,
-    onSelectSaved: ((Int) -> Unit)?,
     content: ConnectWifiSheetContent,
     formState: ConnectWifiConfigurationFormState,
 ) {
-    val savesOnConnect = routedSavesOnConnect
-        ?: (content as? ConnectWifiSheetContent.Network)?.savesOnConnect
-        ?: true
     /*
      * 配置页只有中间表单参与滚动。
      * LazyColumn 内容较少时会按内容高度显示，
@@ -591,165 +492,16 @@ private fun ConnectWifiConfigurationContent(
         contentPadding = PaddingValues(0.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item(
-            key = "configuration-summary",
-        ) {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = when (content) {
-                        is ConnectWifiSheetContent.Configuration -> "使用已保存的网络连接"
-                        is ConnectWifiSheetContent.Network -> "连接到网络"
-                        is ConnectWifiSheetContent.Task -> "连接到网络"
-                    },
-                    color = MiuixTheme.colorScheme.onSurface,
-                    style = MiuixTheme.textStyles.title3,
-                )
-
-                Text(
-                    text = when (content) {
-                        is ConnectWifiSheetContent.Configuration ->
-                            "${content.ssid} · 配置 #${content.networkId}"
-                        is ConnectWifiSheetContent.Network -> content.ssid
-                        is ConnectWifiSheetContent.Task -> "正在载入任务"
-                    },
-                    color =
-                        MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    style = MiuixTheme.textStyles.body2,
-                )
-            }
-        }
-
         if (content is ConnectWifiSheetContent.Network) {
+            item(key = "configuration-summary") {
+                Text(content.ssid, style = MiuixTheme.textStyles.title3)
+            }
             item(key = "network-password") {
-                val cardTest = formState.operation == ConnectWifiOperation.TEST_CONNECTIVITY_NETWORK_CARD
-                TextField(
-                    value = if (cardTest) formState.networkCardPasswords else formState.password,
-                    onValueChange = {
-                        if (cardTest) formState.networkCardPasswords = it else formState.password = it
-                        formState.validationMessage = null
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = if (cardTest) "M2 密码（每行一个，按 M1 到达顺序使用）" else "密码",
-                    singleLine = !cardTest,
-                )
+                TextField(value = formState.password, onValueChange = {
+                    formState.password = it
+                    formState.validationMessage = null
+                }, label = "密码", singleLine = true, modifier = Modifier.fillMaxWidth())
             }
-
-            item(key = "operation-type-title") {
-                Text(
-                    text = "操作类型",
-                    modifier = Modifier.padding(start = 4.dp),
-                    color = MiuixTheme.colorScheme.onSurface,
-                    style = MiuixTheme.textStyles.subtitle,
-                )
-            }
-
-            if (onSelectSaved != null && content.savedIds.isNotEmpty()) item(key = "saved-configurations") {
-                Card(Modifier.fillMaxWidth()) {
-                    content.savedIds.forEach { id ->
-                        BasicComponent(title = "使用已保存配置连接", summary = "配置#" + id,
-                            onClick = { onSelectSaved(id) })
-                    }
-                }
-            }
-            item(key = "operation-types") {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    OperationTypeRow(
-                        title = "测试连通性",
-                        summary = "临时连接并在确认 WPA 握手成功后立即断开",
-                        selected = formState.operation == ConnectWifiOperation.TEST_CONNECTIVITY,
-                        onClick = {
-                            formState.operation = ConnectWifiOperation.TEST_CONNECTIVITY
-                            formState.validationMessage = null
-                        },
-                    )
-                    if (content.allowNetworkCardTest) {
-                        OperationTypeRow(
-                            title = "测试连通性（网卡）",
-                            summary = "直接执行 WPA2-PSK/CCMP 握手与 DHCP，不修改保存配置；已有连接会断开",
-                            selected = formState.operation == ConnectWifiOperation.TEST_CONNECTIVITY_NETWORK_CARD,
-                            onClick = {
-                                formState.operation = ConnectWifiOperation.TEST_CONNECTIVITY_NETWORK_CARD
-                                formState.validationMessage = null
-                            },
-                        )
-                    }
-                    if (!content.routed) {
-                        OperationTypeRow(
-                            title = "仅保存",
-                            summary = "保存网络配置并关闭自动加入",
-                            selected = formState.operation == ConnectWifiOperation.SAVE_ONLY,
-                            onClick = {
-                                formState.operation = ConnectWifiOperation.SAVE_ONLY
-                                formState.validationMessage = null
-                            },
-                        )
-                    }
-                    OperationTypeRow(
-                        title = if (savesOnConnect) "保存并连接" else "连接",
-                        summary = if (!content.routed) "保存网络配置后运行连接任务" else if (savesOnConnect) "保存配置并连接此网络" else "通过所选managed控制流连接",
-                        selected = formState.operation == ConnectWifiOperation.SAVE_AND_CONNECT,
-                        onClick = {
-                            formState.operation = ConnectWifiOperation.SAVE_AND_CONNECT
-                            formState.validationMessage = null
-                        },
-                    )
-                }
-            }
-        }
-
-        if (content is ConnectWifiSheetContent.Network &&
-            formState.operation == ConnectWifiOperation.TEST_CONNECTIVITY_NETWORK_CARD
-        ) {
-            item(key = "network-card-instructions") {
-                Text(
-                    text = "每次有效 M1 使用下一行密码发送 M2；密码行耗尽时中断。取得 IP 后立即断开，IP 与协议详情记录在任务日志中。需要 Root 和最新容器系统。",
-                    style = MiuixTheme.textStyles.body2,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                )
-            }
-            item(key = "network-card-advanced") {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    BasicComponent(
-                        title = "高级选项",
-                        summary = if (formState.advancedExpanded) "收起 MAC 和名称设置" else "自定义 MAC 和设备名称",
-                        onClick = { formState.advancedExpanded = !formState.advancedExpanded },
-                    )
-                    AnimatedVisibility(
-                        visible = formState.advancedExpanded,
-                        enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            TextField(
-                                value = formState.networkCardMac,
-                                onValueChange = { formState.networkCardMac = it; formState.validationMessage = null },
-                                modifier = Modifier.fillMaxWidth(),
-                                label = "MAC（留空使用设备 MAC）",
-                                singleLine = true,
-                                trailingIcon = { RandomMacButton({ formState.networkCardMac = it; formState.validationMessage = null }) },
-                            )
-                            TextField(
-                                value = formState.networkCardName,
-                                onValueChange = { formState.networkCardName = it; formState.validationMessage = null },
-                                modifier = Modifier.fillMaxWidth(),
-                                label = "名称（留空使用设备名称）",
-                                singleLine = true,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        if (
-            content !is ConnectWifiSheetContent.Network ||
-            formState.operation != ConnectWifiOperation.SAVE_ONLY
-        ) {
             if (routedSource != null) item(key = "routed-source") { routedSource() }
             if (routedAddress != null) item(key = "routed-address") { routedAddress() }
             item(
@@ -1045,13 +797,8 @@ private fun ConnectWifiSheetActions(
                 TextButton(
                     text = if (isSubmitting) {
                         "提交中"
-                    } else if (
-                        inputContent is ConnectWifiSheetContent.Network &&
-                        formState.operation == ConnectWifiOperation.SAVE_ONLY
-                    ) {
-                        "保存"
                     } else {
-                        "开始"
+                        "连接"
                     },
                     onClick = {
                         if (isSubmitting) {
@@ -1117,27 +864,6 @@ private fun ConnectWifiSheetActions(
             )
         }
     }
-}
-
-@Composable
-private fun OperationTypeRow(
-    title: String,
-    summary: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    BasicComponent(
-        title = title,
-        summary = summary,
-        role = Role.RadioButton,
-        onClick = onClick,
-        endActions = {
-            RadioButton(
-                selected = selected,
-                onClick = null,
-            )
-        },
-    )
 }
 
 @Composable
@@ -1217,7 +943,7 @@ private fun ConnectWifiStage?.displayName(): String = when (this) {
 }
 
 private fun ConnectWifiTaskType.displayName(): String = when (this) {
-    ConnectWifiTaskType.USE_SAVED_NETWORK -> "使用已保存的网络连接"
+    ConnectWifiTaskType.USE_SAVED_NETWORK -> "连接到网络"
     ConnectWifiTaskType.CONNECT_TO_NETWORK -> "连接到网络"
 }
 

@@ -117,7 +117,7 @@ alpine/readline-8.3.1-r0.apk|70d288a6c3d8daf19b10fb220120d2ebd6f154011c96ca5bc84
 alpine/sqlite-libs-3.51.2-r0.apk|0264d50e8ae451804bc0ae2833f18a465a743443bc4ff4e166b50233a1b0cda4|https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/sqlite-libs-3.51.2-r0.apk
 alpine/tcpdump-4.99.5-r1.apk|cd078660c053520e4dc1866276706d2f95c7862980e85fe833233429aaedf479|https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/tcpdump-4.99.5-r1.apk
 alpine/iw-6.17-r0.apk|aa98f90f196d1dab15a749215bff4aed48b75c61bc64ff23495e8052979c32da|https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/iw-6.17-r0.apk
-alpine/hostapd-2.11-r4.apk|b60dda7a19b8b5b67c5a29319718695fca6ebb6168bfde0874c803b8d1d84ec6|https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/hostapd-2.11-r4.apk
+alpine/openssl-dev-3.5.10-r0.apk|cca45bccdb92c4c4d183ab18d2b4eb4413eaac4d22d41a9869c3b97cde53a493|https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/openssl-dev-3.5.10-r0.apk
 alpine/wpa_supplicant-2.11-r3.apk|aea1caa2a0bfd07314886ddfeb66d76daddce6af38b0baa17d1718d7596bb558|https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/wpa_supplicant-2.11-r3.apk
 alpine/libmnl-1.0.5-r2.apk||https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libmnl-1.0.5-r2.apk
 alpine/ethtool-6.15-r0.apk||https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/ethtool-6.15-r0.apk

@@ -343,7 +343,10 @@ private fun BlueprintPreview(layout: WorldLayout, modifier: Modifier) {
             drawMapDevice(device, origin + device.center.point * cell, cell, 0, p, signals, measurer,
                 name = null, caption = null, status = null, icons = true, hints = false)
         }
-        for ((tile, type) in draft.pipes) drawNetworkPipe(origin + tile.point * cell, cell, type, Signal.Idle, p)
+        for ((tile, type) in draft.pipes) {
+            val at = origin + tile.point * cell
+            drawNetworkPipe(at, at, cell, type, Signal.Idle, p, tint = null, focus = null)
+        }
     }
 }
 
@@ -357,8 +360,7 @@ private fun WorldLayout.blueprintDraft() = BeltDraft(
 
 private fun BeltDraft.blueprintBounds(): Pair<BeltCell, BeltCell> {
     val points = devices.flatMap { device ->
-        val radius = BeltCell(device.radiusX, device.radiusY)
-        listOf(device.center - radius, device.center + radius)
+        listOf(BeltCell(device.box.left, device.box.top), BeltCell(device.box.right, device.box.bottom))
     } + belts.keys + pipes.keys
     return BeltCell(points.minOf { it.x }, points.minOf { it.y }) to BeltCell(points.maxOf { it.x }, points.maxOf { it.y })
 }

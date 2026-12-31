@@ -189,6 +189,8 @@ internal class CardManagerController(
             managedSessions[module]?.controller?.isRunning() == true
     }
 
+    fun monitorObservers(): Int? = synchronized(lock) { monitorSessions[module]?.observers?.size }
+
     fun acceptsMonitor(endpoint: Long): Boolean = synchronized(lock) {
         endpoint == module && available && errors[module] == null &&
             monitorSessions[module]?.source?.isRunning() == true

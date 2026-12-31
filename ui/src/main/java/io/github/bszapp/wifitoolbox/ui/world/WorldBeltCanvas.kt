@@ -290,19 +290,19 @@ private fun BeltEditorState.previewBounds(): Rect? {
     if (devices.isEmpty() && belts.isEmpty()) return null
     return Rect(
         left = minOf(
-            devices.minOfOrNull { it.center.x - it.radiusX }?.toFloat() ?: Float.POSITIVE_INFINITY,
+            devices.minOfOrNull { it.box.left }?.toFloat() ?: Float.POSITIVE_INFINITY,
             belts.minOfOrNull { it.x }?.toFloat() ?: Float.POSITIVE_INFINITY,
         ) - .5f,
         top = minOf(
-            devices.minOfOrNull { it.center.y - it.radiusY }?.toFloat() ?: Float.POSITIVE_INFINITY,
+            devices.minOfOrNull { it.box.top }?.toFloat() ?: Float.POSITIVE_INFINITY,
             belts.minOfOrNull { it.y }?.toFloat() ?: Float.POSITIVE_INFINITY,
         ) - .5f,
         right = maxOf(
-            devices.maxOfOrNull { it.center.x + it.radiusX }?.toFloat() ?: Float.NEGATIVE_INFINITY,
+            devices.maxOfOrNull { it.box.right }?.toFloat() ?: Float.NEGATIVE_INFINITY,
             belts.maxOfOrNull { it.x }?.toFloat() ?: Float.NEGATIVE_INFINITY,
         ) + .5f,
         bottom = maxOf(
-            devices.maxOfOrNull { it.center.y + it.radiusY }?.toFloat() ?: Float.NEGATIVE_INFINITY,
+            devices.maxOfOrNull { it.box.bottom }?.toFloat() ?: Float.NEGATIVE_INFINITY,
             belts.maxOfOrNull { it.y }?.toFloat() ?: Float.NEGATIVE_INFINITY,
         ) + .5f,
     )

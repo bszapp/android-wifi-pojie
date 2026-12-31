@@ -41,6 +41,12 @@ internal class WorldTopology(
     private val potentialByPort: Map<WorldPort, WorldPotentialView>
 
     init {
+        val activeWarehouse = connectedWarehouse(modules.values.filter { it.kind in warehouseKinds }.map {
+            WarehousePart(it.id, it.kind, contracts.getValue(it.id).map.bounds(it.x, it.y, it.turns), it.turns)
+        })
+        val publishers = modules.values.filter { it.coreOwned }.associateBy {
+            it.coreSourceKey()
+        }
         val oldSockets = previous?.sockets.orEmpty().associateBy { it.mapPort }
         val nodes = linkedMapOf<Long, WorldValveView>()
         val mapped = mutableListOf<WorldSocketView>()
@@ -49,7 +55,7 @@ internal class WorldTopology(
         ports.values.forEach { group -> group.values.mapTo(endpoints, ::Port) }
         belts.keys.mapTo(endpoints) { Belt(it) }
         pipes.keys.mapTo(endpoints) { Belt(it, 1) }
-        if (pipes.isNotEmpty() || modules.values.any { it.kind == PipeJunctionModule.kind }) {
+        if (pipes.isNotEmpty() || modules.values.any { it.kind.isPipeNode || it.kind == JunctionModule.kind || it.kind == LogisticsBridgeModule.kind }) {
             validatePipeSpace(modules.values.filterNot { it.coreOwned }.map {
                 WorldModuleAddition(it.kind, it.x, it.y, it.turns)
             }, belts.keys, pipes.keys, corePlacement)
@@ -104,7 +110,11 @@ internal class WorldTopology(
             for ((definition, index, socket) in contract.mappedSockets()) {
                 val physical = WorldPort(id, definition.side, index)
                 val offset = WorldCell(socket.x, socket.y).rotated(turns)
-                register(WorldSocketView(physical, port(id, definition.id), physical, definition.id,
+                val source = (module.configuration as? WorldConfiguration.Outlet)?.source
+                    ?.takeIf { id in activeWarehouse }?.let(publishers::get)
+                val logical = if (source == null) port(id, definition.id)
+                    else port(source.id, contracts.getValue(source.id).outputPorts.first().id)
+                register(WorldSocketView(physical, logical, physical, definition.id,
                     definition.direction, WorldCell(module.x + offset.x, module.y + offset.y),
                     socket.outward.rotated(turns), definition.pipe), map.inlineValve)
             }

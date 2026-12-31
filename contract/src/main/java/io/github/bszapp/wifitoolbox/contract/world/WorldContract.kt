@@ -17,6 +17,7 @@ enum class FlowType(val label: String) {
     SCAN("扫描控制流"),
     LOGIC("逻辑流"),
     NETWORK("网络流"),
+    ANDROID_CONTROL("Android网络控制接口"),
 }
 
 @Parcelize
@@ -179,6 +180,12 @@ data class WorldValveView(
     val limit: Int?,
 ) : Parcelable
 
+/** 下标按所属电位的ports、belts、pipes依次排列。没有记录的分段计数为零。 */
+@Parcelize
+data class WorldPathLoad(
+    val index: Int, val flowId: Long, val demands: Int, val supplies: Int,
+) : Parcelable
+
 @Parcelize
 data class WorldPotentialView(
     val id: String,
@@ -186,6 +193,7 @@ data class WorldPotentialView(
     val belts: List<WorldCell>,
     val flows: List<WorldBeltFlow>,
     val pipes: List<WorldCell> = emptyList(),
+    val loads: List<WorldPathLoad> = emptyList(),
 ) : Parcelable {
     val types get() = flows.map { it.type }.distinct().sorted()
 }

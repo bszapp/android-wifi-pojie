@@ -152,7 +152,7 @@ private class Topology(val world: WorldSnapshot) {
             val module = modules[id]
             val pins = groups[id].orEmpty()
             val at = module?.let { WorldCell(it.x, it.y) } ?: world.corePlacement.let { WorldCell(it.x, it.y) }
-            val bridge = module?.kind == LogisticsBridgeModule.kind
+            val bridge = module?.kind == LogisticsBridgeModule.kind || module?.kind == PipeBridgeModule.kind
             val sources = assigned.filter { it.logical.moduleId == id }.joinToString("、") { it.portId }
             val parts = if (bridge) pins.groupBy { if (it.outward.dx != 0) "横向" else "纵向" } else mapOf("" to pins)
             for ((lane, part) in parts) {

@@ -427,7 +427,7 @@ private fun AboutContent(
                         ),
                     ) {
                         Text(
-                            text = "当前为预览版本，与GitHub上最后一个发行版不属于同一项目。\n源码位于https://github.com/bszapp/android-wifi-pojie中的master分支。\n\n借鉴（上一版本有名词注释）了以下内容：\nKernelSU的界面\niamr0s/Ruto-GLM的服务启动方式\nShizuku的服务常驻原理\nLSPosed的日志页面(逆向)\nInstallerxRevived的零碎界面组件\nStryker的终端原理(部分)\nAndroidStudio的日志分类方式(逆向)\nLogFox的日志logcat启动命令\nhsyhhssyy/IndustrialPlanner的终末地基建编辑器原型\npasters.io(ryan0n/pasters)的蓝图分享接口\n\n其他作者：Claude(应用最初的架构)、ChatGPT(5.6sol及以前的模型：应用的的最新架构、终端容器构建、monitor的几乎所有解析解密数据功能、hashcat性能优化、旧版本大量功能移植等 6.3astra：终末地基建样式的路由编辑器)，以及OpenCode众多开源免费模型（一些无道德的事情比如wpspin破解以及随机mac运行功能）",
+                            text = "当前为预览版本，与GitHub上最后一个发行版不属于同一项目。\n源码位于https://github.com/bszapp/android-wifi-pojie中的master分支。\n\n借鉴（上一版本有名词注释）了以下内容：\nKernelSU的界面\niamr0s/Ruto-GLM的服务启动方式\nShizuku的服务常驻原理\nLSPosed的日志页面(逆向)\nInstallerxRevived的零碎界面组件\nStryker的终端原理(部分)\nAndroidStudio的日志分类方式(逆向)\nLogFox的日志logcat启动命令\nhsyhhssyy/IndustrialPlanner的终末地基建编辑器原型\npasters.io(ryan0n/pasters)的蓝图分享接口\n\n其他作者：Claude(应用最初的架构)、ChatGPT(5.6sol及以前的模型：应用的的最新架构、终端容器构建、monitor的几乎所有解析解密数据功能、hashcat性能优化、旧版本大量功能移植等 6.3astra：终末地基建样式的路由编辑器)，Gemini（一些界面调整以及部分前者碰不得的业务功能修改），以及OpenCode众多开源免费模型（一些无道德的事情比如wpspin破解以及随机mac运行功能）",
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 14.dp),

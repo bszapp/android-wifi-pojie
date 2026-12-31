@@ -69,6 +69,9 @@ internal const val coreTowerHeight = 4.08f
 internal val BeltDevice.deck: Float get() = when {
     isCore -> .74f
     kind == LogisticsBridgeModule.kind -> .82f
+    kind?.id == "warehouseOutlet" -> .52f
+    kind?.id == "warehouseSource" || kind?.id == "warehouseSegment" -> .56f
+    kind?.id == "pipeBridge" -> pipeHeight + .55f
     pipeHub -> pipeHeight + .21f
     singleCell -> .77f
     kind == ControlValveModule.kind -> .855f
@@ -79,6 +82,8 @@ internal val BeltDevice.deck: Float get() = when {
 
 internal val BeltDevice.modelTop: Float get() = when {
     isCore -> coreTowerHeight
+    kind?.id == "warehouseSource" -> .82f
+    kind?.id == "warehouseSegment" -> .70f
     kind?.id == "hotspot" -> 1.86f
     kind?.id == "connection" -> 1.58f
     kind?.id == "capture" -> 2.34f
@@ -96,7 +101,7 @@ internal fun BeltEditorState.pickMapPoint(pixel: Offset, view: PlannerScene3D): 
     var nearest = -1f
     var result = floor + ray * railHeight
     for (device in devices) {
-        val delta = device.center.point - floor
+        val delta = device.midpoint - floor
         val top = device.modelTop
         if (abs(delta.x) > device.radiusX + .5f + abs(ray.x) * top ||
             abs(delta.y) > device.radiusY + .5f + abs(ray.y) * top) continue
@@ -207,13 +212,14 @@ internal class PlannerScene3D(
             editor.activeSocket != null -> device?.deck
             else -> device?.modelTop
         }
+        if (device != null && editor.activeSocket == null && editor.candidateAnchor == null) return vertex(bounds(device).center, device.modelTop)
         return anchor(cell, height ?: railHeight)
     }
 
     fun bounds(device: BeltDevice): Rect {
         val r = Offset(device.radiusX + .5f, device.radiusY + .5f).turn(basisTurns) * cell
         val half = Offset(abs(r.x), abs(r.y))
-        val at = position(device.center)
+        val at = origin + (device.midpoint - camera.center).turn(basisTurns) * cell
         return Rect(at - half, at + half)
     }
 

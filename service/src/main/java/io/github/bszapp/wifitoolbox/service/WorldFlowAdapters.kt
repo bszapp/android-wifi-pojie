@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 internal val WorldFlow.protocolType: FlowType
     get() = when (this) {
         is InterfaceFlow -> FlowType.INTERFACE
+        is AndroidControlFlow -> FlowType.ANDROID_CONTROL
         is ManagedFlow -> FlowType.MANAGED
         is MonitorFlow -> FlowType.MONITOR
         is ScanFlow -> FlowType.SCAN

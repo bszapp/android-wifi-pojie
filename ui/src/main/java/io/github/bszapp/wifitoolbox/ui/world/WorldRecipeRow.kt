@@ -96,7 +96,7 @@ private fun RecipeSlot(type: FlowType?, modifier: Modifier, emptyLabel: String, 
     val colors = MiuixTheme.colorScheme
     val shape = RoundedCornerShape(8.dp)
     val icon = when (type) {
-        FlowType.INTERFACE -> Icons.Rounded.Memory
+        FlowType.INTERFACE, FlowType.ANDROID_CONTROL -> Icons.Rounded.Memory
         FlowType.MANAGED -> Icons.Rounded.Wifi
         FlowType.MONITOR -> Icons.Rounded.SettingsInputAntenna
         FlowType.SCAN -> Icons.Rounded.Radar

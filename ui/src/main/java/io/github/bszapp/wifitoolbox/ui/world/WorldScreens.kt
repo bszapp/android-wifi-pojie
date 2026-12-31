@@ -1,6 +1,11 @@
 package io.github.bszapp.wifitoolbox.ui.world
 
 import android.util.Log
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.drawscope.Stroke
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionSteps
 import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
 import androidx.compose.ui.Alignment
 import io.github.bszapp.wifitoolbox.ui.model.WifiQrNetwork
@@ -55,6 +60,8 @@ import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.window.WindowDialog
 
+internal val LocalMapController = androidx.compose.runtime.staticCompositionLocalOf<IWorldController?> { null }
+
 @Composable
 internal fun WorldRoutesScreen(controller: IWorldController, bottom: Dp) {
     val snapshot by controller.snapshot.collectAsStateWithLifecycle()
@@ -66,12 +73,9 @@ internal fun WorldRoutesScreen(controller: IWorldController, bottom: Dp) {
         }
         return
     }
-    WorldBeltEditor(
-        world = state,
-        commands = commands,
-        bottom = bottom,
-        applyPatch = controller::patch,
-    )
+    androidx.compose.runtime.CompositionLocalProvider(LocalMapController provides controller) {
+        WorldBeltEditor(world = state, commands = commands, bottom = bottom, applyPatch = controller::patch)
+    }
     commands.FailureDialog()
 }
 
@@ -165,7 +169,9 @@ internal class ModuleTaskPanel(private val source: ModuleTaskSource) {
                 TabRow(tabs = listOf("任务状态", "运行日志"), selectedTabIndex = pager.currentPage,
                     onTabSelected = { scope.launch { pager.animateScrollToPage(it) } })
                 HorizontalPager(pager, Modifier.fillMaxWidth().height(280.dp), verticalAlignment = Alignment.Top) { page ->
-                    if (page == 0) Column {
+                    val steps = task.detail as? ConnectionSteps
+                    if (page == 0 && steps != null) ConnectionTimeline(task, steps)
+                    else if (page == 0) Column {
                         BasicComponent(title = task.phase.label, summary = task.stage)
                         if (task.target.isNotEmpty()) BasicComponent(title = "目标", summary = task.target)
                     } else LazyColumn(reverseLayout = true) {
@@ -183,6 +189,55 @@ internal class ModuleTaskPanel(private val source: ModuleTaskSource) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ConnectionTimeline(task: WorldTaskState, steps: ConnectionSteps) {
+    val labels = buildList {
+        add("关联")
+        if (steps.secured) for (index in 1..4) add("WPA握手阶段$index")
+        add("协商IP")
+        add("连接成功")
+    }
+    val finished = task.phase == WorldTaskPhase.SUCCEEDED
+    val running = task.phase == WorldTaskPhase.RUNNING
+    val current = when {
+        finished -> labels.lastIndex
+        steps.secured -> steps.stage.ordinal
+        steps.stage == io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionStage.IP_NEGOTIATION -> 1
+        else -> 0
+    }
+    val progress by animateFloatAsState(current.toFloat(), tween(320), label = "网络连接进度")
+    val pulse = if (running) rememberInfiniteTransition(label = "当前阶段").animateFloat(
+        initialValue = .25f, targetValue = .95f,
+        animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse), label = "阶段呼吸").value else 1f
+    val colors = MiuixTheme.colorScheme
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+        Text(task.target, style = MiuixTheme.textStyles.title3, maxLines = 1)
+        for ((i, label) in labels.withIndex()) {
+            val ink = when {
+                i == current && !running && !finished -> colors.error
+                i <= current -> colors.primary
+                else -> colors.onSurfaceVariantActions
+            }
+            androidx.compose.foundation.layout.Row(Modifier.fillMaxWidth().height(32.dp), verticalAlignment = Alignment.CenterVertically) {
+                Canvas(Modifier.weight(.12f).height(32.dp)) {
+                    if (i < labels.lastIndex) {
+                        val end = center + Offset(0f, size.height)
+                        drawLine(colors.onSurfaceVariantActions, center, end, 1.dp.toPx())
+                        drawLine(colors.primary, center, center + Offset(0f, size.height * (progress - i).coerceIn(0f, 1f)), 2.dp.toPx())
+                    }
+                    drawCircle(colors.surface, 6.dp.toPx())
+                    if (i == current && running) drawCircle(ink.copy(alpha = pulse), 8.dp.toPx(), style = Stroke(1.5.dp.toPx()))
+                    drawCircle(ink, 4.dp.toPx())
+                }
+                Text(label, Modifier.weight(.65f), color = if (i == current) ink else colors.onSurface, fontSize = 14.sp)
+                Text(when { i < current || finished && i == current -> "完成"; i == current -> task.phase.label; else -> "" },
+                    Modifier.weight(.23f), color = ink, fontSize = 13.sp)
+            }
+        }
+        if (!finished && !running) Text(task.stage, color = colors.error, fontSize = 14.sp)
     }
 }
 

@@ -47,6 +47,7 @@ internal interface WorldModuleHost {
     fun taskLogs(): ModuleTaskLogs
     fun report(operation: String, error: Throwable)
     fun dispatch(work: () -> Unit)
+    fun updateConfiguration(change: (WorldConfiguration) -> WorldConfiguration)
     fun notifyChanged()
     fun discoverHardware()
     fun record(task: Long, line: String)
@@ -85,6 +86,7 @@ internal interface WorldServiceModule {
 
 internal val worldServiceModuleFactories: List<WorldServiceModuleFactory> = listOf(
     AndroidNetworkServiceModule,
+    AndroidControlService, AndroidAccessService, AndroidConverterService,
     NetworkInterfaceServiceModule,
     CardManagerServiceModule,
     HotspotServiceModule,

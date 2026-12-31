@@ -7,6 +7,9 @@ import kotlinx.parcelize.Parcelize
 data object ReadRouterStatus : Parcelable
 
 @Parcelize
+data class StartRouterPbc(val input: String) : Parcelable
+
+@Parcelize
 data class RouterClient(
     val port: String,
     val name: String,
@@ -25,6 +28,7 @@ data class RouterRadio(
     val channel: Int?,
     val frequency: Int?,
     val clients: List<RouterClient>,
+    val pbc: String = "",
 ) : Parcelable
 
 @Parcelize
@@ -36,4 +40,5 @@ data class RouterStatus(
     val dns: List<String>,
     val wired: List<RouterClient>,
     val radios: List<RouterRadio>,
+    val pending: List<String> = emptyList(),
 ) : Parcelable

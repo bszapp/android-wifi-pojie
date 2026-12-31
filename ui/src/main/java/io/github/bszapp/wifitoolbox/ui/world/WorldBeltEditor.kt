@@ -17,8 +17,6 @@ import io.github.bszapp.wifitoolbox.contract.settings.WorldLayout
 import io.github.bszapp.wifitoolbox.contract.world.*
 import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection.LINE
 import io.github.bszapp.wifitoolbox.contract.world.modules.*
-import io.github.bszapp.wifitoolbox.contract.world.modules.androidNetwork.AndroidNetworkKind
-import io.github.bszapp.wifitoolbox.contract.world.modules.networkInterface.NetworkInterfaceKind
 import io.github.bszapp.wifitoolbox.contract.world.modules.physicalPortIndex
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import java.util.ArrayDeque
@@ -172,6 +170,7 @@ private fun BeltDevice.lineSockets(): List<BeltSocket> {
 }
 
 private fun BeltDraft.beltPlacement(device: BeltDevice): BeltPlacement {
+    if (device.pipeHub) return BeltPlacement.Clear
     val affected = belts.keys.filterTo(linkedSetOf(), device::contains)
     if (affected.isEmpty()) return BeltPlacement.Clear
     if (device.junction) return BeltPlacement.Insert(affected, emptyList())
@@ -198,10 +197,10 @@ private fun BeltDraft.beltPlacement(device: BeltDevice): BeltPlacement {
         if (start == goal) return listOf(start)
         if (goal in unaffectedCells || occupiedDevices.any { it.contains(goal) }) return null
         val margin = 5
-        val minX = min(min(start.x, goal.x), device.center.x - device.radiusX) - margin
-        val maxX = max(max(start.x, goal.x), device.center.x + device.radiusX) + margin
-        val minY = min(min(start.y, goal.y), device.center.y - device.radiusY) - margin
-        val maxY = max(max(start.y, goal.y), device.center.y + device.radiusY) + margin
+        val minX = min(min(start.x, goal.x), device.box.left) - margin
+        val maxX = max(max(start.x, goal.x), device.box.right) + margin
+        val minY = min(min(start.y, goal.y), device.box.top) - margin
+        val maxY = max(max(start.y, goal.y), device.box.bottom) + margin
         val queue = ArrayDeque<BeltCell>()
         val previous = linkedMapOf<BeltCell, BeltCell?>()
         queue.add(start)
@@ -292,7 +291,7 @@ private fun WorldSnapshot.toBeltDraft(): BeltDraft {
     val belts = belts.associate { it.cell.beltCell() to it.type }
     val sources = coreSources.mapNotNull { (slot, moduleId) ->
         modules[moduleId]?.let { module ->
-            slot to if (module.kind == AndroidNetworkKind) "" else module.name
+            slot to module.coreSourceKey()
         }
     }.toMap()
     return BeltDraft(devices, belts, sources, pipes.associate { it.cell.beltCell() to it.type })
@@ -349,7 +348,7 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
     private var sourcePipes by mutableStateOf(session.sourcePipes)
     val pipeHit get() = selected?.pipe == true
     val pipeCells by derivedStateOf {
-        (draft.pipes - sourcePipes.toSet()) + previewPipes + pipePlan?.belts.orEmpty()
+        (draft.pipes - sourcePipes.toSet() - moving.filter { it.pipeHub }.map { it.center }.toSet() - pipePlan?.removeCells.orEmpty()) + previewPipes + pipePlan?.belts.orEmpty()
     }
     val pipePreview get() = previewPipes.keys + pipePlan?.belts.orEmpty().keys
     var wiring by mutableStateOf(session.wiring)
@@ -395,11 +394,12 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
     val previewActive get() = preview != null || previewGroup.isNotEmpty() || previewBelts != null
     private val moving by derivedStateOf { preview?.let { listOf(it) } ?: previewGroup }
     val devices by derivedStateOf {
-        if (moving.isEmpty()) workingDraft.devices else {
+        if (moving.isEmpty()) draft.devices else {
             val moved = moving.mapTo(mutableSetOf()) { it.id }
             draft.devices.filterNot { it.id in moved } + moving
         }
     }
+    val activeWarehouse by derivedStateOf { connectedWarehouse(devices.mapNotNull(BeltDevice::warehousePart)) }
     val sockets by derivedStateOf { devices.flatMap { it.sockets() }.associateBy { it.port } }
     private val insertionPreview by derivedStateOf {
         moving.singleOrNull()?.let {
@@ -412,25 +412,10 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
             .associate { it.toPair() }
     }
     private val strokePlan by derivedStateOf { if (piping) null else stroke?.let { routePlan(it, cursor) } }
-    private val pipePlan by derivedStateOf {
-        if (!piping) null else stroke?.let { line ->
-            val path = line.path(sockets, cursor).gridPath()
-            val visits = if (path.size == 1 && line.start !is BeltTerminal.Port && line.end !is BeltTerminal.Port) null
-                else undirectedTypes(path, line, sockets, draft.pipes)
-            val types = visits.orEmpty().toMap()
-            val error = when {
-                visits == null || types.isEmpty() -> "请选择管线方向"
-                path.size != types.size -> "管线不能自交"
-                path.any { cell -> devices.any { it.blocksPipe && it.contains(cell) } } -> "管线不能穿过设备"
-                path.drop(1).dropLast(1).any { it in draft.pipes } -> "管线交汇需要管道分汇流器"
-                else -> null
-            }
-            BeltRoutePlan(types, types.keys.intersect(draft.pipes.keys), error = error)
-        }
-    }
+    private val pipePlan by derivedStateOf { if (piping) stroke?.let { routePlan(it, cursor) } else null }
     private val strokeBelts by derivedStateOf { strokePlan?.belts.orEmpty() }
     private val strokeCells by derivedStateOf { strokeBelts.keys.toList() }
-    val previewJunctions by derivedStateOf { strokePlan?.junctions.orEmpty().filterValues { it != null } }
+    val previewJunctions by derivedStateOf { (strokePlan ?: pipePlan)?.junctions.orEmpty().filterValues { it != null } }
     val beltCells by derivedStateOf {
         val base = (draft.belts.keys - previewSourceBelts.toSet()).toMutableSet()
         val insertion = insertionPreview
@@ -457,18 +442,28 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
         ?: error("传送带坐标不存在")
 
     private fun routePlan(line: BeltStroke, previewCursor: BeltCell? = null): BeltRoutePlan {
+        val medium = if (piping) "管线" else "传送带"
+        val tracks = workingDraft.belts
+        val junction = if (piping) PipeJunctionModule.kind else JunctionModule.kind
+        val bridge = if (piping) PipeBridgeModule.kind else LogisticsBridgeModule.kind
+        fun merge(a: WorldBeltType, b: WorldBeltType) = when (a.mergedKind(b)) {
+            JunctionModule.kind -> junction
+            LogisticsBridgeModule.kind -> bridge
+            else -> null
+        }
         val path = line.path(sockets, previewCursor).gridPath()
         if (path.size == 1 && line.start !is BeltTerminal.Port && line.end !is BeltTerminal.Port) return BeltRoutePlan(emptyMap(), error = "请选择方向")
-        if (path.isEmpty()) return BeltRoutePlan(emptyMap(), error = "传送带路径为空")
-        val visits = undirectedTypes(path, line, sockets, draft.belts)
-            ?: return BeltRoutePlan(emptyMap(), error = "传送带路径没有形成两个连接方向")
+        if (path.isEmpty()) return BeltRoutePlan(emptyMap(), error = "${medium}路径为空")
+        if (piping && path.any { cell -> draft.devices.any { !it.singleCell && it.contains(cell) } }) return BeltRoutePlan(emptyMap(), error = "管线不能穿过设备")
+        val visits = undirectedTypes(path, line, sockets, tracks)
+            ?: return BeltRoutePlan(emptyMap(), error = "${medium}路径没有形成两个连接方向")
         val planned = linkedMapOf<BeltCell, WorldBeltType>()
         val selfJunctions = linkedMapOf<BeltCell, ModuleKind?>()
         for ((cell, type) in visits) {
             val selfJunction = selfJunctions[cell]
             if (selfJunction != null) {
-                if (selfJunction == LogisticsBridgeModule.kind && !type.straight) {
-                    selfJunctions[cell] = JunctionModule.kind
+                if (selfJunction == bridge && !type.straight) {
+                    selfJunctions[cell] = junction
                 }
                 continue
             }
@@ -478,8 +473,8 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
                 continue
             }
             if (previous.samePath(type)) continue
-            val kind = previous.mergedKind(type)
-                ?: return BeltRoutePlan(planned, error = "传送带自身重叠连接冲突")
+            val kind = merge(previous, type)
+                ?: return BeltRoutePlan(planned, error = "${medium}自身重叠连接冲突")
             planned.remove(cell)
             selfJunctions[cell] = kind
         }
@@ -488,20 +483,20 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
         val additions = linkedMapOf<BeltCell, WorldBeltType>()
         val removals = linkedSetOf<BeltCell>()
         val junctions = linkedMapOf<BeltCell, ModuleKind?>().apply { putAll(selfJunctions) }
-        val existingJunctions = draft.devices.filter { it.junction }.associateBy(BeltDevice::center)
+        val existingJunctions = draft.devices.filter { if (piping) it.pipeHub else it.junction }.associateBy(BeltDevice::center)
         for ((cell, routeType) in planned) {
             val existingDevice = existingJunctions[cell]
             if (existingDevice != null) {
                 when (existingDevice.kind) {
-                    JunctionModule.kind -> continue
-                    LogisticsBridgeModule.kind -> {
+                    junction -> continue
+                    bridge -> {
                         if (routeType.straight) continue
-                        junctions[cell] = JunctionModule.kind
+                        junctions[cell] = junction
                         continue
                     }
                 }
             }
-            val existing = draft.belts[cell]
+            val existing = tracks[cell]
             if (existing == null) {
                 additions[cell] = routeType
                 continue
@@ -510,32 +505,29 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
             val visitIndexes = visits.mapIndexedNotNull { index, visit -> index.takeIf { visit.first == cell } }
             val atStart = visitIndexes.any { it == 0 }
             val atEnd = visitIndexes.any { it == visits.lastIndex }
-            var kind = existing.mergedKind(routeType)
+            var kind = merge(existing, routeType)
             val oldOnly = existing.connectedEdges().singleOrNull { edge ->
                 routeType.connections and edge.mask == 0
             }
             val oldOnlyConnected = oldOnly?.let { edge ->
-                draft.belts[cell.moved(edge)]?.connects(-edge.dx, -edge.dy) == true
+                tracks[cell.moved(edge)]?.connects(-edge.dx, -edge.dy) == true
             } == true
-            if (kind == JunctionModule.kind && !oldOnlyConnected && (atStart || atEnd)) kind = null
-            if (!autoJunctions && kind == JunctionModule.kind) kind = null
+            if (kind == junction && !oldOnlyConnected && (atStart || atEnd)) kind = null
+            if (!autoJunctions && kind == junction) kind = null
             if (kind == null) {
                 if (atStart || atEnd || !oldOnlyConnected) additions[cell] = routeType
-                else return invalid("传送带重叠连接冲突")
+                else return invalid("${medium}重叠连接冲突")
             } else {
                 removals += cell
                 junctions[cell] = kind
             }
         }
-        for ((cell, kind) in selfJunctions) {
+        for (cell in selfJunctions.keys) {
             additions.remove(cell)
-            if (cell in draft.belts) removals += cell
-            if (kind != null && draft.devices.any { !it.junction && it.contains(cell) }) {
-                return BeltRoutePlan(additions, removals, junctions, "物流节点与设备重叠")
-            }
+            if (cell in tracks) removals += cell
         }
-        if (junctions.keys.any { junction -> draft.devices.any { !it.junction && it.contains(junction) } }) {
-            return BeltRoutePlan(additions, removals, junctions, "物流节点与设备重叠")
+        if (junctions.keys.any { cell -> draft.devices.any { it.contains(cell) && it != existingJunctions[cell] } }) {
+            return BeltRoutePlan(additions, removals, junctions, "桥和分汇流器不能与其他设备重叠")
         }
         return BeltRoutePlan(additions, removals, junctions)
     }
@@ -543,6 +535,9 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
         cell in strokeCells -> wireError != null
         insertionPreview is BeltPlacement.Insert -> placementInvalid
         else -> false
+    }
+    val disconnectedPlacement by derivedStateOf {
+        moving.any { it.kind in warehouseKinds && it.id !in activeWarehouse }
     }
     val placementInvalid by derivedStateOf {
         val moved = moving.mapTo(mutableSetOf()) { it.id }
@@ -554,17 +549,16 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
             (first + 1 until moving.size).any { second -> moving[first].overlaps(moving[second]) }
         }
         val remainingBelts = draft.belts.keys - previewSourceBelts.toSet()
-        val beltCollision = moving.any { device -> remainingBelts.any(device::contains) }
+        val beltCollision = moving.any { device -> !device.pipeHub && remainingBelts.any(device::contains) }
         val insertion = insertionPreview
         val previewBeltCollision = previewBelts.orEmpty().keys.any { cell ->
-            draft.devices.any { it.id !in moved && !it.junction && it.contains(cell) } || moving.any { it.contains(cell) }
+            draft.devices.any { it.id !in moved && !it.junction && !it.pipeHub && it.contains(cell) } || moving.any { !it.pipeHub && it.contains(cell) }
         }
         val existingPipes = draft.pipes.keys - sourcePipes.toSet()
         val pipeCollision = previewPipes.keys.any { it in existingPipes } ||
             devices.any { d -> d.blocksPipe && (previewPipes.keys.any(d::contains) ||
-                d.id in moved && existingPipes.any(d::contains)) } ||
-            moving.any { it.pipeHub && it.center in remainingBelts }
-        pipeCollision || deviceCollision || beltCollision && insertion !is BeltPlacement.Insert || previewBeltCollision
+                d.id in moved && !d.pipeHub && existingPipes.any(d::contains)) }
+        disconnectedPlacement || pipeCollision || deviceCollision || beltCollision && insertion !is BeltPlacement.Insert || previewBeltCollision
     }
     val placementBlocked by derivedStateOf { placementInvalid }
     val wireError get() = stroke?.let { line ->
@@ -673,7 +667,8 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
     fun build(kind: ModuleKind) {
         if (preview?.id?.let { it < 0 } == true && preview?.kind == kind) return
         resetTools()
-        preview = BeltDevice(nextPreviewId--, kind, hoverCell ?: camera.center.beltCell())
+        val item = BeltDevice(nextPreviewId--, kind, hoverCell ?: camera.center.beltCell())
+        preview = if (kind == WarehouseOutlet.kind) snapPreviewRotation(item) else item
     }
 
     fun move(device: BeltDevice) {
@@ -700,8 +695,8 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
         originals: List<BeltCell> = emptyList(),
     ) {
         val points = devices.flatMap { device -> listOf(
-            BeltCell(device.center.x - device.radiusX, device.center.y - device.radiusY),
-            BeltCell(device.center.x + device.radiusX, device.center.y + device.radiusY),
+            BeltCell(device.box.left, device.box.top),
+            BeltCell(device.box.right, device.box.bottom),
         ) } + belts.keys + pipes.keys
         if (points.isEmpty()) return
         val anchor = pivot ?: BeltCell(
@@ -748,8 +743,7 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
         fun intersects(x1: Int, y1: Int, x2: Int, y2: Int) = min(x1, x2) <= right && max(x1, x2) >= left &&
             min(y1, y2) <= bottom && max(y1, y2) >= top
         val ids = devices.filter { device ->
-            val center = device.center
-            intersects(center.x - device.radiusX, center.y - device.radiusY, center.x + device.radiusX, center.y + device.radiusY)
+            intersects(device.box.left, device.box.top, device.box.right, device.box.bottom)
         }.map { it.id }
         val pipeTiles = draft.pipes.keys.filter { it.x in left..right && it.y in top..bottom }
         selectedPipes = if (reverse) selectedPipes - pipeTiles.toSet() else selectedPipes + pipeTiles
@@ -819,7 +813,7 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
         previewGroup = previewGroup.map {
             it.copy(
                 center = transform(it.center),
-                turns = if (it.junction) 0 else (it.turns + turns) and 3,
+                turns = if (it.junction || it.pipeHub) 0 else (it.turns + turns) and 3,
             )
         }
         previewPipes = previewPipes.map { (cell, type) -> transform(cell) to type.rotated(turns) }.toMap()
@@ -835,6 +829,13 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
 
     private fun snapPreviewRotation(device: BeltDevice): BeltDevice {
         if (device.junction || device.pipeHub) return device.copy(turns = 0)
+        if (device.kind == WarehouseOutlet.kind) {
+            val neighbors = draft.devices.filterNot { it.id == device.id }.mapNotNull(BeltDevice::warehousePart)
+            return (0..3).map { device.copy(turns = (device.turns + it) and 3) }.firstOrNull { item ->
+                val part = checkNotNull(item.warehousePart())
+                neighbors.any(part::attachedTo) && draft.devices.none(item::overlaps)
+            } ?: device
+        }
         if (device.id >= 0) return device
         val otherSockets = draft.devices.filter { it.id != device.id && (device.singleCell || it.singleCell) }
             .flatMap(BeltDevice::sockets)
@@ -853,7 +854,7 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
         when {
             previewGroup.isNotEmpty() || previewBelts != null -> transformGroup(1, checkNotNull(previewAnchor))
             preview != null -> preview = preview?.let {
-                it.copy(turns = if (it.junction) 0 else (it.turns + 1) and 3)
+                it.copy(turns = if (it.junction || it.pipeHub) 0 else (it.turns + 1) and 3)
             }
             wiring -> stroke = stroke?.let { it.copy(verticalFirst = !it.verticalFirst) }
         }
@@ -996,7 +997,7 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
     }
 
     fun startWireAt(cell: BeltCell): Boolean {
-        if (deviceAt(cell)?.let { if (piping) it.blocksPipe else true } == true) return false
+        if (deviceAt(cell)?.let { if (piping) it.blocksPipe else !it.pipeHub } == true) return false
         val terminal = workingDraft.branch(cell) ?: if (allowEmptyEndpoints) BeltTerminal.Free(cell) else return false
         startWire(terminal)
         return true
@@ -1027,7 +1028,7 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
                             val b = target.outside
                             val corner = if (vertical) BeltCell(a.x, b.y) else BeltCell(b.x, a.y)
                             val middle = listOf(a, corner, b)
-                            if (devices.any { (if (piping) it.blocksPipe else !it.junction) && middle.intersects(it) }) continue
+                            if (devices.any { (if (piping) !it.singleCell else !it.junction && !it.pipeHub) && middle.intersects(it) }) continue
                         }
                         if (piping || workingDraft.connectionError(candidate, sockets) == null) add(candidate)
                     }
@@ -1059,7 +1060,7 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
                     .map { BeltTerminal.Port(it.port) }
             }
             val device = deviceAt(cell)
-            if (device != null && (!piping || device.blocksPipe) && device.sockets().none { it.cell == cell && it.pipe != piping }) {
+            if (device != null && (if (piping) device.blocksPipe else !device.pipeHub) && device.sockets().none { it.cell == cell && it.pipe != piping }) {
                 val candidate = routeToDevice(line, sources, device, cell)
                 if (candidate != null) {
                     stroke = candidate
@@ -1108,7 +1109,7 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
                 val previous = at
                 at += if (alongY) BeltCell(0, goal.y.compareTo(at.y)) else BeltCell(goal.x.compareTo(at.x), 0)
                 val device = deviceAt(at)
-                if (device != null && (!piping || device.blocksPipe)) {
+                if (device != null && (if (piping) device.blocksPipe else !device.pipeHub)) {
                     val contact = device.sockets().firstOrNull {
                         it.pipe == piping && it.outside == previous && it.port != line.start.portOrNull
                     }
@@ -1130,7 +1131,7 @@ internal class BeltEditorState(session: BeltSession, blueprint: BeltDraft? = nul
             fun obstructed(candidate: BeltStroke): Boolean {
                 val path = candidate.path(sockets, goal)
                 return devices.any { device ->
-                    (if (piping) device.blocksPipe else !device.junction) && device.id != line.start.portOrNull?.moduleId &&
+                    (if (piping) !device.singleCell else !device.junction && !device.pipeHub) && device.id != line.start.portOrNull?.moduleId &&
                         device.id != target?.portOrNull?.moduleId && path.intersects(device)
                 }
             }
@@ -1366,6 +1367,10 @@ internal fun WorldBeltEditor(
                 WorldPatch(configureModules = listOf(WorldModuleConfiguration(intent.moduleId, intent.configuration))),
             )
             is BeltIntent.AddPipe -> execute(WorldPatch(
+                addModules = intent.plan.junctions.mapNotNull { (cell, kind) ->
+                    kind?.let { WorldModuleAddition(it, cell.x, cell.y, 0) }
+                },
+                removeModules = editor.draft.devices.filter { it.pipeHub && it.center in intent.plan.junctions }.map { it.id },
                 addPipes = intent.plan.belts.map { (cell, type) -> WorldBelt(cell.worldCell(), type) },
                 removePipes = intent.plan.removeCells.map(BeltCell::worldCell),
             ))
@@ -1402,15 +1407,16 @@ internal fun WorldBeltEditor(
                     addModules = adding.map {
                         WorldModuleAddition(
                             kind = checkNotNull(it.kind), x = it.center.x, y = it.center.y,
-                            turns = if (it.junction) 0 else it.turns,
+                            turns = if (it.junction || it.pipeHub) 0 else it.turns,
                             name = it.name, configuration = it.configuration,
                         )
                     },
                     moveModules = moved.map {
-                        WorldModuleMove(it.id, it.center.x, it.center.y, if (it.junction) 0 else it.turns)
+                        WorldModuleMove(it.id, it.center.x, it.center.y, if (it.junction || it.pipeHub) 0 else it.turns)
                     },
                     addPipes = intent.pipes.map { (cell, type) -> WorldBelt(cell.worldCell(), type) },
-                    removePipes = intent.removePipes.map(BeltCell::worldCell),
+                    removePipes = (intent.removePipes + intent.devices.filter { it.pipeHub && it.center in editor.draft.pipes }
+                        .map { it.center }).distinct().map(BeltCell::worldCell),
                     removeModules = replacingModules.map(BeltDevice::id),
                     corePlacement = core?.let { WorldCorePlacement(it.center.x, it.center.y, it.turns) },
                     addBelts = (intent.belts + insertedBelts).map { (cell, type) ->
@@ -1437,8 +1443,7 @@ internal fun WorldBeltEditor(
                 val current = slots[intent.index]
                 val reusable = intent.value?.let { value ->
                     world.modules.firstOrNull { module ->
-                        module.coreOwned && if (value.isEmpty()) module.kind == AndroidNetworkKind
-                        else module.kind == NetworkInterfaceKind && module.name == value
+                        module.coreOwned && module.coreSourceKey() == value
                     }?.id
                 }
                 if (intent.value == null && current == null ||
@@ -1450,9 +1455,9 @@ internal fun WorldBeltEditor(
                 val add = intent.value != null && reusable == null
                 val additions = if (!add) emptyList() else listOf(
                     WorldModuleAddition(
-                        kind = if (intent.value.isEmpty()) AndroidNetworkKind else NetworkInterfaceKind,
+                        kind = coreSourceKind(intent.value),
                         x = -6, y = intent.index * 3,
-                        name = if (intent.value.isEmpty()) AndroidNetworkKind.label else intent.value,
+                        name = coreSourceName(intent.value),
                         coreOwned = true,
                     )
                 )
@@ -1461,7 +1466,8 @@ internal fun WorldBeltEditor(
                     reusable != null -> WorldModuleReference.Existing(reusable)
                     else -> WorldModuleReference.Added(0)
                 }
-                val oldUsedElsewhere = current != null && slots.any { (slot, id) -> slot != intent.index && id == current }
+                val oldUsedElsewhere = current != null && (slots.any { (slot, id) -> slot != intent.index && id == current } ||
+                    world.modules.any { (it.configuration as? WorldConfiguration.Outlet)?.source == editor.draft.sources[intent.index] })
                 val removeOld = current != null && current != reusable &&
                     world.modules.find { it.id == current }?.coreOwned == true && !oldUsedElsewhere
                 execute(WorldPatch(

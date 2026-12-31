@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -146,14 +147,16 @@ internal class PlannerModels(
     }
 
     /** 机内管线的背壁遮住更远的零件，流芯保留状态色，前壁只叠加朝向相机的高光。 */
-    private fun pipe(points: List<Offset>, height: Float, r: Float, state: Signal) {
+    private fun pipe(points: List<Offset>, height: Float, r: Float, state: Signal, rise: Float = 0f, tint: Color? = null) {
+        fun z(i: Int) = if (rise == 0f) height else height + rise * sin(tau * .5f * i / points.lastIndex)
         val last = points.lastIndex
         val n = if (close) 16 else if (detail) 12 else 8
         val sections = points.indices.map { i ->
-            val normal = (points[min(i + 1, last)] - points[max(i - 1, 0)]).unit().turn(1)
+            val tangent = points[min(i + 1, last)] - points[max(i - 1, 0)]
+            val normal = tangent.unit().turn(1)
             List(n) { side ->
                 val theta = tau * side / n
-                vertex(points[i] + normal * (cos(theta) * r), height + sin(theta) * r)
+                vertex(points[i] + normal * (cos(theta) * r), z(i) + sin(theta) * r)
             }
         }
         val limit = depth.count
@@ -170,7 +173,8 @@ internal class PlannerModels(
                     val lit = (.45f + .42f * sin(phase) - .24f * cos(phase)).coerceIn(.02f, .98f)
                     val surface = if (front) {
                         lerp(glass, light, lit).copy(alpha = .08f + .12f * lit + if (lit > .9f) .24f else 0f)
-                    } else lerp(p.board, steel, .11f + .65f * lit)
+                    } else if (tint != null) lerp(tint, p.paper, .14f + .3f * lit)
+                    else lerp(graphite, steel, .18f + .68f * lit)
                     val wall = listOf(a[j],b[j],b[k],a[k])
                     depth.paint(wall, opaque = !front, limit = limit) {
                         val path = contour(wall.map { it.at })
@@ -181,10 +185,10 @@ internal class PlannerModels(
             }
         }
         skin(false)
-        val core = points.map { vertex(it,height) }
+        val core = points.mapIndexed { i, point -> vertex(point,z(i)) }
         depth.paint(core, padding = thick(r), limit = limit) {
             val path = core.map { it.at }
-            drawPath(contour(path,false), p.paper, alpha = .84f, style = Stroke(thick(r * 1.27f), join = StrokeJoin.Round))
+            drawPath(contour(path,false), if (tint == null) p.paper else lerp(p.paper, tint, .32f), alpha = .84f, style = Stroke(thick(r * 1.27f), join = StrokeJoin.Round))
             luminous(path,p.color(state),r * when (state) {
                 Signal.Idle -> .30f
                 Signal.Flow -> .66f
@@ -320,19 +324,55 @@ internal class PlannerModels(
             { a + axis * it }, { side })
     }
 
-    fun networkPipe(tile: BeltCell, type: WorldBeltType, signal: Signal) {
+    fun networkPipe(tile: BeltCell, end: BeltCell, type: WorldBeltType, signal: Signal,
+        tint: Color?, focus: BeltCell?) {
         depth.clear()
         origin = scene.position(tile)
         val ends = WorldBeltEdge.entries.filter { type.connects(it.dx, it.dy) }
             .map { Offset(it.dx.toFloat(), it.dy.toFloat()) * .5f }
-        val a = ends.first()
-        val b = ends.last()
-        val points = if (type.straight) ends else List(9) { i ->
-            val t = i / 8f
+        val a = if (type.straight) ends.first { it.x + it.y < 0f } else ends.first()
+        val b = if (type.straight) -a else ends.last()
+        val points = if (type.straight) listOf(a, (end - tile).point + b) else List(13) { i ->
+            val t = i / 12f
             a * ((1f-t)*(1f-t)) + b * (t*t)
         }
-        pipe(points, pipeHeight, .155f, signal)
-        for (end in ends) pipe(listOf(end * .86f, end), pipeHeight, .186f, signal)
+        pipe(points, pipeHeight, .16f, signal, tint = tint)
+        if (focus == null) return
+        // 用当前一格的投影截面计算轮廓，斜视时端面为椭圆，弯头随中心线转弯。
+        val local = (focus - tile).point
+        val path = if (type.straight) listOf(local + a, local + b) else points
+        var outline = Path()
+        var last: List<Offset>? = null
+        for (i in path.indices) {
+            val direction = when (i) {
+                0 -> -a
+                path.lastIndex -> b
+                else -> path[i+1] - path[i-1]
+            }
+            val normal = direction.unit().turn(1)
+            val ring = List(20) { k ->
+                val theta = k * tau / 20
+                screen(path[i] + normal * (.181f * cos(theta)), pipeHeight + .181f * sin(theta))
+            }
+            val previous = last
+            if (previous != null) {
+                val hull = (previous + ring).sortedWith(compareBy({ it.x }, { it.y }))
+                fun half(points: List<Offset>): List<Offset> {
+                    val result = mutableListOf<Offset>()
+                    for (point in points) {
+                        while (result.size > 1 && ((result.last() - result[result.lastIndex-1]) cross
+                                (point - result.last())) <= 0f) result.removeAt(result.lastIndex)
+                        result.add(point)
+                    }
+                    return result.dropLast(1)
+                }
+                val part = contour(half(hull) + half(hull.asReversed()))
+                outline = Path.combine(PathOperation.Union, outline, part)
+            }
+            last = ring
+        }
+        drawPath(outline, p.paper, style = Stroke(thick(.078f)))
+        drawPath(outline, p.accent, style = Stroke(thick(.048f)))
     }
 
     fun belt(tile: BeltCell, type: WorldBeltType, signal: Signal) {
@@ -395,13 +435,17 @@ internal class PlannerModels(
             val n = normal(socket)
             val side = n.turn(1) * .077f
             val inner = n * .26f
-            val outer = n * .446f
+            val outer = n * .5f
             panel(listOf(inner - side,outer - side,outer + side,inner + side).map { vertex(it,railHeight) },
                 p.color(signals[socket.port]))
         }
         disc(center, body, .14f, .33f, graphite)
         disc(center, body + .012f, .33f, .49f, ceramic, 12)
         disc(center, body, .49f, .56f, graphite, 12)
+        for (socket in ports) {
+            val axis = normal(socket)
+            line(axis * .215f, axis * body, .57f, p.color(signals[socket.port]), .075f)
+        }
         arc(center, body - .018f, .565f, 0f, tau, .036f, steel)
         when {
             filter -> {
@@ -425,7 +469,7 @@ internal class PlannerModels(
                 line(n * .17f - side, n * .17f + side, .69f, steel, .04f)
             }
             else -> {
-                val signal = signals[ports.first().port]
+                val signal = ports.maxOf { signals[it.port] }
                 rotor(center, .244f, .561f, phase, p.color(signal), 6)
                 arc(center, .25f, .684f, phase, tau * .24f, .025f, p.color(signal))
             }
@@ -451,7 +495,8 @@ internal class PlannerModels(
         }
         for (sign in listOf(-1f, 1f)) {
             val at = n * (sign * .78f)
-            val state = signals[sockets.first { (it.outward.point.turn(scene.basisTurns) - n * sign).getDistance() < .1f }.port]
+            val state = sockets.filter { (it.outward.point.turn(scene.basisTurns) - n * sign).getDistance() < .1f }
+                .maxOf { signals[it.port] }
             disc(at, .206f, .22f, .40f, graphite, 12)
             disc(at, .129f, .4f, .51f, p.color(state), 12)
             arc(at, .123f, .525f, 0f, tau, .028f, light)
@@ -871,9 +916,11 @@ internal class PlannerModels(
             val state = signals[socket.port]
             if (socket.pipe) {
                 val at = edge - normal * .28f
-                disc(at, .195f, device.deck - .04f, pipeHeight, steel)
+                solid(ring(at, .176f, 16), device.deck - .04f, pipeHeight, steel, rim = false)
+                disc(at, .205f, device.deck, device.deck + .075f, graphite, 16)
                 pipe(listOf(at, edge), pipeHeight, .16f, state)
-                disc(at, .17f, pipeHeight, pipeHeight + .12f, p.color(state))
+                disc(at, .158f, pipeHeight, pipeHeight + .152f, steel, 16)
+                disc(at, .102f, pipeHeight+.152f, pipeHeight+.164f, p.color(state), 16)
                 continue
             }
             val tint = p.color(state)
@@ -907,7 +954,7 @@ internal class PlannerModels(
                     line(mark-normal*.021f,mark+normal*.021f,z,p.rim,if (compact) .03f else .055f)
                 }
             }
-            if (socket.label != null && (device.isCore || detail || hints)) {
+            if (socket.label != null && (device.isCore || hints || (detail && device.kind?.id != "hotspot"))) {
                 val at = screen(edge - normal * .447f,z)
                 val font = min(u * .218f, 14.dp.toPx())
                 val width = font * (socket.label.length + .34f)
@@ -919,7 +966,7 @@ internal class PlannerModels(
     }
 
     fun shadow(device: BeltDevice) {
-        origin = scene.position(device.center)
+        origin = scene.bounds(device).center
         val rect = scene.bounds(device)
         val base = plate(Offset.Zero,rect.width/u - .08f,rect.height/u - .08f,if (device.singleCell) .095f else .18f)
         val shadow = contour(base.map { screen(it + Offset(.04f,.14f), 0f) })
@@ -929,7 +976,7 @@ internal class PlannerModels(
 
     fun module(device: BeltDevice, status: ModuleStatus?, hints: Boolean) {
         depth.clear()
-        origin = scene.position(device.center)
+        origin = scene.bounds(device).center
         val sockets = device.sockets()
         val running = when {
             device.isCore || device.singleCell || device.kind == ControlValveModule.kind -> sockets.any { signals[it.port] == Signal.Supplied }
@@ -941,12 +988,62 @@ internal class PlannerModels(
         val h = rect.height / u
         val base = plate(Offset.Zero, w - .08f, h - .08f, if (device.singleCell) .095f else .18f)
         if (device.pipeHub) {
-            solid(base, 0f, .15f, steel)
-            disc(Offset.Zero, .26f, .15f, pipeHeight, graphite)
+            if (device.kind == PipeBridgeModule.kind) {
+                for (socket in sockets.filter { it.outward.x > 0 || it.outward.y > 0 }) {
+                    val dir = socket.outward.point.turn(scene.basisTurns)
+                    pipe((-6..6).map { dir * (it / 12f) }, pipeHeight, .15f, signals[socket.port],
+                        if (socket.outward.x != 0) .39f else 0f)
+                }
+                return
+            }
             for (socket in sockets) pipe(listOf(Offset.Zero, socket.outward.point.turn(scene.basisTurns) * .5f),
                 pipeHeight, .16f, signals[socket.port])
             disc(Offset.Zero, .31f, pipeHeight-.2f, pipeHeight+.18f, steel)
-            disc(Offset.Zero, .22f, pipeHeight+.18f, pipeHeight+.21f, p.accent)
+            disc(Offset.Zero, .22f, pipeHeight+.18f, pipeHeight+.21f, p.color(sockets.maxOf { signals[it.port] }))
+            return
+        }
+        if (device.kind in warehouseKinds) {
+            val lamp = if (running) p.live else p.rim
+            solid(base, 0f, .18f, graphite)
+            solid(plate(Offset.Zero, w-.16f, h-.16f, .1f), .18f, device.deck-.09f, steel)
+            solid(plate(Offset.Zero, w-.32f, h-.32f, .08f), device.deck-.09f, device.deck, ceramic)
+            val z = device.deck
+            when (device.kind) {
+                WarehouseSource.kind -> {
+                    solid(plate(Offset.Zero, 2.72f, 2.72f, .28f), z, z+.04f, graphite)
+                    for (i in 0..3) {
+                        val pivot = Offset(.67f, .67f).turn(i)
+                        solid(plate(pivot, 1.10f, 1.10f, .16f), z+.04f, z+.12f, steel)
+                        disc(pivot, .26f, z+.12f, z+.16f, if (i%2 == 0) lamp else light, 8)
+                    }
+                    disc(Offset.Zero, .53f, z+.12f, z+.21f, ceramic, 8)
+                    disc(Offset.Zero, .29f, z+.21f, z+.26f, lamp, 8)
+                }
+                WarehouseSegment.kind -> {
+                    val along = if (w > h) Offset(1f,0f) else Offset(0f,1f)
+                    for (sign in listOf(-1f,1f)) {
+                        val offset = along.turn(1) * (sign * 1.41f)
+                        line(offset - along * 3.62f, offset + along * 3.62f, z+.01f, graphite, .11f)
+                        for (end in listOf(-1f,1f)) disc(offset + along * (3.52f * end), .15f, z, z+.05f, lamp, 8)
+                    }
+                    solid(plate(Offset.Zero, 2.05f, 2.05f, .18f), z, z+.09f, steel)
+                    solid(plate(Offset.Zero, 1.85f, 1.85f, .16f), z+.09f, z+.13f, ceramic)
+                    for (i in 0..1) {
+                        val d = Offset(.59f,.59f).turn(i)
+                        line(-d, d, z+.14f, lamp, .065f)
+                    }
+                }
+                else -> {
+                    val dir = sockets.single().outward.point.turn(scene.basisTurns)
+                    val side = dir.turn(1)
+                    for (i in listOf(-1f, 1f)) {
+                        val a = side * i
+                        line(a*.48f, a*1.27f, z+.01f, lamp, .075f)
+                        line(a*.18f - dir*.12f, dir*.08f, z+.015f, lamp, .063f)
+                    }
+                    terminals(device, sockets, hints)
+                }
+            }
             return
         }
         if (device.kind == LogisticsBridgeModule.kind) return smallDevice(device, phase)
@@ -996,22 +1093,27 @@ internal class PlannerModels(
         }
         depth.clear()
         enclosure(device,w,h)
-        terminals(device,sockets,hints)
+        val router = device.kind?.id == "hotspot"
+        terminals(device, if (router) sockets.filterNot { it.pipe } else sockets, hints)
         // 电路、罩体和端口先合成。上层实体自行处理深度，背侧端口不会透过工作机构。
         if (exposed) {
             depth.clear()
             when (device.kind?.id) {
                 null -> coreTower(phase, running, device.deck)
                 "hotspot" -> {
-                    solid(plate(Offset.Zero, 1.75f, .88f, .13f), .45f, .78f, steel)
+                    val yaw = device.turns + scene.basisTurns
+                    fun shell(width: Float, height: Float) = plate(Offset.Zero, width, height, .11f).map { it.turn(yaw) }
+                    solid(shell(1.82f, 1.01f), .45f, .68f, graphite)
+                    solid(shell(1.87f, 1.05f), .68f, .795f, ceramic)
                     for (side in listOf(-1f, 1f)) {
-                        val at = Offset(.72f * side, -.22f)
+                        val at = Offset(.72f * side, -.28f).turn(yaw)
                         disc(at, .12f, .77f, .95f, graphite)
                         disc(at, .065f, .95f, 1.85f, ceramic)
                         disc(at, .067f, 1.78f, 1.86f, p.accent)
                     }
-                    for (i in -2..2) disc(Offset(i * .2f, .21f), .05f, .78f, .815f,
+                    for (i in -2..2) disc(Offset(i * .2f, .26f).turn(yaw), .056f, .795f, .82f,
                         if (running && sin(phase + i) > 0f) p.live else graphite)
+                    terminals(device, sockets.filter { it.pipe }, hints)
                 }
                 "connection" -> plug(phase, running)
                 "capture" -> dish(phase)

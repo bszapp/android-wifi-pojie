@@ -10,6 +10,7 @@ import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import io.github.bszapp.wifitoolbox.contract.world.WorldAction
 import io.github.bszapp.wifitoolbox.contract.world.modules.connection.WorldConnectionStart
 import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionTaskSlot
+import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionSteps
 import io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectionInputPort
 import io.github.bszapp.wifitoolbox.contract.world.WorldTaskPhase
 import io.github.bszapp.wifitoolbox.contract.world.FlowType
@@ -50,14 +51,13 @@ internal class WorldConnectionTasks(
         val store = tasks
         require(!store.active()) { "当前模块已有运行中的任务" }
         val title = when (input.action) {
-            io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectSavedAction -> "使用已保存配置连接"
-            io.github.bszapp.wifitoolbox.contract.world.modules.connection.TestConnectionAction -> "测试连通性"
             io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectAction -> "连接网络"
             else -> error("无效的任务类型")
         }
         store.begin(
             ConnectionTaskSlot, input.action, title,
             listOf(input.ssid, input.bssid).filter(String::isNotBlank).joinToString("，"),
+            detail = ConnectionSteps(input.credential.isNotEmpty(), ConnectWifiStage.ROUTER_COMMUNICATION),
             firstLog = "任务类型：$title",
         )
         val task = Active(Key(module, selected), input, store)
@@ -69,7 +69,7 @@ internal class WorldConnectionTasks(
         task.thread = Thread.currentThread()
         val input = task.request
         val config = input.config ?: ManagedConnectionConfig(
-            timeoutMillis = 8_000,
+            timeoutMillis = 15_000,
             failureFlags = ManagedConnectionFailureConditions(
                 passwordError = true,
                 handshakeAttemptsExceeded = null,
@@ -79,10 +79,9 @@ internal class WorldConnectionTasks(
         try {
             val flow = flows.managedFlow(ConnectionInputPort.id, task.key.connectionUuid)
             val operation = flow.execute(ManagedCommand.Connect(ManagedConnectRequest(
-                mode = if (input.action == io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectSavedAction) ManagedConnectionMode.SAVED else ManagedConnectionMode.NEW,
+                mode = ManagedConnectionMode.NEW,
                 ssid = input.ssid,
                 credential = input.credential,
-                savedNetworkId = input.networkId,
                 localMac = input.localMac.takeIf(String::isNotBlank),
                 deviceName = input.deviceName.trim().takeIf(String::isNotBlank),
                 timeoutMillis = config.timeoutMillis,
@@ -90,8 +89,8 @@ internal class WorldConnectionTasks(
                 maxHandshakeAttempts = config.failureFlags.handshakeAttemptsExceeded?.maxHandshakeAttempts,
                 passwordError = config.failureFlags.passwordError,
                 handshakeOnly = false,
-                retainConnection = input.action != io.github.bszapp.wifitoolbox.contract.world.modules.connection.TestConnectionAction,
-                retainConfiguration = false,
+                retainConnection = true,
+                retainConfiguration = true,
             )))
             task.operation = operation
             val result = runBlocking {
@@ -101,7 +100,10 @@ internal class WorldConnectionTasks(
                         is ManagedEvent.Log -> task.store.append(ConnectionTaskSlot, event.text, event.timeMillis)
                         is ManagedEvent.ConnectionProgress -> {
                             event.value.wpaHandshakeStep?.let { task.handshakeStep = it }
-                            event.value.stage?.let { task.store.setStage(ConnectionTaskSlot, stageText(it)) }
+                            event.value.stage?.let { stage ->
+                                task.store.updateDetail(ConnectionTaskSlot,
+                                    ConnectionSteps(input.credential.isNotEmpty(), stage), stageText(stage))
+                            }
                         }
                         is ManagedEvent.WpsProgress -> Unit
                     }
@@ -110,7 +112,7 @@ internal class WorldConnectionTasks(
             task.ssid = result.ssid
             when (result.outcome) {
                 ManagedConnectionOutcome.SUCCESS -> finish(task, WorldTaskPhase.SUCCEEDED,
-                    if (input.action == io.github.bszapp.wifitoolbox.contract.world.modules.connection.TestConnectionAction) "测试连通性成功，连接已释放" else "连接成功")
+                    "连接成功")
                 ManagedConnectionOutcome.FAILED -> finish(task, WorldTaskPhase.FAILED,
                     result.failureReason ?: failureStage("连接失败", task))
                 ManagedConnectionOutcome.TIMEOUT -> finish(task, WorldTaskPhase.FAILED,

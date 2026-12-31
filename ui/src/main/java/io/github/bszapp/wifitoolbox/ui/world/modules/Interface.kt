@@ -77,9 +77,29 @@ interface WorldModuleUi {
     ) = Unit
 }
 
-val worldModuleUis: Map<ModuleKind, WorldModuleUi> = mapOf(
+private object AndroidNetworkDeviceUi : WorldModuleUi {
+    override val displaysInEditor = true
+    override fun EditorPresentation(module: WorldModule) = standardEditorPresentation(module, module.error)
+
+    @Composable
+    override fun EditorProperties(module: WorldModule, update: (WorldConfiguration) -> Unit) {
+        if (module.configuration is io.github.bszapp.wifitoolbox.contract.world.NetworkSegment) {
+            io.github.bszapp.wifitoolbox.ui.world.modules.cardManager.DownstreamSettings(module, update)
+        }
+    }
+}
+
+private object WarehouseUi : WorldModuleUi {
+    override val displaysInEditor = true
+    override fun EditorPresentation(module: WorldModule) = WorldModuleEditorPresentation(module.name, null)
+}
+
+val worldModuleUis: Map<ModuleKind, WorldModuleUi> =
+    io.github.bszapp.wifitoolbox.contract.world.modules.warehouseKinds.associateWith { WarehouseUi } + mapOf(
     io.github.bszapp.wifitoolbox.contract.world.modules.PipeJunctionModule.kind to JunctionModuleUi,
     io.github.bszapp.wifitoolbox.contract.world.modules.HotspotModule.kind to HotspotModuleUi,
+    io.github.bszapp.wifitoolbox.contract.world.modules.NetworkAccessModule.kind to AndroidNetworkDeviceUi,
+    io.github.bszapp.wifitoolbox.contract.world.modules.NetworkConverterModule.kind to AndroidNetworkDeviceUi,
     CardManagerKind to CardManagerModuleUi,
     ScannerKind to ScannerModuleUi,
     ConnectionKind to ConnectionModuleUi,
@@ -87,6 +107,7 @@ val worldModuleUis: Map<ModuleKind, WorldModuleUi> = mapOf(
     CaptureKind to CaptureModuleUi,
     JunctionModule.kind to JunctionModuleUi,
     LogisticsBridgeModule.kind to LogisticsBridgeModuleUi,
+    io.github.bszapp.wifitoolbox.contract.world.modules.PipeBridgeModule.kind to LogisticsBridgeModuleUi,
     FilterModule.kind to FilterModuleUi,
     OneWayValveModule.kind to OneWayValveModuleUi,
     ControlValveModule.kind to ControlValveModuleUi,

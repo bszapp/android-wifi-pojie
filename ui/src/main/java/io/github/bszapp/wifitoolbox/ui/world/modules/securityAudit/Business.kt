@@ -146,7 +146,7 @@ internal fun WorldAuditPanel(
     val assessments = remember(riskCatalog, scannedNetworks) {
         riskCatalog?.let { catalog ->
             scannedNetworks.associate { network ->
-                network.bssid.lowercase() to catalog.assess(network.asScanResult())
+                network.bssid.lowercase() to catalog.assess(network.bssid, network.wps)
             }
         }.orEmpty()
     }

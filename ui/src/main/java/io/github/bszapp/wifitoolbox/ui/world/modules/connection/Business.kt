@@ -206,7 +206,6 @@ internal fun WorldFunctionPanel(
     val controls = buildSet {
         if (connectionInputs.isNotEmpty()) {
             add(io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectAction)
-            add(io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectSavedAction)
             add(io.github.bszapp.wifitoolbox.contract.world.modules.connection.DisconnectAction)
         }
         if (wpsInputs.isNotEmpty()) {
@@ -409,14 +408,11 @@ internal fun WorldFunctionPanel(
         start(input)
     }
     fun submitWps(input: WorldWpsStart) = commands.run { startWps(input) }
-    fun networkForm(name: String, password: String = "") = ConnectWifiSheetContent.Network(name,
-        saved.any { it.name == name }, initialPassword = password, routed = true,
-        savedIds = if (io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectSavedAction in controls) saved.filter { it.name == name }.map { it.id } else emptyList())
-    fun savedForm(id: Int) {
-        saved.find { it.id == id }?.let {
-            chooseConnectionInput(it.name)
-            form = ConnectWifiSheetContent.Configuration(id, it.name)
-        }
+    fun networkForm(name: String, password: String = ""): ConnectWifiSheetContent.Network {
+        val previous = saved.asSequence().filter { it.name == name.removeSurrounding("\"") }
+            .mapNotNull { it.configuration?.preSharedKey?.removeSurrounding("\"") }
+            .firstOrNull { it.isNotEmpty() && it != "*" }
+        return ConnectWifiSheetContent.Network(name, initialPassword = password.ifEmpty { previous.orEmpty() })
     }
     val currentScan = scan
     val results = currentScan?.results.orEmpty().takeIf { hasScan }.orEmpty()
@@ -541,7 +537,6 @@ internal fun WorldFunctionPanel(
                             form = networkForm(group.ssid)
                         }
                     },
-                    onConnectSaved = if (canConnect && io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectSavedAction in controls) ::savedForm else null,
                     routedPin = true,
                     allowWpsPin = canWps && io.github.bszapp.wifitoolbox.contract.world.modules.connection.WpsPinAction in controls &&
                         results.any { it.ssid == group.ssid && it.acceptsPin() },
@@ -626,12 +621,10 @@ internal fun WorldFunctionPanel(
     }
     form?.let { content ->
         val name = when (content) {
-            is ConnectWifiSheetContent.Configuration -> content.ssid
             is ConnectWifiSheetContent.Network -> content.ssid
             ConnectWifiSheetContent.Task -> ""
         }
         ConnectWifiTaskSheet(content = content, trackedTask = null, isSubmitting = commands.busy, dismissRequested = false,
-            onSelectSaved = if (canConnect && io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectSavedAction in controls) ::savedForm else null,
             routedSource = ({ ManagedInputSelector(connectionInputs, selectedConnectionInputId) {
                 selectedConnectionInputId = it
                 localMac = ""
@@ -643,28 +636,15 @@ internal fun WorldFunctionPanel(
                     RoutedDeviceName(deviceName) { deviceName = it }
                 }
             }) else null,
-            routedSavesOnConnect = selectedConnectionInput != null,
             onSubmit = { submission ->
                 val sourceId = selectedConnectionInputId
                 val mac = if (selectedConnectionInput?.localMacSupported == true) localMac.trim() else ""
                 val routedDeviceName = if (selectedConnectionInput?.localMacSupported == true) deviceName.trim() else ""
                 when (submission) {
-                    is ConnectWifiSheetSubmission.UseSavedNetwork -> submit(WorldConnectionStart(io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectSavedAction,
-                        name, networkId = (content as ConnectWifiSheetContent.Configuration).networkId,
-                        localMac = mac, deviceName = routedDeviceName, config = submission.config,
-                        managedInputId = sourceId ?: error("请选择可用的MANAGED输入")))
-                    is ConnectWifiSheetSubmission.TestConnectivity -> submit(WorldConnectionStart(io.github.bszapp.wifitoolbox.contract.world.modules.connection.TestConnectionAction,
-                        name, credential = submission.password, localMac = mac, deviceName = routedDeviceName,
-                        config = submission.config,
-                        managedInputId = sourceId ?: error("请选择可用的MANAGED输入")))
                     is ConnectWifiSheetSubmission.SaveAndConnect -> submit(WorldConnectionStart(io.github.bszapp.wifitoolbox.contract.world.modules.connection.ConnectAction,
                         name, credential = submission.password, localMac = mac, deviceName = routedDeviceName,
                         config = submission.config,
                         managedInputId = sourceId ?: error("请选择可用的MANAGED输入")))
-                    is ConnectWifiSheetSubmission.SaveOnly -> commands.run {
-                        error("连接模块不提供保存网络配置操作")
-                    }
-                    is ConnectWifiSheetSubmission.NetworkCardTest -> Unit
                 }
             }, onStop = {}, onDismiss = { form = null })
     }

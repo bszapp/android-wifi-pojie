@@ -61,11 +61,11 @@ import kotlin.math.roundToInt
 internal enum class PlannerMenu { More, Blueprint, SaveBlueprint, History, Help }
 
 private fun placementGroups(): Map<String, List<ModuleKind>> {
-    val logistics = listOf(JunctionModule.kind, PipeJunctionModule.kind, LogisticsBridgeModule.kind, FilterModule.kind, OneWayValveModule.kind)
-    val network = listOf(ScannerModule.kind, CardManagerModule.kind, HotspotModule.kind)
+    val logistics = listOf(JunctionModule.kind, LogisticsBridgeModule.kind, PipeJunctionModule.kind, PipeBridgeModule.kind, FilterModule.kind, OneWayValveModule.kind)
+    val network = listOf(ScannerModule.kind, CardManagerModule.kind)
     val logic = listOf(LogicGeneratorModule.kind, LogicCalculatorModule.kind, ControlValveModule.kind)
-    val functions = listOf(ConnectionModule.kind, CaptureModule.kind, SecurityAuditModule.kind)
-    return linkedMapOf("物流" to logistics, "网络" to network, "逻辑设备" to logic, "功能设备" to functions)
+    val functions = listOf(HotspotModule.kind, NetworkAccessModule.kind, NetworkConverterModule.kind, ConnectionModule.kind, CaptureModule.kind, SecurityAuditModule.kind)
+    return linkedMapOf("物流" to logistics, "仓库" to warehouseKinds, "网络" to network, "逻辑设备" to logic, "功能设备" to functions)
         .filterValues { it.isNotEmpty() }
 }
 
@@ -253,15 +253,15 @@ private fun DeviceBar(editor: BeltEditorState, groups: Set<String>, group: Strin
         }
         val wire: @Composable () -> Unit = {
             FloatingActionButton(onClick = { if (editor.piping) editor.resetTools() else editor.startWiring(true) },
-                modifier = Modifier.size(44.dp).semantics { contentDescription = "绘制管线" },
+                modifier = Modifier.size(44.dp).semantics { contentDescription = if (editor.piping) "结束绘制管线" else "绘制管线" },
                 minHeight = 44.dp, minWidth = 44.dp, containerColor = if (editor.piping) p.accent else p.paper) {
-                Caption("管线", size = 12, color = if (editor.piping) p.paper else p.accent, bold = true)
+                LaneIcon(true, if (editor.piping) p.paper else p.accent)
             }
             val belts = editor.wiring && !editor.piping
             FloatingActionButton(onClick = { if (belts) editor.resetTools() else editor.startWiring() },
                 modifier = Modifier.size(44.dp).semantics { contentDescription = if (belts) "结束绘制" else "绘制传送带" },
                 minHeight = 44.dp, minWidth = 44.dp, containerColor = if (belts) p.accent else p.paper) {
-                if (belts) PlannerIcon("x", 22.dp, p.paper) else PlannerIcon("drafting-compass", 24.dp, p.accent)
+                LaneIcon(false, if (belts) p.paper else p.accent)
             }
         }
         val palette: @Composable () -> Unit = {
@@ -298,6 +298,8 @@ private fun BoxScope.PlacementTools(editor: BeltEditorState, busy: Boolean) {
     val multi = editor.selecting || editor.hasSelection
     if (!moving && !wire && !multi) return
     val error = when {
+        moving && editor.disconnectedPlacement -> if (editor.preview?.kind == WarehouseOutlet.kind)
+            "取货口背面需贴合已接通的存取线" else "存取线需接通源桩"
         moving && editor.placementInvalid -> "设备或线路位置冲突"
         wire -> editor.wireError
         else -> null
@@ -333,7 +335,7 @@ private fun BoxScope.PlacementTools(editor: BeltEditorState, busy: Boolean) {
         ToolIcon("x", "取消", tint = p.error) { editor.cancel() }
         Caption(message, Modifier.padding(horizontal = 6.dp), 12, if (error != null) p.error else p.muted)
         if (moving || editor.stroke != null) {
-            if (editor.preview?.junction != true) ToolIcon(if (wire) "repeat-2" else "rotate-ccw",
+            if (editor.preview?.junction != true && editor.preview?.pipeHub != true) ToolIcon(if (wire) "repeat-2" else "rotate-ccw",
                 if (wire) "切换折向" else "旋转设备") { editor.rotate() }
             ToolIcon("check", "确认", !busy && error == null, tint = p.accent) { editor.confirm() }
         }
@@ -369,7 +371,7 @@ private fun BoxScope.Menu(editor: BeltEditorState, menu: PlannerMenu, busy: Bool
                 item("topology", "拓扑结构", click = browse)
                 item("rotate-ccw", "恢复默认布局", !busy, requestRestore)
                 Spacer(Modifier.fillMaxWidth().padding(8.dp, 4.dp).height(1.dp).background(p.line))
-                item("help", "帮助与教程") { editor.menu = PlannerMenu.Help }
+                item("help", "操作说明") { editor.menu = PlannerMenu.Help }
             }
             PlannerMenu.Blueprint, PlannerMenu.SaveBlueprint -> Unit
             PlannerMenu.History -> {
@@ -378,7 +380,7 @@ private fun BoxScope.Menu(editor: BeltEditorState, menu: PlannerMenu, busy: Bool
             }
             PlannerMenu.Help -> {
                 SignalLegend(Modifier.padding(9.dp))
-                for (line in listOf("轻点选择，长按拖动设备。单指平移，双指拖动和旋转，捏合缩放。",
+                for (line in listOf("轻点选择，长按拖动设备。单指平移，双指拖动、旋转、缩放。",
                     "切换三维视角保留朝向，双指上下拖动调节俯仰。返回俯视时自动对齐最近的直角。",
                     "点设备放置，点协议核心的出口选择来源。点传送带查看整条线路。",
                     "点击圆规，从端口或已有传送带开始绘制。批量操作时长按空地框选，点选增减设备或线路。",
@@ -405,6 +407,48 @@ internal fun SignalLegend(modifier: Modifier = Modifier) {
                 }
                 Caption(signal.label, size = 11, color = p.muted, bold = true)
             }
+        }
+    }
+}
+
+@Composable
+private fun LaneIcon(pipe: Boolean, ink: Color) {
+    Canvas(Modifier.size(29.dp)) {
+        val u = size.width / 32f
+        val stroke = androidx.compose.ui.graphics.drawscope.Stroke(u * 1.8f)
+        fun at(x: Float, y: Float) = Offset(x * u, y * u)
+        fun line(a: Offset, b: Offset) = drawLine(ink, a, b, 1.8f * u, StrokeCap.Round)
+        if (pipe) {
+            val a = at(8f, 20f)
+            val b = at(24f, 12f)
+            val r = at(4.6f, 7f)
+            drawOval(ink, a - r, Size(2 * r.x, 2 * r.y), style = stroke)
+            drawOval(ink, a - r * .52f, Size(1.04f * r.x, 1.04f * r.y), style = stroke)
+            for (sign in listOf(-1f, 1f)) {
+                val d = at(1.4f, 6.7f) * sign
+                line(a + d, b + d)
+            }
+            for (c in listOf(b, b - at(4f, -2f))) {
+                drawArc(ink, -72f, 154f, false, c - r, Size(2 * r.x, 2 * r.y), style = stroke)
+            }
+        } else {
+            val a = at(6f, 22f)
+            val b = at(21f, 14.5f)
+            val depth = at(6f, 3.5f)
+            val top = at(-.8f, -3.4f)
+            for (c in listOf(a + depth, b + depth)) {
+                drawCircle(ink, u * 3.4f, c, style = stroke)
+                drawCircle(ink, u, c)
+            }
+            line(a + depth + top, b + depth + top)
+            line(a + depth - top, b + depth - top)
+            line(a + top, b + top)
+            for (i in 0..4) {
+                val c = a + top + (b - a) * (i / 4f)
+                line(c, c + depth)
+            }
+            drawArc(ink, 104f, 152f, false, a - at(3.4f, 3.4f), Size(6.8f*u, 6.8f*u), style = stroke)
+            line(a - top, a - top + depth)
         }
     }
 }

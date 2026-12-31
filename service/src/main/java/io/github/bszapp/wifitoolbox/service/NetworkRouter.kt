@@ -16,6 +16,17 @@ internal class NetworkFlow(val router: NetworkRouter, val segment: NetworkSegmen
     var ipv4: InetAddress? = null
     var ipv6: InetAddress? = null
     var child: NetworkRouter? = null
+    var radio: Any? = null
+    private val mask = -1 ushr segment.ipv4.substringAfter('/').toInt()
+    private val broadcast = segment.ipv4.substringBefore('/').split('.').fold(0) { n, b ->
+        (n shl 8) or b.toInt()
+    } or mask
+    fun isGroup(target: InetAddress): Boolean {
+        if (target.isMulticastAddress) return true
+        if (target !is java.net.Inet4Address) return false
+        val ip = target.address.fold(0) { n, b -> (n shl 8) or (b.toInt() and 255) }
+        return ip == -1 || ip == broadcast
+    }
     var closed = false
     @Volatile var receive: ((ByteArray) -> Boolean)? = null
     fun address(v6: Boolean) = if (v6) ipv6 else ipv4
@@ -56,7 +67,10 @@ internal class NetworkOutlet(private val host: WorldModuleHost, private val port
     }
 }
 
-internal class NetworkRouter(private val name: String = "路由器") : AutoCloseable {
+internal class NetworkRouter(
+    private val name: String = "路由器",
+    private val androidOrigin: Boolean = false,
+) : AutoCloseable {
     companion object {
         // 只在内存中查表及修改包头，实际收发在锁外。
         private val lock = Any()
@@ -64,6 +78,18 @@ internal class NetworkRouter(private val name: String = "路由器") : AutoClose
         private fun now() = System.nanoTime() / 1_000_000
     }
     private var parent: NetworkFlow? = null
+    private val androidInputs = mutableSetOf<NetworkFlow>()
+
+    fun claimAndroidAccess(client: NetworkFlow) = synchronized(lock) {
+        require(!root().androidOrigin) { "转换器输出不能回接Android网络接入器" }
+        client.request()
+        androidInputs.add(client)
+    }
+
+    fun releaseAndroidAccess(client: NetworkFlow) = synchronized(lock) { androidInputs.remove(client) }
+
+    private fun hasAndroidAccess(): Boolean =
+        androidInputs.isNotEmpty() || addresses.values.toSet().any { it.child?.hasAndroidAccess() == true }
     // 只有直接使用此出口的热点需要报告链路故障，局域网仍可独立运转。
     @Volatile var forwardingError: String? = null
     fun upstreamError(): String? = synchronized(lock) { parent?.router?.forwardingError }
@@ -198,6 +224,7 @@ internal class NetworkRouter(private val name: String = "路由器") : AutoClose
 
     fun remove(client: NetworkFlow) = synchronized(lock) {
         client.child?.attach(null)
+        androidInputs.remove(client)
         client.closed = true
         client.receive = null
         assign(client, null, null)
@@ -215,6 +242,9 @@ internal class NetworkRouter(private val name: String = "路由器") : AutoClose
             while (check != null) {
                 require(check !== this) { "网络上游形成环路" }
                 check = check.parent?.router
+            }
+            require(!upstream.router.root().androidOrigin || !hasAndroidAccess()) {
+                "转换器输出经路由器回接Android网络接入器"
             }
             require(upstream.child == null || upstream.child === this) { "供给已连接其他热点" }
             upstream.request(v4, v6)
@@ -429,8 +459,29 @@ internal class NetworkRouter(private val name: String = "路由器") : AutoClose
         return sink?.invoke(bytes) == true
     }
 
+    // 发现报文只在本路由器同一前缀内复制。无线端按接入点去重，避免回送。
+    private fun distribute(client: NetworkFlow, packet: IpHeader, bytes: ByteArray): Boolean {
+        val v6 = packet.target is java.net.Inet6Address
+        val sinks = synchronized(lock) {
+            if (addresses[packet.source] !== client) return false
+            val radios = mutableSetOf<Any>()
+            client.radio?.let(radios::add)
+            addresses.values.toSet().mapNotNull { peer ->
+                if (peer === client || peer.child != null || peer.address(v6) == null) return@mapNotNull null
+                if (v6) {
+                    if (peer.segment.ipv6 != client.segment.ipv6) return@mapNotNull null
+                } else if (peer.segment.ipv4 != client.segment.ipv4) return@mapNotNull null
+                if (peer.radio?.let(radios::add) == false) null else peer.receive
+            }
+        }
+        var delivered = false
+        for (sink in sinks) if (sink(bytes.copyOf())) delivered = true
+        return delivered
+    }
+
     fun send(client: NetworkFlow, bytes: ByteArray): Boolean {
         val header = IpHeader.read(bytes) ?: return false
+        if (client.isGroup(header.target)) return distribute(client, header, bytes)
         val sink = synchronized(lock) {
             if (addresses[header.source] !== client) return false
             val local = localRoute(client, header)

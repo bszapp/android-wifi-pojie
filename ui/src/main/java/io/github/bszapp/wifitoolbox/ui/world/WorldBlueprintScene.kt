@@ -26,6 +26,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.bszapp.wifitoolbox.contract.world.*
+import io.github.bszapp.wifitoolbox.contract.world.modules.warehouseKinds
 import io.github.bszapp.wifitoolbox.ui.world.modules.worldModuleUis
 import kotlin.math.*
 
@@ -86,9 +87,9 @@ internal fun WorldBeltCanvas(
     }
     val devices by remember(editor, view) {
         derivedStateOf {
-            (editor.devices + extra).filter { it.center.x + it.radiusX >= view.columns.first &&
-                it.center.x - it.radiusX <= view.columns.last && it.center.y + it.radiusY >= view.rows.first &&
-                it.center.y - it.radiusY <= view.rows.last }
+            (editor.devices + extra).filter { it.box.right >= view.columns.first &&
+                it.box.left <= view.columns.last && it.box.bottom >= view.rows.first &&
+                it.box.top <= view.rows.last }
         }
     }
     val tracks by remember(editor, view) {
@@ -96,9 +97,43 @@ internal fun WorldBeltCanvas(
             editor.beltCells.filter { it.x in view.columns && it.y in view.rows }
         }
     }
-    val layers by remember(editor, view) {
+    val pipes by remember(editor, view, signals) {
         derivedStateOf {
-            if (view.modelAlpha == 0f) emptyList() else view.layers(devices, tracks)
+            val visible = editor.pipeCells.filterKeys { it.x in view.columns && it.y in view.rows }
+            val preview = editor.pipePreview
+            val route = if (editor.pipeHit) editor.selectedRoute else emptySet()
+            val focus = editor.selected?.cell.takeIf { editor.pipeHit }
+            val invalid = preview.isNotEmpty() && (editor.wireError != null || editor.placementInvalid)
+            fun style(tile: BeltCell) = when {
+                tile in preview && invalid -> -1
+                tile in route || tile in editor.selectedPipes || tile in preview -> 1
+                else -> 0
+            }
+            val used = mutableSetOf<BeltCell>()
+            visible.mapNotNull { (tile, type) ->
+                if (!used.add(tile)) return@mapNotNull null
+                val state = signals.byPipe[tile] ?: Signal.Idle
+                val mark = style(tile)
+                fun extend(step: BeltCell): BeltCell {
+                    var edge = tile
+                    while (true) {
+                        val next = edge + step
+                        if (visible[next] != type || (signals.byPipe[next] ?: Signal.Idle) != state ||
+                            style(next) != mark || !used.add(next)) return edge
+                        edge = next
+                    }
+                }
+                val step = if (type.connects(1, 0)) BeltCell(1, 0) else BeltCell(0, 1)
+                val start = if (type.straight) extend(BeltCell(0, 0) - step) else tile
+                val end = if (type.straight) extend(step) else tile
+                PipeRun(start, end, type, state, mark,
+                    focus?.takeIf { it.x in start.x..end.x && it.y in start.y..end.y })
+            }
+        }
+    }
+    val layers by remember(editor, view, signals) {
+        derivedStateOf {
+            if (view.modelAlpha == 0f) emptyList() else view.layers(devices, tracks, pipes)
         }
     }
     val ordered by remember(editor, view) {
@@ -121,13 +156,13 @@ internal fun WorldBeltCanvas(
             if (device.isCore || device.singleCell || (hidePreview && device.id < 0)) return@mapNotNull null
             val record = presentations[device.id]
             val name = text(record?.first?.name?.takeIf { it.isNotBlank() } ?: device.name, p.ink)
-            val state = when (record?.second) {
+            val state = if (device.kind in warehouseKinds) null else when (record?.second) {
                 ModuleStatus.IDLE -> text("空闲", p.muted)
                 ModuleStatus.BLOCKED -> text("堵塞", p.accent)
                 ModuleStatus.ERROR -> text("异常", p.error)
                 else -> null
             }
-            DeviceSign(view.anchor(device.center, device.modelTop), name, state, font)
+            DeviceSign(view.vertex(view.bounds(device).center, device.modelTop + .1f), name, state, font)
         }
     }
     Canvas(
@@ -175,6 +210,11 @@ internal fun WorldBeltCanvas(
                 models.shadow(device)
             }
             for (item in layers) {
+                val run = item.pipe
+                if (run != null) {
+                    models.networkPipe(run.start, run.end, run.type, run.signal, run.tint(p), run.focus)
+                    continue
+                }
                 val device = item.device
                 if (device == null) {
                     val tile = item.tile
@@ -190,7 +230,7 @@ internal fun WorldBeltCanvas(
                 val record = presentations[device.id]
                 val hints = editor.selected?.device?.id == device.id || device.id in editor.selection ||
                     editor.preview?.id == device.id || device.id in previewIds || editor.wiring
-                models.module(device, record?.second, hints)
+                models.module(device, device.displayState(editor, record?.second), hints)
             }
         }
         layer(view.modelAlpha) { drawModels() }
@@ -231,8 +271,8 @@ internal fun WorldBeltCanvas(
                 if (overlay != null) layer(1f - modelAlpha) {
                     with(overlay) {
                         plane(device.deck) {
-                            drawMapDevice(device, position(device.center), cell, basisTurns, p, signals, measurer,
-                                (detail?.name ?: device.name).takeIf { showDeviceNames }, detail?.caption, record?.second,
+                            drawMapDevice(device, overlay.bounds(device).center, cell, basisTurns, p, signals, measurer,
+                                (detail?.name ?: device.name).takeIf { showDeviceNames }, detail?.caption, device.displayState(editor, record?.second),
                                 showDeviceIcons, preview || selected || editor.wiring)
                         }
                     }
@@ -245,26 +285,18 @@ internal fun WorldBeltCanvas(
                 }
             }
         }
-        val pipes = editor.pipeCells.filterKeys { it.x in view.columns && it.y in view.rows }
-        if (pipes.isNotEmpty()) {
-            val preview = editor.pipePreview
-            layer(view.modelAlpha) {
-                for ((tile, type) in pipes) models?.networkPipe(tile, type.rotated(view.basisTurns), signals.byPipe[tile] ?: Signal.Idle)
+        if (pipes.isNotEmpty() && overlay != null) with(overlay) {
+            layer(1f - view.modelAlpha) {
+                plane(pipeHeight) {
+                    for (run in pipes) drawNetworkPipe(position(run.start), position(run.end), cell,
+                        run.type.rotated(basisTurns), run.signal, p, run.tint(p), run.focus?.let(::position))
+                }
             }
-            with(view) { plane(pipeHeight) {
-                layer(1f - modelAlpha) {
-                    for ((tile, type) in pipes) drawNetworkPipe(position(tile), cell, type.rotated(basisTurns), signals.byPipe[tile] ?: Signal.Idle, p)
-                }
-                for (tile in pipes.keys) if (tile in preview || tile in editor.selectedPipes || editor.pipeHit && tile in editor.selectedRoute) {
-                    mark(square(position(tile), cell * if (editor.selected?.cell == tile) .98f else .78f),
-                        tile in preview && (editor.wireError != null || editor.placementInvalid), tile in preview)
-                }
-            } }
         }
         if (view.modelAlpha < 1f) layer(1f - view.modelAlpha) {
             for (device in ordered) {
                 val status = presentations[device.id]?.second ?: continue
-                if (device.singleCell || device.kind?.id == "controlValve" || device.id in previewIds || device.id == editor.preview?.id) continue
+                if (device.kind in warehouseKinds || device.singleCell || device.kind?.id == "controlValve" || device.id in previewIds || device.id == editor.preview?.id) continue
                 val badge = view.badge(device) - Offset(0f, 7.dp.toPx())
                 if (status != ModuleStatus.WORKING && view.cell > 17.dp.toPx()) drawStatusBadge(badge, status, p)
             }
@@ -358,25 +390,40 @@ private fun DrawScope.drawStatusBadge(at: Offset, status: ModuleStatus, p: Plann
     }
 }
 
-private class SceneItem(val tile: BeltCell, val device: BeltDevice?, val floor: Rect, val screen: Rect) {
+private fun BeltDevice.displayState(editor: BeltEditorState, status: ModuleStatus?) =
+    if (kind !in warehouseKinds) status else if (id in editor.activeWarehouse) ModuleStatus.WORKING else ModuleStatus.IDLE
+
+private data class PipeRun(val start: BeltCell, val end: BeltCell, val type: WorldBeltType,
+    val signal: Signal, val mark: Int, val focus: BeltCell?) {
+    fun tint(p: PlannerPaint) = when (mark) { 1 -> p.accent; -1 -> p.error; else -> null }
+}
+
+private class SceneItem(val tile: BeltCell, val device: BeltDevice?, val floor: Rect, val screen: Rect,
+    val pipe: PipeRun?, val low: Float, val high: Float) {
     val behind = mutableListOf<SceneItem>()
     var visited = false
 }
 
 // 屏幕上相交的物件才需要决定顺序。沿分隔两块占地的边判断相机在哪一侧，
 // 避免大设备的中心比带格更远，但近侧外壳应挡住带格时发生顺序颠倒。
-private fun PlannerScene3D.layers(devices: List<BeltDevice>, tracks: Collection<BeltCell>): List<SceneItem> {
+private fun PlannerScene3D.layers(devices: List<BeltDevice>, tracks: Collection<BeltCell>, pipes: List<PipeRun>): List<SceneItem> {
     val items = ArrayList<SceneItem>(devices.size + tracks.size)
-    fun add(tile: BeltCell, device: BeltDevice?) {
-        val floor = if (device != null) bounds(device) else square(position(tile), cell)
-        val z = device?.modelTop ?: railHeight + .048f
+    fun add(tile: BeltCell, device: BeltDevice?, pipe: PipeRun? = null) {
+        val floor = when {
+            device != null -> bounds(device)
+            pipe != null -> Rect(position(tile), position(pipe.end)).inflate(cell / 2)
+            else -> square(position(tile), cell)
+        }
+        val low = if (pipe != null || device?.pipeHub == true) pipeHeight - .21f else 0f
+        val z = device?.modelTop ?: if (pipe != null) pipeHeight + .17f else railHeight + .048f
         val corners = listOf(floor.topLeft, floor.topRight, floor.bottomLeft, floor.bottomRight)
-        val points = corners.map { vertex(it, 0f) } + corners.map { vertex(it, z) }
+        val points = corners.map { vertex(it, low) } + corners.map { vertex(it, z) }
         val screen = Rect(points.minOf { it.x }, points.minOf { it.y }, points.maxOf { it.x }, points.maxOf { it.y })
-        if (screen.overlaps(viewport)) items.add(SceneItem(tile,device,floor,screen))
+        if (screen.overlaps(viewport)) items.add(SceneItem(tile,device,floor,screen,pipe,low,z))
     }
     devices.forEach { add(it.center, it) }
     tracks.forEach { add(it, null) }
+    pipes.forEach { add(it.start, null, it) }
     items.sortBy { it.screen.top }
     val x = Offset(1f,0f)
     val y = Offset(0f,1f)
@@ -399,7 +446,9 @@ private fun PlannerScene3D.layers(devices: List<BeltDevice>, tracks: Collection<
             val b = items[j]
             if (b.screen.top >= a.screen.bottom) break
             if (!a.screen.overlaps(b.screen)) continue
-            if (nearer(a.floor,b.floor)) a.behind.add(b)
+            if (a.low >= b.high) a.behind.add(b)
+            else if (b.low >= a.high) b.behind.add(a)
+            else if (nearer(a.floor,b.floor)) a.behind.add(b)
             else if (nearer(b.floor,a.floor)) b.behind.add(a)
         }
     }

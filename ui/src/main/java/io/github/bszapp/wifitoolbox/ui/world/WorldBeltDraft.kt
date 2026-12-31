@@ -1,5 +1,10 @@
 package io.github.bszapp.wifitoolbox.ui.world
 
+import io.github.bszapp.wifitoolbox.contract.world.modules.isPipeNode
+import io.github.bszapp.wifitoolbox.contract.world.WorldBounds
+import io.github.bszapp.wifitoolbox.contract.world.WarehousePart
+import io.github.bszapp.wifitoolbox.contract.world.bounds
+import io.github.bszapp.wifitoolbox.contract.world.modules.warehouseKinds
 import android.os.Parcelable
 import androidx.compose.ui.geometry.Offset
 import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
@@ -72,28 +77,19 @@ internal data class BeltDevice(
     val isCore get() = kind == null
     private val map get() = kind?.let(::worldModuleContract)?.map
     val singleCell get() = map?.singleCell == true
-    val pipeHub get() = kind == io.github.bszapp.wifitoolbox.contract.world.modules.PipeJunctionModule.kind
+    val pipeHub get() = kind?.isPipeNode == true
     val blocksPipe get() = !singleCell || pipeHub
     val junction get() = !pipeHub && singleCell && map?.fixedRotation == true
     val label get() = name
-    val halfWidth get() = when {
-        isCore -> 4
-        else -> map?.ports?.values?.flatten()?.maxOfOrNull { abs(it.x) } ?: 0
-    }
-    val halfHeight get() = when {
-        isCore -> 4
-        else -> map?.ports?.values?.flatten()?.maxOfOrNull { abs(it.y) } ?: 0
-    }
     private val effectiveTurns get() = if (map?.fixedRotation == true) 0 else turns
-    val radiusX get() = if (effectiveTurns % 2 == 0) halfWidth else halfHeight
-    val radiusY get() = if (effectiveTurns % 2 == 0) halfHeight else halfWidth
-
-    fun contains(cell: BeltCell): Boolean = abs(center.x - cell.x) <= radiusX &&
-        abs(center.y - cell.y) <= radiusY
-
-    fun overlaps(other: BeltDevice): Boolean = id != other.id &&
-        abs(center.x - other.center.x) <= radiusX + other.radiusX &&
-        abs(center.y - other.center.y) <= radiusY + other.radiusY
+    val box = map?.bounds(center.x, center.y, turns)
+        ?: WorldBounds(center.x - 4, center.y - 4, center.x + 4, center.y + 4)
+    val midpoint get() = Offset((box.left + box.right) * .5f, (box.top + box.bottom) * .5f)
+    val radiusX get() = (box.right - box.left) * .5f
+    val radiusY get() = (box.bottom - box.top) * .5f
+    fun warehousePart() = kind?.takeIf { it in warehouseKinds }?.let { WarehousePart(id, it, box, turns) }
+    fun contains(cell: BeltCell): Boolean = box.contains(cell.x, cell.y)
+    fun overlaps(other: BeltDevice): Boolean = id != other.id && box.overlaps(other.box)
 
     fun nearestSocket(cell: BeltCell) = sockets().minByOrNull { it.outside.distance(cell) }
 
@@ -208,9 +204,7 @@ internal fun List<BeltCell>.distanceTo(point: Offset): Float = zipWithNext { a, 
 internal fun List<BeltCell>.intersects(device: BeltDevice): Boolean = (1..lastIndex).any { i ->
     val a = this[i - 1]
     val b = this[i]
-    val center = device.center
-    center.x in (min(a.x, b.x) - device.radiusX)..(max(a.x, b.x) + device.radiusX) &&
-        center.y in (min(a.y, b.y) - device.radiusY)..(max(a.y, b.y) + device.radiusY)
+    device.box.overlaps(WorldBounds(min(a.x, b.x), min(a.y, b.y), max(a.x, b.x), max(a.y, b.y)))
 }
 
 @Parcelize
@@ -268,7 +262,7 @@ internal data class BeltDraft(
         if (lastTerminal != null && stroke.start == lastTerminal) return "请选择另一个端点"
         val path = stroke.path(sockets, cursor)
         if (devices.any {
-                !it.junction && it.id != first?.port?.moduleId && it.id != last?.port?.moduleId && path.intersects(it)
+                !it.junction && !it.pipeHub && it.id != first?.port?.moduleId && it.id != last?.port?.moduleId && path.intersects(it)
             }) {
             return "传送带与设备重叠"
         }

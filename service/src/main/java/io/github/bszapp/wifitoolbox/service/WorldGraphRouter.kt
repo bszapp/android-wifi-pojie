@@ -2,6 +2,7 @@ package io.github.bszapp.wifitoolbox.service
 
 import io.github.bszapp.wifitoolbox.contract.world.*
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
+import io.github.bszapp.wifitoolbox.contract.world.modules.*
 import java.util.ArrayDeque
 
 /** 由世界在同一临界区内准备编辑、创建模块并提交整个物理图。 */
@@ -101,6 +102,22 @@ internal class WorldRouter {
             else coreSources[change.slot] = module(source)
         }
 
+        // 取货口的配置随蓝图复制，运行时与核心共用同一份接口或系统网络发布者。
+        val outletSources = modules.values.mapNotNull { (it.configuration as? WorldConfiguration.Outlet)?.source }.toSet()
+        val retained = coreSources.values.toMutableSet()
+        for (source in outletSources) {
+            val kind = coreSourceKind(source)
+            val name = coreSourceName(source)
+            val existing = modules.values.find { it.coreOwned && it.kind == kind && it.name == name }
+            retained += existing?.id ?: nextModuleId++.also { id ->
+                add(id, WorldModuleAddition(kind, -6, 0, name = name, coreOwned = true))
+            }
+        }
+        modules.values.removeAll { it.coreOwned && it.id !in retained }
+
+        val controllers = modules.values.filter { it.kind == AndroidControlModule.kind }
+        require(controllers.size <= 1 && controllers.all { it.coreOwned }) { "Android网络控制只能由协议核心提供一次" }
+
         val corePlacement = patch.corePlacement?.let { it.copy(turns = it.turns and 3) }
             ?: topology.corePlacement
         val candidate = WorldTopology(
@@ -116,7 +133,7 @@ internal class WorldRouter {
     }
 
     fun commit(prepared: PreparedPatch) {
-        history.commit(prepared.mode, topology, prepared.topology, prepared.addedModuleIds)
+        history.commit(prepared.mode, topology, prepared.topology, prepared.topology.modules.keys.filterNot { it in topology.modules })
         topology = prepared.topology
     }
 

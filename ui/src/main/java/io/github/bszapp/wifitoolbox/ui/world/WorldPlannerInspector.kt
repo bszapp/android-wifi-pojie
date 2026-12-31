@@ -20,6 +20,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.bszapp.wifitoolbox.contract.world.*
+import io.github.bszapp.wifitoolbox.contract.world.modules.WorldModulePortDirection
+import io.github.bszapp.wifitoolbox.contract.world.modules.ANDROID_CONTROL_SOURCE
+import io.github.bszapp.wifitoolbox.contract.world.modules.warehouseKinds
 import io.github.bszapp.wifitoolbox.contract.world.modules.logicCalculator.LogicCalculatorConfiguration
 import io.github.bszapp.wifitoolbox.contract.world.modules.logicGenerator.LogicGeneratorConfiguration
 import io.github.bszapp.wifitoolbox.contract.world.modules.logicGenerator.LogicMatch
@@ -79,10 +82,12 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
     val cell = hit.cell
     val device = hit.device
     val index = editor.sourceIndex
+    val outlet = device?.configuration as? WorldConfiguration.Outlet
+    val chooseOutlet = outlet != null && (editor.configuring || editor.activeSocket != null)
     val socket = editor.activeSocket
     val module = world.modules.find { it.id == device?.id }
     val width = when {
-        index != null -> 234.dp
+        index != null || chooseOutlet -> 234.dp
         cell != null -> 308.dp
         editor.configuring -> 352.dp
         else -> 280.dp
@@ -94,6 +99,7 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
                 Spacer(Modifier.width(7.dp))
                 val title = when {
                     cell != null -> if (editor.pipeHit) "管线" else "传送带"
+                    chooseOutlet -> "选择取货口来源"
                     index != null -> "选择出口P${index + 1}来源"
                     socket != null -> "${device?.label}出口${socket.label ?: (socket.port.index + 1)}"
                     else -> device?.label.orEmpty()
@@ -110,9 +116,13 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
             when {
                 cell != null -> {
                     val lineName = if (editor.pipeHit) "管线" else "传送带"
-                    val flows = if (editor.pipeHit) world.connections.firstOrNull { cell.worldCell() in it.pipes }?.flows.orEmpty()
-                        else world.beltFlows.firstOrNull { it.cell.x == cell.x && it.cell.y == cell.y }?.flows.orEmpty()
-                    FlowContents(flows)
+                    val tile = cell.worldCell()
+                    val pipe = editor.pipeHit
+                    val net = world.connections.firstOrNull { tile in (if (pipe) it.pipes else it.belts) }
+                    val indexInNet = net?.let {
+                        it.ports.size + if (pipe) it.belts.size + it.pipes.indexOf(tile) else it.belts.indexOf(tile)
+                    }
+                    FlowContents(net?.flows.orEmpty(), net?.loads.orEmpty().filter { it.index == indexInNet })
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         ToolIcon("move", "移动本块$lineName", !busy, size = 34.dp) { editor.moveSelection() }
@@ -123,17 +133,29 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
                 }
                 device != null -> {
                     if (socket != null) {
-                        val port = world.sockets.find { it.mapPort == socket.port }?.external
-                        val flows = world.connections.firstOrNull { port in it.ports }?.flows.orEmpty().filter { it.owner == port }
-                        FlowContents(flows)
+                        val selected = world.sockets.find { it.mapPort == socket.port }
+                        val port = selected?.external
+                        val net = world.connections.firstOrNull { port in it.ports }
+                        val flows = net?.flows.orEmpty().filter {
+                            selected?.direction != WorldModulePortDirection.OUTPUT || it.owner == port
+                        }
+                        FlowContents(flows, net?.loads.orEmpty().filter { it.index == net?.ports?.indexOf(port) })
                     }
-                    if (index != null) {
-                        val sources = listOf(null, "") + world.interfaces.filter(String::isNotEmpty).distinct().sorted()
+                    if (device.kind in warehouseKinds) {
+                        val live = device.id in editor.activeWarehouse
+                        Caption(if (!live) "未接通源桩" else "已接通源桩", color = if (live) p.accent else p.error)
+                        if (outlet != null && !chooseOutlet) Caption("来源，" + outlet.source.sourceLabel())
+                    }
+                    if (index != null || chooseOutlet) {
+                        val sources = listOf(null, "", ANDROID_CONTROL_SOURCE) + world.interfaces.filter(String::isNotEmpty).distinct().sorted()
                         for (source in sources) {
-                            val current = editor.draft.sources[index] == source
+                            val current = (if (index == null) outlet?.source else editor.draft.sources[index]) == source
                             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp))
                                 .background(if (current) p.selected else p.paper)
-                                .clickable(enabled = !busy) { editor.chooseSource(index, source) }.padding(10.dp),
+                                .clickable(enabled = !busy) {
+                                    if (index == null) editor.configure(device, WorldConfiguration.Outlet(source))
+                                    else editor.chooseSource(index, source)
+                                }.padding(10.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 Caption(source.sourceLabel(), Modifier.weight(1f), 13, if (current) p.accent else p.ink, current)
                                 if (current) PlannerIcon("check", 16.dp, p.accent)
@@ -147,6 +169,12 @@ internal fun WorldPlannerInspector(editor: BeltEditorState, world: WorldSnapshot
                             Modifier.weight(1f), p.accent) { editor.configuring = !editor.configuring }
                         Action("移动", Modifier.weight(.7f), p.ink, !busy) { editor.move(device) }
                         if (!device.isCore) Action("删除", Modifier.weight(.7f), p.error, !busy) { editor.removeSelection() }
+                    }
+                    if (module?.configuration is HotspotConfig && !editor.configuring) {
+                        val navigator = io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator.current
+                        Action("管理路由器", Modifier.fillMaxWidth(), p.accent, !busy) {
+                            navigator.push(io.github.bszapp.wifitoolbox.ui.world.modules.RouterPage(module.id))
+                        }
                     }
                     if (!device.isCore && !editor.configuring && socket == null) CopyActions(editor, busy)
                     if (editor.configuring) {
@@ -243,6 +271,7 @@ private fun CopyActions(editor: BeltEditorState, busy: Boolean) {
 private fun String?.sourceLabel() = when (this) {
     null -> "未选择"
     "" -> "系统WiFi管理"
+    ANDROID_CONTROL_SOURCE -> "Android网络控制"
     else -> this
 }
 
@@ -256,22 +285,24 @@ private fun Action(label: String, modifier: Modifier, color: Color, enabled: Boo
 }
 
 @Composable
-internal fun FlowContents(flows: List<WorldBeltFlow>) {
+internal fun FlowContents(flows: List<WorldBeltFlow>, loads: List<WorldPathLoad>? = null) {
     val p = plannerPaint()
     Column(Modifier.fillMaxWidth().background(p.board, RoundedCornerShape(12.dp)).padding(9.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp)) {
         if (flows.isEmpty()) Caption("暂无数据流", size = 12, color = p.muted)
         for (flow in flows) {
-            val tint = if (flow.supplyCount > 0) p.live else p.accent
+            val local = loads?.firstOrNull { it.flowId == flow.id }
+            val supplied = if (loads == null) flow.supplyCount else local?.supplies ?: 0
+            val tint = if (supplied > 0) p.live else p.accent
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 Box(Modifier.width(4.dp).height(30.dp).background(tint, CircleShape))
                 Column(Modifier.weight(1f)) {
                     Caption(flow.name.ifBlank { flow.type.label }, size = 13, bold = true, lines = 2)
                     Caption("${flow.type.label}#${flow.id}", size = 11, color = p.muted)
+                    if (loads != null) Caption("本段需求${local?.demands ?: 0}，供给$supplied", size = 12, color = tint, bold = true)
+                    Caption("整体需求${flow.demandCount}，供给${flow.supplyCount}", size = 12, color = p.muted)
                 }
-                Caption("需求${flow.demandCount}", size = 11, color = p.muted)
-                Caption("供给${flow.supplyCount}", size = 11, color = tint, bold = true)
             }
         }
     }

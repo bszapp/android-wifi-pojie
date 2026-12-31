@@ -4,6 +4,10 @@ import android.os.Parcelable
 import kotlinx.parcelize.Parcelize
 
 interface WorldConfiguration : Parcelable {
+    /** 和核心出口相同，null表示未指定，空串表示Android网络管理，其余为接口名。 */
+    @Parcelize
+    data class Outlet(val source: String? = null) : WorldConfiguration
+
     @Parcelize
     data class Filter(val types: Set<FlowType> = emptySet()) : WorldConfiguration
 

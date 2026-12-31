@@ -31,7 +31,11 @@ internal object WirelessInterfaceNetlink {
         val mode: Int,
         val directAccess: Boolean = true,
         val index: Int = 0,
+        val frequency: Int? = null,
+        val mac: String? = null,
     )
+
+    fun radioStatus(name: String) = interfaceIndex(name)?.let { runCatching { readRadio(it) }.getOrNull() }
 
     fun worldInterfaces(): Map<String, RadioInterface> =
         systemInterfaceNames().mapNotNull { name ->
@@ -133,7 +137,10 @@ internal object WirelessInterfaceNetlink {
             val attrs = request(familyId, 5, 2, attribute(3, ByteBuffer.allocate(4).order(ByteOrder.nativeOrder()).putInt(index).array()))
             fun intField(id: Int): Int? = attrs.firstOrNull { it.first == id && it.second.size >= 4 }
                 ?.let { ByteBuffer.wrap(it.second).order(ByteOrder.nativeOrder()).int }
-            return RadioInterface(intField(1)?.let { "phy$it" }, requireNotNull(intField(5)), index = index)
+            val mac = attrs.firstOrNull { it.first == 6 && it.second.size == 6 }?.second
+                ?.joinToString(":") { "%02X".format(it.toInt() and 255) }
+            return RadioInterface(intField(1)?.let { "phy$it" }, requireNotNull(intField(5)), index = index,
+                frequency = intField(38), mac = mac)
         } finally {
             Os.close(fd)
         }

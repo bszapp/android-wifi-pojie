@@ -1,11 +1,13 @@
 """Linux edge of a dedicated radio. Address ownership and forwarding live in Kotlin."""
 import contextlib
+from collections import deque
 import fcntl
 import http.server
 import ipaddress
 import json
 import os
 import queue
+import re
 import select
 import signal
 import socket
@@ -38,6 +40,10 @@ class Channel:
         self.pending = {}
         self.sequence = 0
         self.frames = queue.Queue(512)
+        self.wake, self.notify = socket.socketpair()
+        self.notify.setblocking(False)
+        self.actions = queue.Queue()
+        self.policy = active_policy(self.cfg.get('access', {}))
 
     def write(self, payload):
         with self.lock:
@@ -65,6 +71,7 @@ class Channel:
         while data := self.tx.read(65536):
             buf.extend(data)
             at = 0
+            queued = False
             while len(buf) >= at + 2:
                 size = struct.unpack_from('!H', buf, at)[0]
                 if len(buf) < at + 2 + size:
@@ -73,8 +80,12 @@ class Channel:
                 at += size + 2
                 if frame[:1] == b'{':
                     event = json.loads(frame)
+                    if event.get('op') in ('pbc', 'access'):
+                        self.actions.put(event)
+                        continue
                     if event.get('op') == 'forward':
                         self.forward = event['active']
+                        queued = True
                         continue
                     wait = self.pending.get(event['id'])
                     if wait:
@@ -82,9 +93,13 @@ class Channel:
                 else:
                     try:
                         self.frames.put_nowait(frame)
+                        queued = True
                     except queue.Full:
                         pass
             del buf[:at]
+            if queued:
+                with contextlib.suppress(BlockingIOError):
+                    self.notify.send(b"x")
 
 
 def background(fn):
@@ -289,11 +304,15 @@ def igd(bus, iface, gateway, resources):
 
 
 def run(*cmd):
-    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f'{" ".join(cmd)} 执行失败({result.returncode})：{detail}')
+    return result.stdout
 
 
 def cleanup(*cmd):
-    with contextlib.suppress(OSError, subprocess.CalledProcessError):
+    with contextlib.suppress(OSError, RuntimeError):
         run(*cmd)
 
 
@@ -328,10 +347,66 @@ def hostapd_config(cfg):
         lines.extend(['ieee80211w=2' if auth == 'WPA3' else 'ieee80211w=1',
                       'sae_require_mfp=1', 'sae_pwe=2'])
     lines.append('wpa_key_mgmt='+' '.join(key_mgmt))
+    if cfg.get('wps'):
+        if 'WPA2' not in modes:
+            raise ValueError('WPS需要WPA2')
+        lines += ['eap_server=1', 'wps_state=2', 'device_name=Router', 'manufacturer=WiFiToolbox',
+                  'model_name=Router', 'model_number=1', 'serial_number=1', 'device_type=6-0050F204-1',
+                  'config_methods=label push_button']
+        if cfg.get('pin'):
+            if not re.fullmatch('[0-9]{8}', cfg['pin']):
+                raise ValueError('WPS PIN无效')
+            lines.append('ap_pin=' + cfg['pin'])
     return '\n'.join(lines)+'\n'
 
 
-def start_ap(cfg, path, resources):
+def hostapd_command(bus, command):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(2)
+        sock.bind('\0wft-' + uuid.uuid4().hex)
+        sock.connect(bus.path + '/ctrl/' + bus.cfg['iface'])
+        sock.send(command.encode())
+        return sock.recv(4096).decode().strip()
+
+
+def active_policy(policy):
+    if policy.get('whitelist'):
+        return dict(whitelist=True, allowed=policy.get('allowed', []))
+    return dict(blocked=policy.get('blocked', []), names=policy.get('names', []))
+
+
+def update_access(bus, policy):
+    policy = active_policy(policy)
+    old = bus.policy
+    for key, cmd in [('blocked', 'DENY_ACL'), ('allowed', 'ACCEPT_ACL')]:
+        before, after = set(old.get(key, [])), set(policy.get(key, []))
+        for op, values in [('ADD_MAC', after-before), ('DEL_MAC', before-after)]:
+            for addr in values:
+                if hostapd_command(bus, cmd + ' ' + op + ' ' + addr) != 'OK':
+                    raise ValueError('更新访问控制失败')
+    bus.policy = policy
+
+
+def ap_actions(bus, stop):
+    while not stop.is_set():
+        try:
+            event = bus.actions.get(timeout=.25)
+        except queue.Empty:
+            continue
+        if event['op'] == 'pbc':
+            try:
+                ok = bus.cfg.get('wps', False) and hostapd_command(bus, 'WPS_PBC') == 'OK'
+            except OSError:
+                ok = False
+            bus.write(json.dumps(dict(op='pbcResult', token=event['token'], ok=ok)).encode())
+        else:
+            try:
+                update_access(bus, event['access'])
+            except (ValueError, OSError):
+                bus.write(json.dumps(dict(op='error', reason='更新访问控制失败')).encode())
+
+
+def start_ap(cfg, path, resources, bus):
     dev = cfg['iface']
     lease = resources.enter_context(open('/tmp/wlantool-if-%d.lock' % socket.if_nametoindex(dev), 'a'))
     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -341,6 +416,19 @@ def start_ap(cfg, path, resources):
     gateway = str(net[-2])
     name = path + '/hostapd.conf'
     content = hostapd_config(cfg) + 'ctrl_interface=' + path + '/ctrl\n'
+    policy = bus.policy
+    allow = policy.get('whitelist', False)
+    for key, members in [('deny', set(policy.get('blocked', []))),
+                         ('accept', set(policy.get('allowed', [])))]:
+        filename = path + '/' + key
+        with open(filename, 'x') as stream:
+            for addr in sorted(members):
+                if not re.fullmatch('([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}', addr):
+                    raise ValueError('MAC地址无效')
+                stream.write(addr + '\n')
+        resources.callback(os.unlink, filename)
+        content += key + '_mac_file=' + filename + '\n'
+    content += 'macaddr_acl=' + ('1' if allow else '0') + '\n'
     with open(name, 'x', encoding='utf8') as conf:
         conf.write(content)
     resources.callback(os.unlink, name)
@@ -349,14 +437,68 @@ def start_ap(cfg, path, resources):
         resources.callback(cleanup, 'ip', 'link', 'set', dev, 'up')
     resources.callback(cleanup, 'iw', 'dev', dev, 'set', 'type', 'managed')
     resources.callback(cleanup, 'ip', 'link', 'set', dev, 'down')
-    process = subprocess.Popen(['hostapd', name])
+    if cfg.get('mac'):
+        with open('/sys/class/net/' + dev + '/address') as stream:
+            old_mac = stream.read().strip()
+        run('ip', 'link', 'set', dev, 'down')
+        run('ip', 'link', 'set', dev, 'address', cfg['mac'])
+        resources.callback(cleanup, 'ip', 'link', 'set', dev, 'address', old_mac)
+        resources.callback(cleanup, 'ip', 'link', 'set', dev, 'down')
+    process = subprocess.Popen(['hostapd', '-d', name] if allow else ['hostapd', name],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    messages = deque(maxlen=16)
+
+    def read_hostapd():
+        for raw in process.stdout:
+            text = raw.decode(errors='replace').rstrip()
+            line = text.lower()
+            if allow and ('not allowed' in line or 'not in accept' in line or 'denied' in line):
+                match = re.search(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', line)
+                if match:
+                    bus.write(json.dumps(dict(op='rejected', mac=match.group())).encode())
+            if not allow or any(word in line for word in ('ap-enabled', 'ap-disabled', 'error',
+                                                            'failed', 'unknown configuration', 'invalid')):
+                messages.append(text)
+                print(text, flush=True)
+
+    reader = threading.Thread(target=read_hostapd, daemon=True)
+    reader.start()
+
     def stop():
         if process.poll() is None:
             process.terminate()
-            process.wait(timeout=5)
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=1)
+        reader.join(timeout=1)
     resources.callback(stop)
+    # The control socket can exist while nl80211 is still setting up the radio.
+    deadline = clock() + 15
+    dfs_deadline = clock() + 660
+    state = '未就绪'
+    while True:
+        if process.poll() is not None:
+            reader.join(timeout=1)
+            raise RuntimeError(f'hostapd启动失败({process.returncode})：' + '\n'.join(messages))
+        try:
+            status = hostapd_command(bus, 'STATUS')
+            state = next((s[6:] for s in status.splitlines() if s.startswith('state=')), state)
+        except OSError:
+            pass
+        if state == 'ENABLED':
+            break
+        if state == 'DFS':
+            # Channel availability checks may take several minutes.
+            deadline = max(deadline, dfs_deadline)
+        if clock() >= deadline:
+            raise RuntimeError(f'hostapd启动超时({state})：' + '\n'.join(messages.copy()))
+        time.sleep(.1)
     addr = gateway+'/'+str(net.prefixlen)
-    run('ip', 'addr', 'add', addr, 'dev', dev)
+    addresses = run('ip', '-4', 'addr', 'show', 'dev', dev)
+    if addr not in re.findall(r'\binet\s+(\S+)', addresses):
+        run('ip', 'addr', 'add', addr, 'dev', dev)
     resources.callback(cleanup, 'ip', 'addr', 'del', addr, 'dev', dev)
     return process
 
@@ -399,6 +541,9 @@ def radio_monitor(bus, hw, leases, names, stop):
         # The channel uses a two-byte length. Publish only complete snapshots on the other side.
         header = dict(op='radio', iface=dev, state=status['state'], mac=status.get('bssid[0]', hw),
                       channel=status.get('channel'), freq=status.get('freq'))
+        if bus.cfg.get('wps'):
+            header['pbc'] = next((x.partition(': ')[2] for x in query(sock, 'WPS_GET_STATUS')
+                                  if x.startswith('PBC Status:')), '')
         for i in range(0, max(1, len(clients)), 24):
             bus.write(json.dumps(dict(header, first=i == 0, last=i+24 >= len(clients),
                                       clients=clients[i:i+24]), ensure_ascii=False).encode())
@@ -431,7 +576,7 @@ def packet_loop(bus, resources):
     ap = cfg['mode'] == 'ap'
     forwarding = ap
     if ap:
-        proc = start_ap(cfg, bus.path, resources)
+        proc = start_ap(cfg, bus.path, resources, bus)
         net = NET(cfg['v4'])
         prefix = NET(cfg['v6'])
         own = str(net[-2])
@@ -462,6 +607,10 @@ def packet_loop(bus, resources):
         bus.ask('link', v4=own, dns=cfg['dns'])
     link = resources.enter_context(socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)))
     link.bind((dev, 0))
+    with contextlib.suppress(OSError):
+        link.setsockopt(263, 23, 1)  # SOL_PACKET, PACKET_IGNORE_OUTGOING
+    local4 = socket.inet_aton(own)
+    header4 = b'\x08\x00'
     mac = link.getsockname()[4]
     hw = mac.hex(':')
     ident = int.from_bytes(bytes([mac[0] ^ 2]) + mac[1:3] + b'\xff\xfe' + mac[3:], 'big')
@@ -472,6 +621,7 @@ def packet_loop(bus, resources):
         stop = threading.Event()
         monitor = threading.Thread(target=radio_monitor, args=(bus, hw, clients, names, stop), daemon=True)
         monitor.start()
+        background(lambda: ap_actions(bus, stop))
         resources.callback(monitor.join, 1.5)
         resources.callback(stop.set)
 
@@ -528,7 +678,13 @@ def packet_loop(bus, resources):
         if isinstance(hostname, bytes):
             name = ''.join(c for c in hostname.decode('utf8', 'replace') if c.isprintable()).strip()
             if name:
-                names[source.hex(':')] = name[:64]
+                client_mac = source.hex(':')
+                if name in bus.policy.get('names', []):
+                    bus.write(json.dumps(dict(op='blockedName', mac=client_mac, name=name)).encode())
+                    with contextlib.suppress(OSError):
+                        hostapd_command(bus, 'DEAUTHENTICATE ' + client_mac)
+                    return
+                names[client_mac] = name[:64]
         asked = opts.get('requested_addr', pkt[BOOTP].ciaddr)
         wanted = '' if asked == '0.0.0.0' else asked
         try:
@@ -715,7 +871,13 @@ def packet_loop(bus, resources):
             reply = ARP(op=2, hwsrc=hw, psrc=dst, hwdst=source.hex(':'), pdst=src)
             emit(source, bytes(reply), typ)
             return
-        if typ == b'\x08\x00':
+        if typ == header4 and not ap:
+            if frame[:6] == mac and frame[30:34] == local4:
+                size = int.from_bytes(frame[16:18], 'big')
+                if 20 <= size <= len(frame)-14:
+                    bus.write(frame[14:14+size])
+            return
+        if typ == header4:
             off = 14 + (frame[14] & 15)*4
             if ap and frame[23] == 17 and frame[off:off+4] == b'\x00\x44\x00\x43':
                 return dhcp(frame, source)
@@ -730,7 +892,14 @@ def packet_loop(bus, resources):
             v6, size, network, local = True, 40 + int.from_bytes(frame[18:20], 'big'), prefix, own6
         else:
             return
-        if frame[:6] != mac or dst.is_multicast or not local or not 20 <= size <= len(frame)-14:
+        group = dst.is_multicast or (not v6 and dst in (net.broadcast_address, IP('255.255.255.255')))
+        if group and ap:
+            # ARP, DHCP and IPv6 neighbour discovery are handled above.
+            if not frame[0] & 1 or frame[20 if v6 else 23] != 17:
+                return
+        elif frame[:6] != mac or group:
+            return
+        if not local or not 20 <= size <= len(frame)-14:
             return
         if ap:
             if src not in network or str(dst) == local or str(src) == local:
@@ -747,9 +916,21 @@ def packet_loop(bus, resources):
 
     def send(data):
         v6 = data[0] >> 4 == 6
+        if not v6 and forwarding:
+            peer = nodes.get(socket.inet_ntoa(data[16:20]))
+            if peer:
+                emit(peer, data, header4)
+                return
         target = IP(data[24:40] if v6 else data[16:20])
         addr = str(target)
         if not forwarding or (v6 and not own6):
+            return
+        if ap and target.is_multicast:
+            dst = b'\x33\x33'+target.packed[-4:] if v6 else b'\x01\x00\x5e'+(int(target) & 0x7fffff).to_bytes(3, 'big')
+            emit(dst, data, b'\x86\xdd' if v6 else b'\x08\x00')
+            return
+        if ap and not v6 and target in (net.broadcast_address, IP('255.255.255.255')):
+            emit(b'\xff'*6, data, b'\x08\x00')
             return
         if not ap and (target not in (prefix if v6 else net) or (v6 and not on_link)):
             addr = routes.get(6) if v6 else cfg['gateway']
@@ -784,7 +965,10 @@ def packet_loop(bus, resources):
             for token, until in list(expires.items()):
                 if until < clock():
                     leave(token)
-        if select.select([link], [], [], .002 if bus.frames.empty() else 0)[0]:
+        readable = select.select([link, bus.wake], [], [], .05 if bus.frames.empty() else 0)[0]
+        if bus.wake in readable:
+            bus.wake.recv(65536)
+        if link in readable:
             data, info = link.recvfrom(65536)
             if info[2] != socket.PACKET_OUTGOING:
                 with contextlib.suppress(ValueError, KeyError, IndexError, struct.error, queue.Empty):

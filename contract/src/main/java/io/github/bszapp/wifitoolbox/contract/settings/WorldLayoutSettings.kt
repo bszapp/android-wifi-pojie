@@ -5,6 +5,7 @@ import io.github.bszapp.wifitoolbox.contract.world.modules.logicCalculator.Logic
 import io.github.bszapp.wifitoolbox.contract.world.modules.logicCalculator.LogicRow
 import io.github.bszapp.wifitoolbox.contract.world.modules.logicGenerator.LogicGeneratorConfiguration
 import io.github.bszapp.wifitoolbox.contract.world.modules.logicGenerator.LogicMatch
+import io.github.bszapp.wifitoolbox.contract.world.modules.isPipeNode
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleContract
 import io.github.bszapp.wifitoolbox.contract.world.modules.worldModuleKinds
 import org.json.JSONArray
@@ -103,16 +104,12 @@ private fun WorldLayout.validatePlacement() {
         val contract = worldModuleContract(m.kind)
         require(m.turns in 0..3 && m.name.isNotBlank())
         require(m.configuration?.javaClass == contract.defaultConfiguration?.javaClass)
-        val ports = contract.map.ports.values.flatten()
-        val w = ports.maxOfOrNull { abs(it.x) } ?: 0
-        val h = ports.maxOfOrNull { abs(it.y) } ?: 0
-        val swap = !contract.map.fixedRotation && m.turns % 2 != 0
-        val rx = if (swap) h else w
-        val ry = if (swap) w else h
-        for (dx in -rx..rx) for (dy in -ry..ry) occupy(m.x + dx, m.y + dy)
+        val box = contract.map.bounds(m.x, m.y, m.turns)
+        for (x in box.left..box.right) for (y in box.top..box.bottom) occupy(x, y)
     }
     require(pipes.all { it.cell.x in -8388607..8388607 && it.cell.y in -8388607..8388607 })
     validatePipeSpace(modules, belts.map { it.cell }, pipes.map { it.cell }, core)
+    for (node in modules) if (node.kind.isPipeNode) occupied.remove(WorldCell(node.x, node.y))
     for (belt in belts) occupy(belt.cell.x, belt.cell.y)
 }
 
@@ -249,13 +246,17 @@ private fun WorldConfiguration.json(): JSONObject = when (this) {
         .put("accessPoints", JSONArray().apply {
             for (ap in accessPoints) put(JSONObject().put("input", ap.input).put("segment", ap.segment.json())
                 .put("ssid", ap.ssid).put("passphrase", ap.passphrase).put("channel", ap.channel)
-                .put("band", ap.band.name).put("auth", ap.auth.name))
+                .put("band", ap.band.name).put("auth", ap.auth.name)
+                .put("mac", ap.mac).put("wps", ap.wps).put("pin", ap.pin))
         })
+        .put("access", JSONObject().put("whitelist", access.whitelist).put("allowed", JSONArray(access.allowed))
+            .put("blocked", JSONArray(access.blocked)).put("names", JSONArray(access.names)))
         .put("fixed", fixed).put("requestedV4", requestedV4).put("requestedV6", requestedV6)
         .put("forwards", JSONArray().apply {
             for (rule in forwards) put(JSONObject().put("protocol", rule.protocol).put("external", rule.external)
                 .put("destination", rule.destination).put("internal", rule.internalPort))
         })
+    is WorldConfiguration.Outlet -> JSONObject().put("source", source ?: JSONObject.NULL)
     is WorldConfiguration.Filter -> JSONObject().put("types", JSONArray(types.map { it.name }))
     is WorldConfiguration.Valve -> JSONObject().put("limit", limit ?: JSONObject.NULL)
     is LogicGeneratorConfiguration -> JSONObject().put("types", JSONArray(types.map { it.name })).put("match", match.name)
@@ -276,13 +277,18 @@ private fun JSONObject.configuration(default: WorldConfiguration?): WorldConfigu
                 val ap = aps.getJSONObject(i)
                 WirelessAccessPoint(ap.getString("input"), ap.getJSONObject("segment").segment(),
                     ap.getString("ssid"), ap.getString("passphrase"), HotspotBand.valueOf(ap.getString("band")),
-                    ap.getInt("channel"), HotspotAuth.valueOf(ap.getString("auth")))
+                    ap.getInt("channel"), HotspotAuth.valueOf(ap.getString("auth")),
+                    ap.optString("mac"), ap.optBoolean("wps"), ap.optString("pin"))
             } },
             getBoolean("fixed"), getString("requestedV4"), getString("requestedV6"),
             getJSONArray("forwards").let { rules -> List(rules.length()) { i ->
                 val rule = rules.getJSONObject(i)
                 PortForward(rule.getString("protocol"), rule.getInt("external"), rule.getString("destination"), rule.getInt("internal"))
-            } })
+            } }, optJSONObject("access")?.let { acl ->
+                fun strings(key: String) = acl.getJSONArray(key).let { list -> List(list.length()) { list.getString(it) } }
+                RouterAccess(acl.getBoolean("whitelist"), strings("allowed"), strings("blocked"), strings("names"))
+            } ?: RouterAccess())
+        is WorldConfiguration.Outlet -> WorldConfiguration.Outlet(if (isNull("source")) null else getString("source"))
         is WorldConfiguration.Filter -> WorldConfiguration.Filter(types())
         is WorldConfiguration.Valve -> WorldConfiguration.Valve(if (isNull("limit")) null else getInt("limit"))
         is LogicGeneratorConfiguration -> LogicGeneratorConfiguration(types(), LogicMatch.valueOf(getString("match")))

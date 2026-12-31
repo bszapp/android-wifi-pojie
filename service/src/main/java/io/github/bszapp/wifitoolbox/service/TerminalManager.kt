@@ -110,12 +110,17 @@ internal class TerminalManager(
     /** 容器安装管理器在执行目录删除时使用；库路径解析仍由本类执行。 */
     internal fun resolveTerminalBinaryForContainerManager(): File = resolveTerminalBinary()
 
-    private fun resolveTerminalBinary(): File {
-        terminalBinaryOverride?.let { return it() }
+    internal fun trustedApplication(): android.content.pm.ApplicationInfo {
         val trustedUid = trustedUidProvider()
         val api = requireNotNull(androidApiProvider()) { "AndroidApi 尚未初始化" }
         val application = api.getApplicationInfo(APP_PACKAGE, trustedUid / 100_000)
         require(application.uid == trustedUid) { "系统安装记录的应用 UID 与可信 UID 不一致" }
+        return application
+    }
+
+    private fun resolveTerminalBinary(): File {
+        terminalBinaryOverride?.let { return it() }
+        val application = trustedApplication()
         val nativeDirectory = requireNotNull(application.nativeLibraryDir) {
             "系统安装记录缺少原生库目录"
         }

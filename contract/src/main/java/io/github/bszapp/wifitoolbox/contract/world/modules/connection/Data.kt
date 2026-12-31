@@ -11,10 +11,15 @@ const val ConnectionTaskSlot = "connection"
 const val WpsTaskSlot = "wps"
 
 @Parcelize
+data class ConnectionSteps(
+    val secured: Boolean,
+    val stage: io.github.bszapp.wifitoolbox.contract.world.flow.ManagedConnectionStage,
+) : Parcelable
+
+@Parcelize
 data class WorldConnectionStart(
     val action: WorldAction,
     val ssid: String = "",
-    val networkId: Int = -1,
     val bssid: String = "",
     val credential: String = "",
     val localMac: String = "",

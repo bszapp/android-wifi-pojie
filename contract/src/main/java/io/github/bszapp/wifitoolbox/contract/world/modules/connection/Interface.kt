@@ -18,8 +18,6 @@ object ConnectionModule : WorldModuleContract {
     override val actions = setOf(
         ConnectionScanAction,
         ConnectAction,
-        ConnectSavedAction,
-        TestConnectionAction,
         DisconnectAction,
         WpsPbcAction,
         WpsPinAction,
@@ -47,8 +45,6 @@ val ConnectionConnectRecipe = WorldRecipe(
 )
 val ConnectionScanAction = WorldAction("connection.scan")
 val ConnectAction = WorldAction("connection.connect")
-val ConnectSavedAction = WorldAction("connection.connectSaved")
-val TestConnectionAction = WorldAction("connection.test")
 val DisconnectAction = WorldAction("connection.disconnect")
 val WpsPbcAction = WorldAction("connection.wpsPbc")
 val WpsPinAction = WorldAction("connection.wpsPin")

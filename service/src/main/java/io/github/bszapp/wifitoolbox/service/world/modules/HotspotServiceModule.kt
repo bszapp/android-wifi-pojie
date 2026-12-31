@@ -18,7 +18,22 @@ private class HotspotRuntime(private val host: WorldModuleHost) : WorldServiceMo
     @Volatile private var publishedEdges = emptyList<NetworkEdge>()
     private val outlets = contract.outlets.map { NetworkOutlet(host, it, router) }
     private val edges = mutableMapOf<String, NetworkEdge>()
-    private var current: HotspotConfig? = null
+    private val pending = java.util.concurrent.ConcurrentSkipListSet<String>()
+
+    private fun admission(mac: String, deviceName: String?) {
+        if (deviceName == null) {
+            if (current?.access?.whitelist == true) pending.add(mac)
+            return
+        }
+        host.updateConfiguration { config ->
+            val router = config as HotspotConfig
+            val policy = router.access
+            if (policy.whitelist || deviceName !in policy.names || policy.blocked.any { it.equals(mac, true) }) router
+            else router.copy(access = policy.copy(blocked = policy.blocked + mac))
+        }
+    }
+
+    @Volatile private var current: HotspotConfig? = null
     private var available = false
     @Volatile private var state = WorldModuleRoutingState()
 
@@ -29,9 +44,18 @@ private class HotspotRuntime(private val host: WorldModuleHost) : WorldServiceMo
     }
 
     override fun request(request: Parcelable, attachment: ParcelFileDescriptor?): ParcelFileDescriptor? {
-        if (request !is ReadRouterStatus) return null
         require(attachment == null)
-        return PagedDataTransport.encode(router.status(publishedEdges.mapNotNull { it.radioStatus() }))
+        if (request is StartRouterPbc) {
+            require(current?.accessPoints?.any { it.input == request.input && it.wps && it.segment.enabled } == true)
+            val edge = publishedEdges.find { it.radioStatus()?.input == request.input } ?: error("接入点未就绪")
+            edge.startPbc()
+            return PagedDataTransport.encode(request)
+        }
+        if (request !is ReadRouterStatus) return null
+        val policy = current?.access ?: RouterAccess()
+        val known = policy.allowed.mapTo(hashSetOf()) { it.lowercase() }
+        val waiting = if (policy.whitelist) pending.filterNot { it in known } else emptyList()
+        return PagedDataTransport.encode(router.status(publishedEdges.mapNotNull { it.radioStatus() }).copy(pending = waiting))
     }
 
     override fun routingState(): WorldModuleRoutingState {
@@ -59,6 +83,8 @@ private class HotspotRuntime(private val host: WorldModuleHost) : WorldServiceMo
         if (current?.forwards != config.forwards) router.manual(config.forwards)
         outlets.forEachIndexed { i, outlet -> if (current?.outputs?.get(i) != config.outputs[i]) outlet.close() }
         val rejected = router.reserveGateways(active.values.map { it.segment })
+        if (!config.access.whitelist) pending.clear()
+        pending.removeAll(config.access.allowed.map { it.lowercase() }.toSet())
         current = config
         outlets.forEachIndexed { i, outlet -> outlet.update(config.outputs[i]) }
         val sources = host.flows.inputs("wan")
@@ -77,8 +103,10 @@ private class HotspotRuntime(private val host: WorldModuleHost) : WorldServiceMo
                 errors += "${name}的网关地址已被占用"
                 continue
             }
-            val edge = edges.getOrPut(name) { NetworkEdge(host, router) }
-            edge.hotspot(name, ap)
+            val edge = edges.getOrPut(name) { NetworkEdge(host, router, ::admission) }
+            val access = config.access
+            edge.hotspot(name, ap, if (access.whitelist) RouterAccess(true, access.allowed)
+                else access.copy(allowed = emptyList()))
             edge.failure?.let { errors += "${name}，$it" }
         }
         publishedEdges = edges.values.toList()

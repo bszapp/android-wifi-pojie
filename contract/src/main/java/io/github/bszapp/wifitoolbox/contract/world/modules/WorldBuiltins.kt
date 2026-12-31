@@ -44,6 +44,13 @@ object LogisticsBridgeModule : BuiltinContract("logisticsBridge", "物流桥") {
     )
 }
 
+object PipeBridgeModule : BuiltinContract("pipeBridge", "管道桥") {
+    override val ports = PipeJunctionModule.ports
+    override val map = LogisticsBridgeModule.map.copy(sprite = "pipeBridge")
+}
+
+val ModuleKind.isPipeNode get() = this == PipeJunctionModule.kind || this == PipeBridgeModule.kind
+
 object FilterModule : BuiltinContract("filter", "过滤器") {
     override val ports = listOf(WorldModulePort("a", LINE, LEFT), WorldModulePort("b", LINE, RIGHT))
     override val map = WorldModuleMap(
@@ -82,3 +89,23 @@ object ControlValveModule : BuiltinContract("controlValve", "逻辑控制阀") {
         ),
     )
 }
+
+object WarehouseSource : BuiltinContract("warehouseSource", "存取线源桩") {
+    override val ports = emptyList<WorldModulePort>()
+    override val map = WorldModuleMap(kind.id, emptyMap(), width = 4, height = 4)
+}
+
+object WarehouseSegment : BuiltinContract("warehouseSegment", "存取线基段") {
+    override val ports = emptyList<WorldModulePort>()
+    override val map = WorldModuleMap(kind.id, emptyMap(), width = 8, height = 4)
+}
+
+object WarehouseOutlet : BuiltinContract("warehouseOutlet", "仓库取货口") {
+    override val ports = listOf(WorldModulePort("out", OUTPUT))
+    override val map = WorldModuleMap(kind.id, mapOf(
+        "out" to listOf(WorldModuleMapSocket(0, 0, WorldBeltEdge.SOUTH))
+    ), width = 3, height = 1)
+    override val defaultConfiguration = WorldConfiguration.Outlet()
+}
+
+val warehouseKinds = listOf(WarehouseSource.kind, WarehouseSegment.kind, WarehouseOutlet.kind)

@@ -139,7 +139,6 @@ interface WifiListDefaultActions : WifiListPageActions {
     fun openWpsPin(ssid: String)
 }
 
-private const val CONFIRMATION_DIALOG_TEST_DELAY_MILLIS = 1_000L
 
 @Composable
 fun WifiListContent(
@@ -172,8 +171,6 @@ fun WifiListContent(
             dismissConnectSheet = false
             connectSheetContent = ConnectWifiSheetContent.Network(
                 ssid = network.ssid,
-                hasSavedConfiguration = savedWifiList?.networks.orEmpty().any { it.SSID?.removeSurrounding("\"") == network.ssid },
-                allowNetworkCardTest = true,
                 initialPassword = network.password,
             )
             supported.consumeWifiQrNetwork()
@@ -276,8 +273,9 @@ fun WifiListContent(
                                         dismissConnectSheet = false
                                         connectSheetContent = ConnectWifiSheetContent.Network(
                                             ssid = group.ssid,
-                                            hasSavedConfiguration = group.savedWifiList.isNotEmpty(),
-                                            allowNetworkCardTest = true,
+                                            initialPassword = group.savedWifiList.asSequence()
+                                                .mapNotNull { it.preSharedKey?.removeSurrounding("\"") }
+                                                .firstOrNull { it.isNotEmpty() && it != "*" }.orEmpty(),
                                         )
                                     }
                                 },
@@ -324,110 +322,22 @@ fun WifiListContent(
             isSubmitting = isSubmittingTask,
             dismissRequested = dismissConnectSheet,
             onSubmit = { submission ->
-                val savedConfigurationTest =
-                    submission as? ConnectWifiSheetSubmission.TestConnectivity
                 val network = content as? ConnectWifiSheetContent.Network
-                if (
-                    savedConfigurationTest != null &&
-                    network?.hasSavedConfiguration == true
-                ) {
-                    scope.launch {
-                        delay(
-                            CONFIRMATION_DIALOG_TEST_DELAY_MILLIS,
-                        )
-                        supported.confirmSavedConfigurationConnectivityTest(
-                            sheetInstanceId = connectSheetInstanceId,
-                            ssid = network.ssid,
-                            password = savedConfigurationTest.password,
-                            config = savedConfigurationTest.config,
-                        )
-                    }
-                } else if (!isSubmittingTask) {
+                if (network != null && submission is ConnectWifiSheetSubmission.SaveAndConnect && !isSubmittingTask) {
                     isSubmittingTask = true
                     scope.launch {
-                        when (submission) {
-                            is ConnectWifiSheetSubmission.UseSavedNetwork -> {
-                                val configuration = content as? ConnectWifiSheetContent.Configuration
-                                if (configuration != null) {
-                                    runCatching {
-                                        supported.startSavedNetworkConnectTask(
-                                            networkId = configuration.networkId,
-                                            type = ConnectWifiTaskType.USE_SAVED_NETWORK,
-                                            config = submission.config,
-                                        )
-                                    }.onSuccess { taskId ->
-                                        inlineConnectTaskId = taskId
-                                        onInlineConnectTaskChanged(taskId)
-                                        connectSheetContent = ConnectWifiSheetContent.Task
-                                    }
-                                }
+                        try {
+                            runCatching {
+                                val networkId = supported.saveWifiNetwork(network.ssid, submission.password)
+                                supported.startSavedNetworkConnectTask(networkId, ConnectWifiTaskType.CONNECT_TO_NETWORK, submission.config)
+                            }.onSuccess { taskId ->
+                                inlineConnectTaskId = taskId
+                                onInlineConnectTaskChanged(taskId)
+                                connectSheetContent = ConnectWifiSheetContent.Task
                             }
-                            is ConnectWifiSheetSubmission.TestConnectivity -> {
-                                val network = content as? ConnectWifiSheetContent.Network
-                                if (network != null) {
-                                    runCatching {
-                                        supported.startTemporaryNetworkConnectTask(
-                                            ssid = network.ssid,
-                                            password = submission.password,
-                                            config = submission.config,
-                                        )
-                                    }.onSuccess { taskId ->
-                                        inlineConnectTaskId = taskId
-                                        onInlineConnectTaskChanged(taskId)
-                                        connectSheetContent = ConnectWifiSheetContent.Task
-                                    }
-                                }
-                            }
-                            is ConnectWifiSheetSubmission.NetworkCardTest -> {
-                                val network = content as? ConnectWifiSheetContent.Network
-                                if (network != null) {
-                                    runCatching {
-                                        supported.startNetworkCardConnectTask(
-                                            ssid = network.ssid,
-                                            passwords = submission.passwords,
-                                            mac = submission.mac,
-                                            name = submission.name,
-                                            config = submission.config,
-                                        )
-                                    }.onSuccess { taskId ->
-                                        inlineConnectTaskId = taskId
-                                        onInlineConnectTaskChanged(taskId)
-                                        connectSheetContent = ConnectWifiSheetContent.Task
-                                    }
-                                }
-                            }
-                            is ConnectWifiSheetSubmission.SaveOnly -> {
-                                val network = content as? ConnectWifiSheetContent.Network
-                                if (network != null) {
-                                    runCatching {
-                                        supported.saveWifiNetwork(network.ssid, submission.password)
-                                    }.onSuccess {
-                                        dismissConnectSheet = true
-                                    }
-                                }
-                            }
-                            is ConnectWifiSheetSubmission.SaveAndConnect -> {
-                                val network = content as? ConnectWifiSheetContent.Network
-                                if (network != null) {
-                                    runCatching {
-                                        val networkId = supported.saveWifiNetwork(
-                                            network.ssid,
-                                            submission.password,
-                                        )
-                                        supported.startSavedNetworkConnectTask(
-                                            networkId = networkId,
-                                            type = ConnectWifiTaskType.CONNECT_TO_NETWORK,
-                                            config = submission.config,
-                                        )
-                                    }.onSuccess { taskId ->
-                                        inlineConnectTaskId = taskId
-                                        onInlineConnectTaskChanged(taskId)
-                                        connectSheetContent = ConnectWifiSheetContent.Task
-                                    }
-                                }
-                            }
+                        } finally {
+                            isSubmittingTask = false
                         }
-                        isSubmittingTask = false
                     }
                 }
             },

@@ -36,7 +36,21 @@ android {
     }
 }
 
+// System API signatures are only needed by the compiler. Never package framework classes.
+val compileNetworkApi = tasks.register<JavaCompile>("compileNetworkApi") {
+    source("src/systemApi")
+    classpath = files(androidComponents.sdkComponents.bootClasspath)
+    destinationDirectory.set(layout.buildDirectory.dir("network-api/classes"))
+    options.release.set(17)
+}
+val networkApi = tasks.register<Jar>("networkApi") {
+    archiveFileName.set("network-api.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("network-api"))
+    from(compileNetworkApi.flatMap { it.destinationDirectory })
+}
+
 dependencies {
+    compileOnly(files(networkApi))
     implementation(project(":contract"))
     implementation(libs.kotlinx.coroutines.core)
 

@@ -37,7 +37,7 @@ import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
 
 internal enum class RouterSection(val title: String) {
-    HOME("路由器"), DEVICES("接入设备"), WAN("上游网络"), WIFI("WiFi设置"),
+    ACCESS("访问控制"), HOME("路由器"), DEVICES("接入设备"), WAN("上游网络"), WIFI("WiFi设置"),
     LAN("管口设置"), FORWARDS("端口转发"), RULE("转发规则")
 }
 
@@ -112,7 +112,7 @@ internal fun RouterBody(controller: IWorldController, page: RouterPage, module: 
             val body = Modifier.widthIn(max = 680.dp).fillMaxSize()
             val footer = bottom + 20.dp
             if (page.section == RouterSection.DEVICES) {
-                DeviceList(body, info, config, failure, footer)
+                DeviceList(controller, page, body, info, module, config, failure, footer)
             } else Column(body.verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)
                 .padding(top = 8.dp, bottom = footer), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (page.section == RouterSection.HOME) {
@@ -122,6 +122,7 @@ internal fun RouterBody(controller: IWorldController, page: RouterPage, module: 
                 failure?.let { Message(it, true) }
                 when (page.section) {
                     RouterSection.HOME -> RouterMenu(module, config, info)
+                    RouterSection.ACCESS -> AccessSettings(controller, page, config, info)
                     RouterSection.FORWARDS -> ForwardList(page, config)
                     else -> RouterSettings(controller, page, module, config, info) {
                         if (navigator.current() == page) navigator.pop()
@@ -184,7 +185,7 @@ private fun NetworkOverview(info: RouterStatus?, module: WorldModule, config: Ho
             }
             Row {
                 for (i in 0..2) {
-                    val section = listOf(RouterSection.WAN, RouterSection.LAN, RouterSection.DEVICES)[i]
+                    val section = if (i == 0) RouterSection.WAN else RouterSection.DEVICES
                     val enabled = when (i) { 0 -> uplink; 1 -> module.error == null; else -> (clients ?: 0) > 0 }
                     val ink = if (i == 1 && module.error != null) colorScheme.error else if (enabled) primary else muted
                     val action = if (i == 1) Modifier else Modifier.clickable { navigator.push(RouterPage(module.id, section)) }
@@ -217,10 +218,10 @@ private fun NetworkOverview(info: RouterStatus?, module: WorldModule, config: Ho
                             }
                         }
                         Spacer(Modifier.height(10.dp))
-                        Text(listOf("上游网络","路由器","接入设备")[i], fontWeight = FontWeight.Medium, fontSize = 16.sp)
+                        Text(listOf("上游设置","路由器","接入设备")[i], color = if (i == 1) colorScheme.onSurface else primary, fontWeight = FontWeight.Medium, fontSize = 16.sp)
                         Text(when (i) {
-                            0 -> when { info == null -> idle; !uplink -> "未连接"; info.exitV4 != null -> "已接入"; else -> "局域网" }
-                            1 -> when { module.error != null -> "异常"; info == null -> idle; !uplink -> "本地组网"; else -> "已连接" }
+                            0 -> when { info == null -> idle; !uplink -> "未连接"; else -> info.ipv4.orEmpty() }
+                            1 -> when { module.error != null -> "异常"; info == null -> idle; info.exitV6 != null -> "双栈出口"; info.exitV4 != null -> "IPv4出口"; else -> "局域网" }
                             else -> when { clients == null -> idle; waiting -> "状态不全"; else -> "${clients}台在线" }
                         }, color = colorScheme.onSurfaceVariantSummary, fontSize = 13.sp, textAlign = TextAlign.Center)
                     }
@@ -235,14 +236,6 @@ private fun RouterMenu(module: WorldModule, config: HotspotConfig, info: RouterS
     val navigator = LocalNavigator.current
     fun open(section: RouterSection, input: String = "", index: Int = -1) =
         navigator.push(RouterPage(module.id, section, input, index))
-    Card(Modifier.fillMaxWidth()) {
-        ArrowPreference(title = "接入设备", summary = info?.let { data ->
-            val online = data.devices.filter { it.online }
-            "无线${online.count { it.mac != null }}台，管线${data.wired.size}台"
-        }, onClick = { open(RouterSection.DEVICES) })
-        ArrowPreference(title = "上游网络", summary = info?.ipv4 ?: if (config.fixed) "固定IP" else "自动分配IP",
-            onClick = { open(RouterSection.WAN) })
-    }
     val interfaces = (module.interfaceInputs + config.accessPoints.map { it.input }).distinct()
     SmallTitle(text = "无线网络")
     Card(Modifier.fillMaxWidth()) {
@@ -256,6 +249,12 @@ private fun RouterMenu(module: WorldModule, config: HotspotConfig, info: RouterS
                     color = if (radio?.state == "ENABLED") colorScheme.primary else colorScheme.onSurfaceVariantSummary) },
                 onClick = { open(RouterSection.WIFI, input) })
         }
+    }
+    Card(Modifier.fillMaxWidth()) {
+        val pending = info?.pending.orEmpty().size
+        ArrowPreference(title = "访问控制", summary = if (config.access.whitelist) "仅允许白名单设备" else "允许黑名单以外的设备",
+            endActions = { if (pending > 0) Text("${pending}台待批准", color = colorScheme.primary) },
+            onClick = { open(RouterSection.ACCESS) })
     }
     SmallTitle(text = "局域网")
     Card(Modifier.fillMaxWidth()) {
@@ -279,12 +278,14 @@ private fun elapsed(seconds: Long): String = buildString {
 }
 
 @Composable
-private fun DeviceList(modifier: Modifier, info: RouterStatus?, config: HotspotConfig, error: String?, bottom: Dp) {
+private fun DeviceList(controller: IWorldController, page: RouterPage, modifier: Modifier, info: RouterStatus?, module: WorldModule, config: HotspotConfig, error: String?, bottom: Dp) {
     val devices = info?.devices.orEmpty()
     LazyColumn(modifier, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = bottom),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (info == null) item { Message(error ?: "正在读取设备", error != null) }
-        if (info != null && devices.isEmpty()) item { BasicComponent(title = "暂无接入设备") }
+        val unknown = config.accessPoints.filter { it.segment.enabled && it.input in module.interfaceInputs && info.radio(it.input) == null }
+        if (info != null && unknown.isNotEmpty()) item { Message("未取得无线设备列表，" + unknown.joinToString("、") { it.input }) }
+        if (info != null && devices.isEmpty() && unknown.isEmpty()) item { BasicComponent(title = "暂无接入设备") }
         for (online in listOf(true, false)) {
             val group = devices.filter { it.online == online }
             if (group.isEmpty()) continue
@@ -301,6 +302,7 @@ private fun DeviceList(modifier: Modifier, info: RouterStatus?, config: HotspotC
                     device.mac?.let { Detail("MAC地址", it.uppercase()) }
                     if (device.addresses.isEmpty()) Detail("IP地址", "暂无地址")
                     device.addresses.forEach { Detail(if (':' in it) "IPv6" else "IPv4", it) }
+                    if (device.mac != null) DeviceAccessAction(controller, page, device, config)
                     Spacer(Modifier.height(12.dp))
                 }
             }

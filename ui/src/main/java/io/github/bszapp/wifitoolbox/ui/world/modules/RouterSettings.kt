@@ -8,6 +8,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import io.github.bszapp.wifitoolbox.contract.world.*
+import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -128,15 +131,20 @@ internal fun RouterSettings(controller: IWorldController, page: RouterPage, modu
 private fun NetworkFields(current: NetworkSegment, enabled: Boolean, wireless: Boolean): () -> NetworkSegment {
     var ipv4 by rememberSaveable { mutableStateOf(current.ipv4) }
     var ipv6 by rememberSaveable { mutableStateOf(current.ipv6) }
-    SmallTitle(text = "地址分配")
-    Field("IPv4网段", ipv4) { ipv4 = it }
-    Field("IPv6网段", ipv6) { ipv6 = it }
+    var expanded by rememberSaveable { mutableStateOf(!wireless) }
+    if (wireless) Card(Modifier.fillMaxWidth()) {
+        ArrowPreference(title = "网段与网关", summary = ipv4, onClick = { expanded = !expanded })
+    }
+    if (expanded) {
+        Field("IPv4网段", ipv4) { ipv4 = it }
+        Field("IPv6网段", ipv6) { ipv6 = it }
+    }
     fun prefix(value: String, bits: Int) = runCatching { NetworkPrefix(value.trim(), bits) }.getOrNull()
     val v4 = remember(ipv4) { prefix(ipv4, 32) }
     val v6 = remember(ipv6) { prefix(ipv6, 128) }
     if (v4 == null) Message("IPv4网段格式示例：192.168.1.0/24", true)
     if (v6 == null) Message("IPv6网段格式示例：fd50::/64", true)
-    if (wireless && v4 != null && v6 != null) Details {
+    if (wireless && expanded && v4 != null && v6 != null) Details {
         Detail("IPv4网关", v4.last().hostAddress.orEmpty())
         Detail("IPv6网关", v6.last().hostAddress.orEmpty())
     }
@@ -157,6 +165,10 @@ private fun WiFiSettings(controller: IWorldController, page: RouterPage, module:
     var auth by rememberSaveable { mutableStateOf(ap.auth) }
     var band by rememberSaveable { mutableStateOf(ap.band) }
     var channel by rememberSaveable { mutableIntStateOf(ap.channel) }
+    var mac by rememberSaveable { mutableStateOf(ap.mac) }
+    var wps by rememberSaveable { mutableStateOf(ap.wps) }
+    var pin by rememberSaveable { mutableStateOf(ap.pin) }
+    var advanced by rememberSaveable { mutableStateOf(false) }
     Details {
         Detail("当前状态", radioState(ap, module, radio))
         if (radio != null) {
@@ -182,12 +194,22 @@ private fun WiFiSettings(controller: IWorldController, page: RouterPage, module:
     }
     Field("WiFi名称", ssid) { ssid = it }
     if (auth != HotspotAuth.OPEN) Field("WiFi密码", password) { password = it }
+    Card(Modifier.fillMaxWidth()) {
+        SwitchPreference(title = "WPS配网", checked = wps, onCheckedChange = { wps = it })
+        if (wps && ap.wps && radio?.state == "ENABLED") PbcAction(controller, page, radio)
+        ArrowPreference(title = "接入点MAC地址", summary = mac.ifBlank { "使用网卡地址" }, onClick = { advanced = !advanced })
+    }
+    if (advanced) Field("MAC地址，留空使用网卡地址", mac) { mac = it }
+    if (wps) {
+        Field("固定PIN，留空仅用按钮配网", pin, true) { pin = it }
+        if (!ap.wps || !ap.segment.enabled) Message("保存并开启WiFi后可开始按钮配网")
+    }
     val range = NetworkFields(ap.segment, enabled, true)
     val removable = input !in module.interfaceInputs && config.accessPoints.any { it.input == input }
     SaveActions(controller, page, done, if (removable) "删除网卡配置" else null,
         remove = { latest -> latest.copy(accessPoints = latest.accessPoints.filterNot { it.input == input }) }) { latest ->
         val next = WirelessAccessPoint(input, range(), ssid, if (auth == HotspotAuth.OPEN) "" else password,
-            band, channel, auth)
+            band, channel, auth, mac.trim().lowercase(), wps, pin.trim())
         val profiles = latest.accessPoints.toMutableList()
         val index = profiles.indexOfFirst { it.input == input }
         if (index == -1) profiles.add(next) else profiles[index] = next
@@ -241,5 +263,138 @@ private fun RuleSettings(controller: IWorldController, page: RouterPage, config:
         remove = { latest -> latest.copy(forwards = rules(latest).apply { removeAt(page.index) }) }) { latest ->
         val next = PortForward(protocol, external.toIntOrNull() ?: 0, target.trim(), inside.toIntOrNull() ?: 0)
         latest.copy(forwards = rules(latest).apply { if (old == null) add(next) else set(page.index, next) })
+    }
+}
+
+@Composable
+private fun PbcAction(controller: IWorldController, page: RouterPage, radio: RouterRadio) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val active = radio.pbc.equals("Active", true)
+    TextButton(text = if (active) "等待设备配网" else if (busy) "正在启动" else "开始PBC配网",
+        modifier = Modifier.fillMaxWidth().padding(12.dp), enabled = !busy && !active, onClick = {
+            busy = true
+            error = null
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        PagedDataTransport.decode(controller.transact(page.id, StartRouterPbc(page.input)), StartRouterPbc::class.java)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = e.message ?: "启动配网失败"
+                } finally {
+                    busy = false
+                }
+            }
+        })
+    error?.let { Message(it, true) }
+}
+
+@Composable
+private fun AccessChange(controller: IWorldController, page: RouterPage,
+                         content: @Composable (Boolean, ((RouterAccess) -> RouterAccess) -> Unit) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    content(busy) { change ->
+        if (!busy) {
+            busy = true
+            error = null
+            scope.launch {
+                try {
+                    val latest = controller.snapshot.value?.modules?.find { it.id == page.id }?.configuration as? HotspotConfig
+                        ?: error("路由器不可用")
+                    val value = latest.copy(access = change(latest.access))
+                    if (latest != value) controller.patch(WorldPatch(configureModules = listOf(WorldModuleConfiguration(page.id, value))))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = e.message ?: "更新访问控制失败"
+                } finally {
+                    busy = false
+                }
+            }
+        }
+    }
+    error?.let { Message(it, true) }
+}
+
+@Composable
+internal fun DeviceAccessAction(controller: IWorldController, page: RouterPage, device: RouterClient, config: HotspotConfig) {
+    val mac = device.mac ?: return
+    val policy = config.access
+    AccessChange(controller, page) { busy, update ->
+        Row(Modifier.padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (policy.whitelist) {
+                if (mac in policy.allowed) TextButton(text = "移出白名单", enabled = !busy,
+                    modifier = Modifier.weight(1f), onClick = { update { it.copy(allowed = it.allowed - mac) } })
+                return@Row
+            }
+            if (mac !in policy.blocked) TextButton(text = "拉黑MAC", enabled = !busy, modifier = Modifier.weight(1f),
+                onClick = { update { it.copy(blocked = (it.blocked + mac).distinct()) } })
+            if (device.name.isNotBlank() && device.name !in policy.names) TextButton(text = "拉黑设备名", enabled = !busy,
+                modifier = Modifier.weight(1f), onClick = { update {
+                    it.copy(names = (it.names + device.name).distinct(), blocked = (it.blocked + mac).distinct())
+                } })
+        }
+    }
+}
+
+@Composable
+internal fun AccessSettings(controller: IWorldController, page: RouterPage, config: HotspotConfig, info: RouterStatus?) {
+    val access = config.access
+    AccessChange(controller, page) { busy, update ->
+        Card(Modifier.fillMaxWidth()) {
+            SwitchPreference(title = "白名单模式", summary = if (access.whitelist) "只允许白名单中的设备，黑名单已暂停" else "所有WiFi只执行黑名单",
+                checked = access.whitelist, enabled = !busy,
+                onCheckedChange = { enabled -> update { it.copy(whitelist = enabled) } })
+        }
+        if (access.whitelist) {
+            SmallTitle(text = "待批准设备")
+            Card(Modifier.fillMaxWidth()) {
+                if (info?.pending.isNullOrEmpty()) BasicComponent(title = if (info == null) "正在读取" else "暂无申请")
+                info?.pending?.forEach { mac ->
+                    BasicComponent(title = mac.uppercase(), endActions = {
+                        TextButton(text = "允许", enabled = !busy, onClick = {
+                            update { it.copy(allowed = (it.allowed + mac).distinct()) }
+                        })
+                    })
+                }
+            }
+        }
+        var kind by rememberSaveable(access.whitelist) { mutableIntStateOf(if (access.whitelist) 2 else 0) }
+        var input by rememberSaveable(access.whitelist) { mutableStateOf("") }
+        val choices = listOf("MAC黑名单", "设备名黑名单", "MAC白名单")
+        if (!access.whitelist) Card(Modifier.fillMaxWidth()) {
+            OverlayDropdownPreference(title = "编辑名单", items = choices.take(2), selectedIndex = kind,
+                onSelectedIndexChange = { kind = it; input = "" })
+        }
+        if (kind == 1) Message("DHCP设备名完全匹配时断开连接，并将对应MAC加入黑名单")
+        val values = when (kind) { 0 -> access.blocked; 1 -> access.names; else -> access.allowed }
+        fun change(value: String, add: Boolean) {
+            val selected = kind
+            update { latest ->
+                fun List<String>.edited() = if (add) (this + value).distinct() else this - value
+                when (selected) {
+                    0 -> latest.copy(blocked = latest.blocked.edited())
+                    1 -> latest.copy(names = latest.names.edited())
+                    else -> latest.copy(allowed = latest.allowed.edited())
+                }
+            }
+        }
+        Field(if (kind == 1) "DHCP设备名" else "MAC地址", input) { input = it }
+        TextButton(text = "添加到${choices[kind]}", enabled = !busy && input.isNotBlank(),
+            modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary(),
+            onClick = { change(if (kind == 1) input.trim() else input.trim().lowercase(), true) })
+        if (values.isNotEmpty()) Card(Modifier.fillMaxWidth()) {
+            values.forEach { value ->
+                BasicComponent(title = if (kind == 1) value else value.uppercase(), endActions = {
+                    TextButton(text = "移除", enabled = !busy, onClick = { change(value, false) })
+                })
+            }
+        }
     }
 }

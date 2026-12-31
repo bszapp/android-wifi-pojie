@@ -46,8 +46,10 @@ data class WorldModuleMap(
     val internalPortGroups: List<List<String>> = emptyList(),
     val fixedRotation: Boolean = false,
     val inlineValve: Boolean = false,
+    val width: Int = 1 + 2 * (ports.values.flatten().maxOfOrNull { kotlin.math.abs(it.x) } ?: 0),
+    val height: Int = 1 + 2 * (ports.values.flatten().maxOfOrNull { kotlin.math.abs(it.y) } ?: 0),
 ) {
-    val singleCell: Boolean = ports.values.all { sockets -> sockets.all { it.x == 0 && it.y == 0 } }
+    val singleCell = width == 1 && height == 1
 }
 
 data class WorldMappedSocket(
@@ -102,6 +104,7 @@ fun WorldModuleContract.physicalPortIndices(portId: String): List<Int> =
 
 val worldModuleContracts: List<WorldModuleContract> = listOf(
     AndroidNetworkModule,
+    AndroidControlModule, NetworkAccessModule, NetworkConverterModule,
     NetworkInterfaceModule,
     CardManagerModule,
     ScannerModule,
@@ -110,7 +113,9 @@ val worldModuleContracts: List<WorldModuleContract> = listOf(
     CaptureModule,
     JunctionModule,
     PipeJunctionModule,
+    PipeBridgeModule,
     HotspotModule,
+    WarehouseSource, WarehouseSegment, WarehouseOutlet,
     LogisticsBridgeModule,
     FilterModule,
     OneWayValveModule,

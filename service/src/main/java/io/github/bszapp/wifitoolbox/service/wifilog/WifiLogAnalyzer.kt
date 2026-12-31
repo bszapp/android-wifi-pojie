@@ -158,6 +158,11 @@ internal class WifiLogAnalyzer(
         return AutoCloseable { synchronized(lock) { attemptListeners -= listener } }
     }
 
+    fun subscribeIp(listener: (WifiIpLog, CapturedLogEntry) -> Unit): AutoCloseable =
+        recorder.subscribeCapturedEntries { record ->
+            WifiIpLog.parse(record.tag, record.message)?.let { listener(it, record) }
+        }
+
     fun latestId(): Long = recorder.latestId()
 
     override fun close() {
@@ -280,3 +285,20 @@ internal data class WifiLogObservation(
     val associationStartId: Long,
     val associationStartedAtMillis: Long,
 )
+
+/** ConnectivityService的网络编号只标识本次系统连接，与已保存WiFi配置编号无关。 */
+internal data class WifiIpLog(val network: Int?, val connected: Boolean) {
+    companion object {
+        private val wifiState = Regex(
+            """\[(\d+) WIFI]\s+EVENT_NETWORK_INFO_CHANGED, going from CONNECTING to (CONNECTING|CONNECTED)\b""",
+        )
+
+        fun parse(tag: String, message: String): WifiIpLog? = when (tag) {
+            "DhcpClient" -> if (message.startsWith("Confirmed lease:")) WifiIpLog(null, false) else null
+            "ConnectivityService" -> wifiState.find(message)?.let {
+                WifiIpLog(it.groupValues[1].toIntOrNull() ?: return null, it.groupValues[2] == "CONNECTED")
+            }
+            else -> null
+        }
+    }
+}

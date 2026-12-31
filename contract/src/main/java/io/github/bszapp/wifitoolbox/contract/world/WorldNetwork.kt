@@ -77,6 +77,22 @@ enum class HotspotAuth(val title: String) {
     WPA_WPA2("WPA/WPA2"), WPA2_WPA3("WPA2/WPA3"), WPA_WPA2_WPA3("WPA/WPA2/WPA3")
 }
 
+fun validRouterMac(mac: String) = mac.matches(Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")) &&
+    mac != "00:00:00:00:00:00" && mac.take(2).toInt(16) and 1 == 0
+
+@Parcelize
+data class RouterAccess(
+    val whitelist: Boolean = false,
+    val allowed: List<String> = emptyList(),
+    val blocked: List<String> = emptyList(),
+    val names: List<String> = emptyList(),
+) : Parcelable {
+    init {
+        require((allowed + blocked).all(::validRouterMac)) { "请输入有效的单播MAC地址" }
+        require(names.all { it.isNotBlank() && it.length <= 255 && it.none(Char::isISOControl) }) { "设备名称无效" }
+    }
+}
+
 @Parcelize
 data class WirelessAccessPoint(
     val input: String,
@@ -86,8 +102,20 @@ data class WirelessAccessPoint(
     val band: HotspotBand = HotspotBand.BAND_24,
     val channel: Int = 6,
     val auth: HotspotAuth = HotspotAuth.WPA2,
+    val mac: String = "",
+    val wps: Boolean = false,
+    val pin: String = "",
 ) : Parcelable {
     init {
+        require(mac.isEmpty() || validRouterMac(mac)) { "请输入有效的单播MAC地址" }
+        if (wps) {
+            require(auth.name.split('_').contains("WPA2")) { "WPS需要包含WPA2的认证方式" }
+            if (pin.isNotEmpty()) {
+                require(pin.matches(Regex("[0-9]{8}")) && pin.indices.sumOf { i ->
+                    pin[i].digitToInt() * (if (i % 2 == 0) 3 else 1)
+                } % 10 == 0) { "请输入校验正确的8位WPS PIN" }
+            }
+        }
         require(input.matches(Regex("[A-Za-z0-9_.-]{1,15}"))) { "网卡流名称无效" }
         require(channel in band.channels) { "${input}的信道不属于所选频段" }
         require(ssid.toByteArray().size in 1..32 && ssid.none { it.isISOControl() }) { "热点名称长度应为1至32字节" }
@@ -107,6 +135,7 @@ data class HotspotConfig(
     val requestedV4: String = "",
     val requestedV6: String = "",
     val forwards: List<PortForward> = emptyList(),
+    val access: RouterAccess = RouterAccess(),
 ) : WorldConfiguration {
     init {
         require(outputs.size == 3)
@@ -131,23 +160,26 @@ fun validatePipeSpace(modules: List<WorldModuleAddition>, belts: Collection<Worl
                       pipes: Collection<WorldCell>, core: WorldCorePlacement?) {
     val cells = pipes.toHashSet()
     require(cells.size == pipes.size) { "管线重复" }
-    val junctions = modules.filter { it.kind == PipeJunctionModule.kind }.map { WorldCell(it.x, it.y) }
-    val hubs = junctions.toSet()
-    require(hubs.size == junctions.size && belts.none { it in hubs } && hubs.none { it in cells }) { "管道分汇流器须独占一格" }
+    val nodes = modules.filter { it.kind.isPipeNode || it.kind == JunctionModule.kind || it.kind == LogisticsBridgeModule.kind }
+    val occupied = mutableSetOf<WorldCell>()
+    val beltsAt = belts.toHashSet()
+    for (node in nodes) {
+        val cell = WorldCell(node.x, node.y)
+        require(occupied.add(cell)) { "桥和分汇流器不能重叠" }
+        require(if (node.kind.isPipeNode) cell !in cells else cell !in beltsAt) { "桥和分汇流器需替换同层线路" }
+    }
+    val hubs = nodes.filter { it.kind.isPipeNode }.mapTo(hashSetOf()) { WorldCell(it.x, it.y) }
     val blocked = cells + hubs
     if (core != null) require(blocked.none { abs(it.x.toLong()-core.x) <= 4 && abs(it.y.toLong()-core.y) <= 4 }) { "管线不能穿过协议核心" }
     for (m in modules) {
-        if (m.kind == PipeJunctionModule.kind) continue
+        if (m.kind.isPipeNode) continue
         val map = worldModuleContract(m.kind).map
         if (map.singleCell) {
-            require(WorldCell(m.x, m.y) !in hubs) { "管道分汇流器须独占一格" }
+            require(WorldCell(m.x, m.y) !in hubs) { "管道节点不能与设备重叠" }
             continue
         }
-        val sockets = map.ports.values.flatten()
-        val swap = !map.fixedRotation && m.turns % 2 != 0
-        val w = sockets.maxOf { abs(if (swap) it.y else it.x) }
-        val h = sockets.maxOf { abs(if (swap) it.x else it.y) }
-        for (x in -w..w) for (y in -h..h)
-            require(WorldCell(m.x+x, m.y+y) !in blocked) { "管线不能穿过多格设备" }
+        val box = map.bounds(m.x, m.y, m.turns)
+        for (x in box.left..box.right) for (y in box.top..box.bottom)
+            require(WorldCell(x, y) !in blocked) { "管线不能穿过多格设备" }
     }
 }

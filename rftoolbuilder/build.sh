@@ -65,7 +65,7 @@ for required in \
   "$DIST_DIR/alpine/sqlite-libs-3.51.2-r0.apk" \
   "$DIST_DIR/alpine/tcpdump-4.99.5-r1.apk" \
   "$DIST_DIR/alpine/iw-6.17-r0.apk" \
-  "$DIST_DIR/alpine/hostapd-2.11-r4.apk" \
+  "$DIST_DIR/alpine/openssl-dev-3.5.10-r0.apk" \
   "$DIST_DIR/alpine/wpa_supplicant-2.11-r3.apk" \
   "$DIST_DIR/alpine/libmnl-1.0.5-r2.apk" \
   "$DIST_DIR/alpine/ethtool-6.15-r0.apk" \
@@ -116,7 +116,6 @@ for pkg in \
   sqlite-libs-3.51.2-r0.apk \
   tcpdump-4.99.5-r1.apk \
   iw-6.17-r0.apk \
-  hostapd-2.11-r4.apk \
   wpa_supplicant-2.11-r3.apk \
   libmnl-1.0.5-r2.apk \
   ethtool-6.15-r0.apk \
@@ -160,6 +159,7 @@ chmod 755 "$ROOTFS_STAGE/wlantool/scan.py"
 chmod 755 "$ROOTFS_STAGE/wlantool/pbc_test.py"
 sh "$ROOT_DIR/build-pixiewps.sh" "$ROOTFS_STAGE"
 sh "$ROOT_DIR/build-mdk4.sh" "$ROOTFS_STAGE"
+sh "$ROOT_DIR/build-hostapd.sh" "$ROOTFS_STAGE"
 ln -sf /usr/bin/python3 "$ROOTFS_STAGE/usr/local/bin/python"
 cat > "$ROOTFS_STAGE/etc/wpa_supplicant.conf" <<'EOF'
 ctrl_interface=/var/run/wpa_supplicant

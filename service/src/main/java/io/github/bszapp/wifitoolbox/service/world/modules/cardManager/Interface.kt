@@ -1,5 +1,11 @@
 package io.github.bszapp.wifitoolbox.service.world.modules.cardManager
 
+import android.os.ParcelFileDescriptor
+import android.os.Parcelable
+import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
+import io.github.bszapp.wifitoolbox.contract.world.CardStatus
+import io.github.bszapp.wifitoolbox.contract.world.ReadCardStatus
+import io.github.bszapp.wifitoolbox.service.WirelessInterfaceNetlink
 import io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerModule
 import io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerInputPort
 import io.github.bszapp.wifitoolbox.contract.world.modules.cardManager.CardManagerManagedRecipe
@@ -84,6 +90,22 @@ private class CardManagerRuntime(
             }
         }
     }
+    override fun request(request: Parcelable, attachment: ParcelFileDescriptor?): ParcelFileDescriptor? {
+        if (request !is ReadCardStatus) return null
+        val input = host.flows.inputs(CardManagerInputPort.id).singleOrNull { it.type == FlowType.INTERFACE }
+        val name = input?.let { host.flows.interfaceFlow(CardManagerInputPort.id, it.id).interfaceName }.orEmpty()
+        val radio = if (name.isEmpty()) null else WirelessInterfaceNetlink.radioStatus(name)
+        val state = if (controller.routingState().outputName == name && managedBackend.accepts(host.moduleId))
+            controller.state(host.moduleId) else null
+        val network = state?.network
+        val mac = radio?.mac ?: runCatching { java.io.File("/sys/class/net/$name/address").readText().trim() }.getOrNull()
+        val observers = controller.monitorObservers()
+        return PagedDataTransport.encode(CardStatus(name, mac ?: state?.link?.localMac, radio?.frequency ?: state?.link?.frequency,
+            radio?.mode == 6 || observers != null, observers, state?.link?.let { link ->
+                link.copy(ipv6 = network?.ip?.let(edge::stationIpv6) ?: link.ipv6)
+            }, network?.gateway, network?.ip?.let { router.dnsServers().ifEmpty { network.dns } }.orEmpty()))
+    }
+
     override fun detachInvalid() = controller.detachInvalid()
     override fun setContainerAvailable(available: Boolean) = controller.setContainerAvailable(available)
     override fun routingState(): WorldModuleRoutingState {

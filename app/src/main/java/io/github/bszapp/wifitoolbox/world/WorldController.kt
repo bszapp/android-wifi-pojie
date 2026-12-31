@@ -120,7 +120,18 @@ internal class WorldController(
         if (service !== remote) return@withContext
         val known = state.value
         if (known != null) {
-            remote.getWorldSnapshot(known.revision)?.let { accept(remote, WorldTransport.readGraph(it)) }
+            remote.getWorldSnapshot(known.revision)?.let {
+                val updated = WorldTransport.readGraph(it)
+                edits.withLock {
+                    val current = state.value ?: return@withLock
+                    if (service !== remote || updated.revision <= current.revision) return@withLock
+                    if (updated.modules.any { m ->
+                        val router = m.configuration as? io.github.bszapp.wifitoolbox.contract.world.HotspotConfig
+                        router != null && current.modules.find { old -> old.id == m.id }?.configuration != router
+                    }) savedLayout.set(WorldLayout.capture(updated))
+                    accept(remote, updated)
+                }
+            }
             return@withContext
         }
         // 首帧和编辑串行。只给初始空地图放置一次，重连已有服务时沿用它的世界。
