@@ -4,6 +4,7 @@ import android.os.Parcelable
 import android.view.KeyEvent
 import androidx.compose.foundation.focusable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -13,6 +14,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -43,6 +45,8 @@ internal fun Offset.turn(quarters: Int) = when (quarters and 3) {
     else -> this
 }
 
+internal val LocalBeltFocusAllowed = compositionLocalOf { true }
+
 internal fun Modifier.beltInput(
     editor: BeltEditorState,
     enabled: Boolean,
@@ -54,9 +58,12 @@ internal fun Modifier.beltInput(
     return composed {
         val current by rememberUpdatedState(view)
         val focus = remember { FocusRequester() }
+        val focusAllowed = LocalBeltFocusAllowed.current
         var rotating by remember(editor) { mutableStateOf(false) }
         var panActions by remember(editor) { mutableStateOf(emptySet<PlannerShortcut>()) }
-        LaunchedEffect(editor) { focus.requestFocus() }
+        LaunchedEffect(editor, focusAllowed) {
+            if (focusAllowed) focus.requestFocus()
+        }
         LaunchedEffect(rotating) {
             if (rotating) {
                 delay(2000L)
@@ -88,6 +95,7 @@ internal fun Modifier.beltInput(
             }
         }
         focusRequester(focus)
+            .focusProperties { canFocus = focusAllowed }
             .onFocusChanged {
                 if (!it.isFocused) {
                     rotating = false

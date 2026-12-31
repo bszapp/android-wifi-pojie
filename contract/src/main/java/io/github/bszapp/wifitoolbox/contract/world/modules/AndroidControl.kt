@@ -47,6 +47,6 @@ sealed class AndroidNetworkDevice(id: String, label: String, val converter: Bool
 }
 
 object NetworkAccessModule : AndroidNetworkDevice("networkAccess", "网络接入器", false)
-object NetworkConverterModule : AndroidNetworkDevice("networkConverter", "网络转换器", true) {
+object NetworkConverterModule : AndroidNetworkDevice("networkConverter", "网络导出器", true) {
     override val defaultConfiguration = NetworkSegment("192.168.60.0/24", "fd60::/64")
 }

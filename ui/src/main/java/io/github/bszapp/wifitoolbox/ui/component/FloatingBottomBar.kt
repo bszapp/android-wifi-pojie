@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -35,10 +34,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.dropShadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -61,6 +65,7 @@ import io.github.bszapp.wifitoolbox.ui.component.liquid.rememberCombinedBackdrop
 import io.github.bszapp.wifitoolbox.ui.component.liquid.vibrancy
 import io.github.bszapp.wifitoolbox.ui.component.miuix.animation.DampedDragAnimation
 import io.github.bszapp.wifitoolbox.ui.component.miuix.animation.InteractiveHighlight
+import io.github.bszapp.wifitoolbox.ui.theme.LocalColorMode
 import io.github.bszapp.wifitoolbox.ui.theme.isInDarkTheme
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.blur
@@ -184,6 +189,7 @@ fun FloatingBottomBar(
     content: @Composable RowScope.() -> Unit
 ) {
     val useBlur = isBlurEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val tintSelectedContent = !useBlur && !LocalColorMode.current.isMonet
     val isInDark = isInDarkTheme()
     val pillShape = remember { CircleShape }
     val accentColor = MiuixTheme.colorScheme.primary
@@ -297,7 +303,8 @@ fun FloatingBottomBar(
     val combinedBackdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop)
 
     Box(
-        modifier = modifier.width(IntrinsicSize.Min),
+        // width遵循父布局的可用宽度，窄屏由各项等分剩余空间。
+        modifier = modifier.width(70.dp * tabsCount + 8.dp),
         contentAlignment = Alignment.CenterStart
     ) {
         Row(
@@ -349,7 +356,26 @@ fun FloatingBottomBar(
                 )
                 .then(interactiveHighlight?.modifier ?: Modifier)
                 .height(64.dp)
-                .padding(4.dp),
+                .padding(4.dp)
+                .then(
+                    if (tintSelectedContent) {
+                        // 单独合成图标和文字，让主色随滑块移动，不染到底栏背景。
+                        Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                            .drawWithContent {
+                                drawContent()
+                                val width = size.width / tabsCount
+                                val offset = dampedDragAnimation.value * width
+                                val left = if (isLtr) offset else size.width - width - offset
+                                drawRoundRect(
+                                    color = accentColor,
+                                    topLeft = Offset(left, 0f),
+                                    size = Size(width, size.height),
+                                    cornerRadius = CornerRadius(minOf(width, size.height) / 2f),
+                                    blendMode = BlendMode.SrcAtop,
+                                )
+                            }
+                    } else Modifier
+                ),
             verticalAlignment = Alignment.CenterVertically,
             content = content
         )

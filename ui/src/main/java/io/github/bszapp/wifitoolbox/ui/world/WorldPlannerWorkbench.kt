@@ -29,6 +29,7 @@ import top.yukonga.miuix.kmp.basic.FloatingActionButton
 import top.yukonga.miuix.kmp.basic.FloatingToolbar
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.window.WindowDialog
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.draw.clip
@@ -36,6 +37,8 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import io.github.bszapp.wifitoolbox.contract.world.ModuleKind
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
@@ -62,9 +65,9 @@ internal enum class PlannerMenu { More, Blueprint, SaveBlueprint, History, Help 
 
 private fun placementGroups(): Map<String, List<ModuleKind>> {
     val logistics = listOf(JunctionModule.kind, LogisticsBridgeModule.kind, PipeJunctionModule.kind, PipeBridgeModule.kind, FilterModule.kind, OneWayValveModule.kind)
-    val network = listOf(ScannerModule.kind, CardManagerModule.kind)
+    val network = listOf(ScannerModule.kind, CardManagerModule.kind, NetworkAccessModule.kind, NetworkConverterModule.kind)
     val logic = listOf(LogicGeneratorModule.kind, LogicCalculatorModule.kind, ControlValveModule.kind)
-    val functions = listOf(HotspotModule.kind, NetworkAccessModule.kind, NetworkConverterModule.kind, ConnectionModule.kind, CaptureModule.kind, SecurityAuditModule.kind)
+    val functions = listOf(HotspotModule.kind, ConnectionModule.kind, CaptureModule.kind, SecurityAuditModule.kind)
     return linkedMapOf("物流" to logistics, "仓库" to warehouseKinds, "网络" to network, "逻辑设备" to logic, "功能设备" to functions)
         .filterValues { it.isNotEmpty() }
 }
@@ -415,40 +418,32 @@ internal fun SignalLegend(modifier: Modifier = Modifier) {
 private fun LaneIcon(pipe: Boolean, ink: Color) {
     Canvas(Modifier.size(29.dp)) {
         val u = size.width / 32f
-        val stroke = androidx.compose.ui.graphics.drawscope.Stroke(u * 1.8f)
+        val stroke = Stroke(width = 1.7f * u, cap = StrokeCap.Round)
         fun at(x: Float, y: Float) = Offset(x * u, y * u)
-        fun line(a: Offset, b: Offset) = drawLine(ink, a, b, 1.8f * u, StrokeCap.Round)
-        if (pipe) {
-            val a = at(8f, 20f)
-            val b = at(24f, 12f)
-            val r = at(4.6f, 7f)
-            drawOval(ink, a - r, Size(2 * r.x, 2 * r.y), style = stroke)
-            drawOval(ink, a - r * .52f, Size(1.04f * r.x, 1.04f * r.y), style = stroke)
-            for (sign in listOf(-1f, 1f)) {
-                val d = at(1.4f, 6.7f) * sign
-                line(a + d, b + d)
+        fun line(a: Offset, b: Offset) = drawLine(ink, a, b, stroke.width, StrokeCap.Round)
+        rotate(if (pipe) -35f else -38f) {
+            if (pipe) {
+                val rim = Size(4f * u, 9f * u)
+                drawOval(ink, at(1.5f, 11.5f), rim, style = stroke)
+                line(at(3.5f, 11.5f), at(28.5f, 11.5f))
+                line(at(3.5f, 20.5f), at(28.5f, 20.5f))
+                for (x in listOf(7f, 25f, 28.5f)) {
+                    drawArc(ink, -90f, 180f, false, at(x - 2f, 11.5f), rim, style = stroke)
+                }
+            } else {
+                val rail = Size(26f * u, 2.8f * u)
+                for (y in listOf(7.6f, 21.6f)) {
+                    drawRoundRect(ink, at(3f, y), rail, CornerRadius(1.4f * u), style = stroke)
+                }
+                line(at(5f, 10.4f), at(5f, 21.6f))
+                line(at(27f, 10.4f), at(27f, 21.6f))
             }
-            for (c in listOf(b, b - at(4f, -2f))) {
-                drawArc(ink, -72f, 154f, false, c - r, Size(2 * r.x, 2 * r.y), style = stroke)
+            val arrow = if (pipe) 2f else 2.8f
+            for (x in listOf(13f, 19f)) {
+                val tip = at(x + arrow / 2, 16f)
+                line(at(x - arrow / 2, 16f - arrow), tip)
+                line(at(x - arrow / 2, 16f + arrow), tip)
             }
-        } else {
-            val a = at(6f, 22f)
-            val b = at(21f, 14.5f)
-            val depth = at(6f, 3.5f)
-            val top = at(-.8f, -3.4f)
-            for (c in listOf(a + depth, b + depth)) {
-                drawCircle(ink, u * 3.4f, c, style = stroke)
-                drawCircle(ink, u, c)
-            }
-            line(a + depth + top, b + depth + top)
-            line(a + depth - top, b + depth - top)
-            line(a + top, b + top)
-            for (i in 0..4) {
-                val c = a + top + (b - a) * (i / 4f)
-                line(c, c + depth)
-            }
-            drawArc(ink, 104f, 152f, false, a - at(3.4f, 3.4f), Size(6.8f*u, 6.8f*u), style = stroke)
-            line(a - top, a - top + depth)
         }
     }
 }

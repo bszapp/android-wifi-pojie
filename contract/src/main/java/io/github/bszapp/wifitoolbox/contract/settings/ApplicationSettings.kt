@@ -31,12 +31,16 @@ class ThemeSettings : SettingGroup("theme") {
 }
 
 class ApplicationSettings : RootSettings() {
+    val acceptTerms = BooleanSetting("accept_terms", false)
+    val alphaAccept = BooleanSetting("alpha_accept", false)
     val theme = ThemeSettings()
     val worldLayout = WorldLayoutSetting()
     val worldBlueprints = WorldBlueprintsSetting()
     val logPanel = AuditLogPanelConfigSetting()
 
     override val children: List<SettingItem> = listOf(
+        acceptTerms,
+        alphaAccept,
         theme,
         logPanel,
         worldLayout,

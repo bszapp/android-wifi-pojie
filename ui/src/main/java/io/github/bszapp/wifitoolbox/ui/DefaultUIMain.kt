@@ -45,6 +45,7 @@ import io.github.bszapp.wifitoolbox.ui.world.modules.capture.PcapToolWindow
 import io.github.bszapp.wifitoolbox.ui.world.modules.capture.PcapPasswordScreen
 import io.github.bszapp.wifitoolbox.ui.world.modules.securityAudit.PskSecurityAuditHistoryScreen
 import io.github.bszapp.wifitoolbox.ui.screen.HomeScreen
+import io.github.bszapp.wifitoolbox.ui.world.LocalBeltFocusAllowed
 import io.github.bszapp.wifitoolbox.ui.world.WorldFunctionsScreen
 import io.github.bszapp.wifitoolbox.ui.world.modules.RouterPage
 import io.github.bszapp.wifitoolbox.ui.world.modules.RouterDestination
@@ -270,7 +271,14 @@ private fun MainPager(
             ) { page ->
                 when (page) {
                     0 -> HomeScreen(viewModel = viewModel, bottomInnerPadding = bottomInnerPadding)
-                    1 -> WorldRoutesScreen(viewModel.world, bottomInnerPadding)
+                    1 -> {
+                        // 预加载或跨页滚动时，画布获取焦点会把分页器拉回路由页。
+                        val focusAllowed = navigator.current() == Route.Main &&
+                            pagerState.settledPage == page && !pagerState.isScrollInProgress
+                        CompositionLocalProvider(LocalBeltFocusAllowed provides focusAllowed) {
+                            WorldRoutesScreen(viewModel.world, bottomInnerPadding)
+                        }
+                    }
                     2 -> {
                         val qr by viewModel.scannedWifiNetwork.collectAsStateWithLifecycle()
                         WorldFunctionsScreen(

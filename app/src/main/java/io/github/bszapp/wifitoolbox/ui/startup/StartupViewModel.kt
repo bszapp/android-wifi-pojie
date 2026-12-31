@@ -13,7 +13,11 @@ class StartupViewModel(app: Application) : AndroidViewModel(app) {
     private val controller: IAppController = AppControllerProvider.get()
 
     val state: StateFlow<StartupState> = controller.startup.state
+    val termsAccepted: StateFlow<Boolean> = controller.settings.settings.acceptTerms.value
+    val alphaAccepted: StateFlow<Boolean> = controller.settings.settings.alphaAccept.value
 
+    fun acceptTerms() = controller.settings.settings.acceptTerms.set(true)
+    fun acceptAlpha() = controller.settings.settings.alphaAccept.set(true)
     fun launch(mode: StartupMode) = controller.startup.launch(mode)
     fun buildShellStartupCommand(): String = controller.startup.buildShellStartupCommand()
     fun prepareForManualStartup() = controller.startup.prepareForManualStartup()

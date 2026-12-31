@@ -26,6 +26,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
+import io.github.bszapp.wifitoolbox.BuildConfig
 import io.github.bszapp.wifitoolbox.error.ServiceCrashException
 import io.github.bszapp.wifitoolbox.error.ServiceCrashReport
 import io.github.bszapp.wifitoolbox.contract.startup.RunningException
@@ -43,6 +44,9 @@ import java.io.File
 @Composable
 fun StartupScreen(viewModel: StartupViewModel = viewModel()) {
     val state by viewModel.state.collectAsState()
+    val termsAccepted by viewModel.termsAccepted.collectAsState()
+    val alphaAccepted by viewModel.alphaAccepted.collectAsState()
+    val isAlpha = BuildConfig.VERSION_NAME.contains("alpha", ignoreCase = true)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     LaunchedEffect(state.status) {
@@ -70,26 +74,33 @@ fun StartupScreen(viewModel: StartupViewModel = viewModel()) {
             }
         }
     }
-    StartupScreenContent(
-        state = state,
-        onLaunch = viewModel::launch,
-        onCancel = viewModel::cancel,
-        onExportCrashArchive = {
-            exportCrashArchive.launch("service_crash_${System.currentTimeMillis()}.zip")
-        },
-        onCopyStartupCommand = {
-            runCatching {
-                val clipboard = requireNotNull(context.getSystemService(ClipboardManager::class.java))
-                clipboard.setPrimaryClip(
-                    ClipData.newPlainText("服务启动命令", viewModel.buildShellStartupCommand()),
-                )
-            }.onSuccess {
-                Toast.makeText(context, "启动命令已复制", Toast.LENGTH_SHORT).show()
-            }.onFailure { error ->
-                Toast.makeText(context, "复制启动命令失败：${error.message}", Toast.LENGTH_LONG).show()
-            }
-        },
-    )
+    StartupTermsGate(
+        showTerms = state.status == IDLE && !termsAccepted,
+        showAlpha = state.status == IDLE && isAlpha && !alphaAccepted,
+        onAccept = viewModel::acceptTerms,
+        onAcceptAlpha = viewModel::acceptAlpha,
+    ) {
+        StartupScreenContent(
+            state = state,
+            onLaunch = viewModel::launch,
+            onCancel = viewModel::cancel,
+            onExportCrashArchive = {
+                exportCrashArchive.launch("service_crash_${System.currentTimeMillis()}.zip")
+            },
+            onCopyStartupCommand = {
+                runCatching {
+                    val clipboard = requireNotNull(context.getSystemService(ClipboardManager::class.java))
+                    clipboard.setPrimaryClip(
+                        ClipData.newPlainText("服务启动命令", viewModel.buildShellStartupCommand()),
+                    )
+                }.onSuccess {
+                    Toast.makeText(context, "启动命令已复制", Toast.LENGTH_SHORT).show()
+                }.onFailure { error ->
+                    Toast.makeText(context, "复制启动命令失败：${error.message}", Toast.LENGTH_LONG).show()
+                }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)

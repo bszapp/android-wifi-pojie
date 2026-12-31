@@ -3,10 +3,13 @@ package io.github.bszapp.wifitoolbox.ui.component.bottombar
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -73,6 +76,8 @@ fun BottomBarMiuix(
     } else {
         FloatingBottomBar(
             modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .padding(horizontal = 16.dp)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -88,7 +93,6 @@ fun BottomBarMiuix(
             items.forEachIndexed { index, item ->
                 FloatingBottomBarItem(
                     onClick = { mainState.animateToPage(index) },
-                    modifier = Modifier.defaultMinSize(minWidth = 56.dp),
                 ) {
                     Icon(
                         imageVector = item.icon,
