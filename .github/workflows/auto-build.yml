@@ -58,6 +58,6 @@ jobs:
         run: |
           gh release create pre-release \
             --prerelease \
-            --title "Auto build from ${{ github.sha }}" \
+            --title "Actions build" \
             --notes "Auto build from ${{ github.sha }}" \
             app/build/outputs/apk/release/app-release.apk

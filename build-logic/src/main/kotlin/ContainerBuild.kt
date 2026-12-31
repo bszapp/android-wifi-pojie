@@ -42,7 +42,7 @@ abstract class StageTerminalLibTask : DefaultTask() {
         target.mkdirs()
 
         source.walkTopDown()
-            .filter { it.isFile && it.name in setOf("libterminal.so", "libhashcat.so", "libpcapparser.so", "libandroidedge.so") }
+            .filter { it.isFile && it.name in setOf("libterminal.so", "libhashcat.so", "libpcapparser.so") }
             .forEach { file ->
                 val destination = target.resolve(file.relativeTo(source))
                 destination.parentFile.mkdirs()
@@ -245,8 +245,7 @@ fun Project.configureContainerBuild() {
           -DAPP_GENERATED_JNI_DIR="${'$'}WORK_DIR/out"
         "${'$'}CMAKE_BIN" --build ./build/native --target terminal hashcat pcapparser
         mkdir -p "${'$'}OUTPUT_DIR/arm64-v8a"
-        find "${'$'}OUTPUT_DIR" -type f -name '*.so' ! -name 'libterminal.so' ! -name 'libhashcat.so' ! -name 'libpcapparser.so' ! -name 'libandroidedge.so' -delete
-        sh ./app/src/main/cpp/android-edge/build.sh "${'$'}CACHE_DIR" "${'$'}OUTPUT_DIR/arm64-v8a/libandroidedge.so"
+        find "${'$'}OUTPUT_DIR" -type f -name '*.so' ! -name 'libterminal.so' ! -name 'libhashcat.so' ! -name 'libpcapparser.so' -delete
         install -m 755 ./out/arm64-v8a/libterminal.so "${'$'}OUTPUT_DIR/arm64-v8a/libterminal.so"
         install -m 755 ./out/arm64-v8a/libhashcat.so "${'$'}OUTPUT_DIR/arm64-v8a/libhashcat.so"
         install -m 755 ./out/arm64-v8a/libpcapparser.so "${'$'}OUTPUT_DIR/arm64-v8a/libpcapparser.so"
@@ -262,7 +261,6 @@ fun Project.configureContainerBuild() {
         outputs.file(generatedJniDir.map { it.file("arm64-v8a/libterminal.so") })
         outputs.file(generatedJniDir.map { it.file("arm64-v8a/libhashcat.so") })
         outputs.file(generatedJniDir.map { it.file("arm64-v8a/libpcapparser.so") })
-        outputs.file(generatedJniDir.map { it.file("arm64-v8a/libandroidedge.so") })
 
         if (isWindowsHost) {
             commandLine(

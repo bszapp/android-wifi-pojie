@@ -12,6 +12,8 @@ import android.os.IBinder
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.util.zip.ZipFile
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -69,7 +71,7 @@ internal fun applicationLink(uid: Int): ApplicationLink {
 
 /** 每帧前置两字节大端长度。零长帧表示初始化完成。 */
 internal class AndroidNetworkEdge(
-    private val binary: File,
+    private val serviceApk: File,
     private val uid: Int,
     private val access: NetworkFlow?,
     private val router: NetworkRouter,
@@ -97,11 +99,40 @@ internal class AndroidNetworkEdge(
 
     fun offer(data: ByteArray) = !closed.get() && data.size in 1..65535 && queue.offer(data)
 
+    // 只从系统安装记录指定的 APK 提取。父目录及可执行文件均不能由应用或 shell 替换。
+    private fun launch(vararg args: String, mergeErrors: Boolean = false): Process {
+        check(android.os.Process.myUid() == 0) { "Android网络控制需要root服务" }
+        val directory = File("/data/local")
+        val stat = Os.lstat(directory.path)
+        check(OsConstants.S_ISDIR(stat.st_mode) && stat.st_uid == 0 &&
+            stat.st_mode and (OsConstants.S_IWGRP or OsConstants.S_IWOTH) == 0) {
+            "网络组件运行目录权限异常"
+        }
+        val path = File(directory, "wft-edge-${UUID.randomUUID()}").path
+        val fd = Os.open(path, OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW or
+            OsConstants.O_WRONLY or OsConstants.O_CLOEXEC, OsConstants.S_IRUSR or OsConstants.S_IWUSR)
+        try {
+            FileOutputStream(fd).use { out ->
+                ZipFile(serviceApk).use { apk ->
+                    val entry = requireNotNull(apk.getEntry("assets/service/android-edge")) {
+                        "缺少Android网络组件"
+                    }
+                    apk.getInputStream(entry).use { it.copyTo(out) }
+                }
+                Os.fchmod(fd, OsConstants.S_IRUSR or OsConstants.S_IXUSR)
+            }
+            if (fd.valid()) Os.close(fd)
+            return ProcessBuilder(path, *args).redirectErrorStream(mergeErrors).start()
+        } finally {
+            if (fd.valid()) runCatching { Os.close(fd) }
+            runCatching { Os.remove(path) }
+        }
+    }
+
     private fun startAccess(flow: NetworkFlow) {
         val name = "world-tun-" + UUID.randomUUID()
         val descriptor = LocalServerSocket(name).use { server ->
-            val process = ProcessBuilder(binary.absolutePath, "access", flow.cidr(false), flow.cidr(true), name)
-                .redirectErrorStream(true).start()
+            val process = launch("access", flow.cidr(false), flow.cidr(true), name, mergeErrors = true)
             child = process
             check(process.waitFor(6, TimeUnit.SECONDS)) { "创建虚拟网卡超时" }
             check(process.exitValue() == 0) { process.inputStream.bufferedReader().use { it.readText().take(250) } }
@@ -135,9 +166,8 @@ internal class AndroidNetworkEdge(
     }
 
     fun start() {
-        check(binary.canExecute()) { "缺少Android网络组件" }
         if (access != null) return startAccess(access)
-        val process = ProcessBuilder(binary.absolutePath, "convert", uid.toString()).start()
+        val process = launch("convert", uid.toString())
         child = process
         val errors = thread(isDaemon = true, name = "android-edge-errors") {
             runCatching { process.errorStream.bufferedReader().useLines { lines ->

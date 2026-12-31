@@ -105,11 +105,11 @@ private class DeviceRuntime(
             if (edge == null && error == null) {
                 check(android.os.Process.myUid() == 0) { "Android网络控制需要root服务" }
                 val app = host.terminalManager().trustedApplication()
-                val binary = File(requireNotNull(app.nativeLibraryDir), "libandroidedge.so")
+                val serviceApk = File(requireNotNull(app.sourceDir))
                 input?.router?.claimAndroidAccess(input)
                 fun createSession(): AndroidNetworkEdge {
                     lateinit var channel: AndroidNetworkEdge
-                    channel = AndroidNetworkEdge(binary, app.uid, input, router) { message ->
+                    channel = AndroidNetworkEdge(serviceApk, app.uid, input, router) { message ->
                         host.dispatch {
                             if (edge === channel) {
                                 stop()
