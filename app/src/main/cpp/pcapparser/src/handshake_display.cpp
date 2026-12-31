@@ -9,6 +9,9 @@ void add(Json &values, const std::string &value) {
     if (std::find(values.begin(), values.end(), value) == values.end()) values.push_back(value);
 }
 bool contains(const Json &values, const std::string &value) { return std::find(values.begin(), values.end(), value) != values.end(); }
+Bytes binary(const Json &value) {
+    return value.is_binary() ? Bytes(value.get_binary().begin(), value.get_binary().end()) : Bytes();
+}
 void quality(Json &metadata, const Json &state) {
     if (!metadata.at("canValidate").get<bool>() && (metadata.at("status") == "success" ||
         metadata.at("failureReason") == "m2RetryLimitExceeded" || metadata.at("failureReason") == "disconnectedAfterM2")) {
@@ -24,27 +27,37 @@ void quality(Json &metadata, const Json &state) {
 }
 }
 void HandshakeDisplay::save(int64_t id, Json metadata, const Json &state, int64_t packet) {
-    const auto &steps = metadata.at("capturedSteps");
-    const bool exchange = (contains(steps, "eapol1") && contains(steps, "eapol2")) ||
-                          (contains(steps, "eapol3") && contains(steps, "eapol4"));
-    // Resolve the existing display packet again if the network name arrived later.
-    // Only the notice is stored in the public metadata.
-    if (exchange && !metadata.contains("hc22000") && !metadata.at("ssid").is_null()) {
-        if (!packet) {
-            auto saved = store_.sql("SELECT packet FROM handshake_packets WHERE handshake=? ORDER BY packet DESC LIMIT 1");
-            saved.bind(1, id);
-            if (saved.step()) packet = saved.integer(0);
-        }
-        auto source = store_.sql("SELECT a.ssid,p.link,p.payload FROM packets p JOIN aps a ON a.bssid=p.bssid WHERE p.id=?");
-        source.bind(1, packet);
-        if (source.step()) {
-            Packet original;
-            original.link_type = uint32_t(source.integer(1));
-            original.bytes = source.blob(2);
-            auto frame = parse_frame(original);
-            Hc22000Input input{frame.bssid, frame.device, source.blob(0), std::nullopt};
-            if (frame.eapol) input.validation.emplace().eapol_frame = std::move(frame.eapol->frame);
-            if (auto notice = generate_hc22000(input)) metadata["hc22000"] = *notice;
+    // Build HC22000 from persisted EAPOL state so late SSID backfill also succeeds.
+    if (!metadata.contains("hc22000") && !metadata.at("ssid").is_null()
+        && state.contains("m2Frame") && state.contains("m2Mic")
+        && (state.contains("m1Nonce") || state.contains("m3Nonce"))) {
+        Bytes ssid;
+        auto ap = store_.sql("SELECT ssid FROM aps WHERE bssid=?");
+        ap.bind(1, metadata.at("bssid").get<std::string>());
+        if (ap.step()) ssid = ap.blob(0);
+        if (!ssid.empty()) {
+            HandshakeValidation validation;
+            validation.eapol_frame = binary(state.at("m2Frame"));
+            validation.message_integrity_code = binary(state.at("m2Mic"));
+            validation.supplicant_nonce = state.contains("m2Nonce") ? binary(state.at("m2Nonce")) : Bytes();
+            validation.descriptor_version = uint8_t(state.value("m2Version", 0));
+            const uint64_t m2_replay = state.value("m2Replay", uint64_t(0));
+            if (state.contains("m1Nonce")) {
+                validation.authenticator_nonce = binary(state.at("m1Nonce"));
+                validation.message_pair = state.contains("m1Replay") && state.at("m1Replay").get<uint64_t>() == m2_replay
+                    ? uint8_t(0x00) : uint8_t(0x80);
+            } else {
+                validation.authenticator_nonce = binary(state.at("m3Nonce"));
+                validation.message_pair = state.contains("m3Replay") && state.at("m3Replay").get<uint64_t>() == m2_replay + 1
+                    ? uint8_t(0x02) : uint8_t(0x82);
+            }
+            Hc22000Input input{
+                metadata.at("bssid").get<std::string>(),
+                metadata.at("deviceMac").get<std::string>(),
+                std::move(ssid),
+                std::move(validation),
+            };
+            if (auto value = generate_hc22000(input)) metadata["hc22000"] = *value;
         }
     }
     metadata["canValidate"] = metadata.contains("hc22000");
@@ -163,8 +176,22 @@ void HandshakeDisplay::observe(const Packet &packet, const Frame &frame, int64_t
     if (frame.eapol) {
         step = "eapol" + std::to_string(frame.eapol->message);
         add(metadata["capturedPacketTypes"], "EAPOL" + std::to_string(frame.eapol->message));
-        if (frame.eapol->message == 2) metadata["m2AttemptCount"] = metadata.value("m2AttemptCount", 0) + 1;
-        if (frame.eapol->message == 3) state["m3Replay"] = frame.eapol->replay;
+        if (frame.eapol->message == 1) {
+            state["m1Nonce"] = Json::binary(frame.eapol->nonce);
+            state["m1Replay"] = frame.eapol->replay;
+        }
+        if (frame.eapol->message == 2) {
+            metadata["m2AttemptCount"] = metadata.value("m2AttemptCount", 0) + 1;
+            state["m2Frame"] = Json::binary(frame.eapol->frame);
+            state["m2Mic"] = Json::binary(frame.eapol->mic);
+            state["m2Nonce"] = Json::binary(frame.eapol->nonce);
+            state["m2Replay"] = frame.eapol->replay;
+            state["m2Version"] = frame.eapol->version;
+        }
+        if (frame.eapol->message == 3) {
+            state["m3Nonce"] = Json::binary(frame.eapol->nonce);
+            state["m3Replay"] = frame.eapol->replay;
+        }
         state["connection"] = connection;
     } else {
         const char *type = frame.subtype == 0 ? "ASSOCIATION_REQUEST" : frame.subtype == 1 ? "ASSOCIATION_RESPONSE" : frame.subtype == 2 ? "REASSOCIATION_REQUEST" :
