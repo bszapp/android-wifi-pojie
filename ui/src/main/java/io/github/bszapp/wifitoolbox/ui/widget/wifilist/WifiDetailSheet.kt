@@ -11,13 +11,13 @@ import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,6 +49,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Wifi
@@ -65,7 +66,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,15 +74,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorAccessPoint
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorDevice
-import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorHandshakeCaptureQuality
-import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorHandshakeStatus
-import io.github.bszapp.wifitoolbox.ui.world.modules.capture.decryptionStatusText
 import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
 import io.github.bszapp.wifitoolbox.ui.model.MergedWifiGroup
 import io.github.bszapp.wifitoolbox.ui.model.WifiDeviceAssessment
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Badge
-import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
@@ -174,6 +171,7 @@ fun WifiDetailSheet(
     openConnectionInfo: Boolean = false,
     onDisconnectManagedConnection: ((String) -> Unit)? = null,
     onOpenCommunication: ((String, String) -> Unit)? = null,
+    captureMode: Boolean = false,
     deviceDetailContent: @Composable (MonitorAccessPoint, MonitorDevice) -> Unit = { _, _ -> },
 ) {
     val safeBottom = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()
@@ -187,7 +185,7 @@ fun WifiDetailSheet(
 
     val networkPagerState = rememberPagerState(pageCount = { 2 })
     val accessPointGridState = rememberLazyGridState()
-    val deviceListState = rememberLazyListState()
+    val deviceListState = key(selectedAccessPointKey) { rememberLazyListState() }
 
     LaunchedEffect(show, openConnectionInfo) {
         if (show) networkPagerState.scrollToPage(if (openConnectionInfo) 1 else 0)
@@ -209,7 +207,7 @@ fun WifiDetailSheet(
     }
 
     val deviceTarget = selectedAccessPoint?.captured
-        ?.takeIf { selectedDeviceMac != null }
+        ?.takeIf { captureMode && selectedDeviceMac != null }
         ?.let { accessPoint ->
             selectedDeviceMac?.let { mac -> accessPoint.devices.firstOrNull { it.mac == mac } }
                 ?.let { device -> accessPoint to device }
@@ -249,11 +247,8 @@ fun WifiDetailSheet(
         show = show,
         title = when (stage) {
             WifiDetailStage.LIST -> null
-            WifiDetailStage.ACCESS_POINT -> accessPointTitle(selectedAccessPoint)
-            WifiDetailStage.DEVICE -> deviceTarget?.second
-                ?.name?.takeIf { it.isNotBlank() }
-                ?: deviceTarget?.second?.mac
-                ?: "设备详情"
+            WifiDetailStage.ACCESS_POINT -> "接入点详情"
+            WifiDetailStage.DEVICE -> "设备详情"
         },
         startAction = backAction,
         allowDismiss = true,
@@ -271,7 +266,7 @@ fun WifiDetailSheet(
                     val movingForward = targetState.ordinal > initialState.ordinal
                     (slideInHorizontally(tween(260)) { width -> if (movingForward) width else -width } togetherWith
                         slideOutHorizontally(tween(260)) { width -> if (movingForward) -width else width })
-                        .using(SizeTransform(clip = true) { _, _ -> tween(260) })
+                        .using(null)
                 },
                 label = "wifi-detail-stage",
             ) { target ->
@@ -291,7 +286,8 @@ fun WifiDetailSheet(
                         },
                     )
 
-                    WifiDetailStage.ACCESS_POINT -> AccessPointCaptureContent(
+                    WifiDetailStage.ACCESS_POINT -> AccessPointDetailContent(
+                        captureMode = captureMode,
                         entry = selectedAccessPoint,
                         assessment = deviceAssessments[selectedAccessPoint?.stableKey],
                         deviceListState = deviceListState,
@@ -299,10 +295,12 @@ fun WifiDetailSheet(
                             selectedDeviceMac = device.mac
                             stage = WifiDetailStage.DEVICE
                         },
-                        onCommunicationClick = { device ->
-                            selectedAccessPoint?.captured?.bssid?.let { bssid ->
-                                onDismiss()
-                                onOpenCommunication?.invoke(bssid, device.mac)
+                        onCommunicationClick = onOpenCommunication?.let { open ->
+                            { device ->
+                                selectedAccessPoint?.captured?.bssid?.let { bssid ->
+                                    onDismiss()
+                                    open(bssid, device.mac)
+                                }
                             }
                         },
                     )
@@ -501,64 +499,47 @@ private fun WifiAccessPointGridPage(
 // ── 第二级：单个接入点的抓包数据 ──────────────────────────────────────────────
 
 @Composable
-private fun AccessPointCaptureContent(
+private fun AccessPointDetailContent(
     entry: MergedAccessPoint?,
+    captureMode: Boolean,
     assessment: WifiDeviceAssessment?,
     deviceListState: androidx.compose.foundation.lazy.LazyListState,
     onDeviceClick: (MonitorDevice) -> Unit,
-    onCommunicationClick: (MonitorDevice) -> Unit,
+    onCommunicationClick: ((MonitorDevice) -> Unit)?,
 ) {
-    val captured = entry?.captured
-    val devices = captured?.devices.orEmpty().sortedWith(
-        compareByDescending<MonitorDevice> { successfulHandshakeCount(it) > 0 }
-            .thenByDescending(::successfulHandshakeCount),
-    )
-    val bottomPadding = 16.dp
-
-    Column(modifier = Modifier.fillMaxWidth()) {
-        LazyColumn(
-            state = deviceListState,
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(top = 4.dp, bottom = bottomPadding),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            item(key = "access-point-overview") {
-                AccessPointOverviewCard(entry = entry, captured = captured, assessment = assessment)
-            }
-
-            if (captured == null) {
-                item(key = "access-point-empty-capture") {
-                    CaptureHintCard(text = "该接入点暂无抓包数据")
+    if (entry == null) return
+    val devices = if (captureMode) entry.captured?.devices.orEmpty() else emptyList()
+    val sorted = remember(devices) { devices.sortedByDescending(::successfulHandshakeCount) }
+    LazyColumn(
+        state = deviceListState,
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        item(key = "access-point-overview") {
+            AccessPointOverviewCard(entry, assessment, captureMode)
+        }
+        if (captureMode) {
+            if (sorted.isEmpty()) {
+                item(key = "empty-devices") {
+                    Text("暂未抓取到设备", Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                        style = MiuixTheme.textStyles.body2, textAlign = TextAlign.Center,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                 }
             } else {
                 item(key = "header-devices") {
-                    SectionHeader(
-                        icon = {
-                            Icon(
-                                Icons.Rounded.Smartphone,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                        title = "设备",
-                        badge = devices.size.toString(),
-                    )
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("设备（${sorted.size}）", style = MiuixTheme.textStyles.subtitle,
+                            modifier = Modifier.weight(1f))
+                        val count = devices.sumOf(::successfulHandshakeCount)
+                        if (count > 0) Text("成功握手${count}次", style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    }
                 }
-                if (devices.isEmpty()) {
-                    item(key = "access-point-empty-devices") {
-                        CaptureHintCard(text = "尚未在此接入点下发现设备")
-                    }
-                } else {
-                    items(
-                        count = devices.size,
-                        key = { index -> "device-${devices[index].mac}" },
-                    ) { index ->
-                        DeviceCard(
-                            device = devices[index],
-                            onClick = { onDeviceClick(devices[index]) },
-                            onCommunicationClick = { onCommunicationClick(devices[index]) },
-                        )
-                    }
+                items(count = sorted.size, key = { "device-${sorted[it].mac}" }) { index ->
+                    val device = sorted[index]
+                    DeviceCard(device, { onDeviceClick(device) }, onCommunicationClick)
                 }
             }
         }
@@ -566,62 +547,87 @@ private fun AccessPointCaptureContent(
 }
 
 @Composable
+internal fun wifiDetailColors() = with(MiuixTheme.colorScheme) {
+    CardDefaults.defaultColors(color = onSurface.copy(alpha = 0.045f).compositeOver(surfaceContainer))
+}
+
+@Composable
 private fun AccessPointOverviewCard(
-    entry: MergedAccessPoint?,
-    captured: MonitorAccessPoint?,
+    entry: MergedAccessPoint,
     assessment: WifiDeviceAssessment?,
+    captureMode: Boolean,
 ) {
-    val scanned = entry?.scanned
-    val virtual = entry?.virtual
-    val bssid = scanned?.BSSID ?: captured?.bssid ?: virtual?.bssid
-    val signalDbm = scanned?.level?.takeIf { it != 0 }
-        ?: captured?.signal?.latestDbm
+    val scanned = entry.scanned
+    val virtual = entry.virtual
+    val captured = entry.captured
+    val bssid = scanned?.BSSID?.takeIf { it.isNotBlank() } ?: captured?.bssid ?: virtual?.bssid
+    val name = scanned?.SSID?.takeIf { it.isNotBlank() } ?: captured?.ssid?.takeIf { it.isNotBlank() }
+        ?: virtual?.ssid?.removeSurrounding("\"")?.takeIf { it.isNotBlank() } ?: "未知网络"
+    val signal = scanned?.level?.takeIf { it != 0 } ?: captured?.signal?.latestDbm ?: virtual?.signal
+    val frequency = scanned?.frequency?.takeIf { it > 0 } ?: virtual?.frequency?.takeIf { it > 0 }
+    val security = scanned?.capabilities?.replace("[", "")?.replace("]", " ")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: virtual?.let(::wifiSecurityType)
+    val protocols = captured?.securityProtocols?.joinToString("/")?.takeIf { it.isNotBlank() }
     val rows = buildList {
-        scanned?.SSID?.takeIf { it.isNotBlank() }?.let { add("网络名称" to it) }
-        captured?.ssid?.takeIf { it.isNotBlank() }?.let { add("抓包网络名称" to it) }
-        bssid?.takeIf { it.isNotBlank() }?.let { add("接入点 MAC" to it) }
-        assessment?.manufacturer?.let { add("厂商" to it) }
+        captured?.ssid?.takeIf { it.isNotBlank() && it != name }?.let { add("抓包名称" to it) }
+        assessment?.manufacturer?.takeIf { it.isNotBlank() }?.let { add("厂商" to it) }
         assessment?.wps?.deviceName?.takeIf { it.isNotBlank() }?.let { add("设备名称" to it) }
-        assessment?.wps?.model?.takeIf { it.isNotBlank() }?.let { add("型号" to it) }
-        assessment?.wps?.modelNumber?.takeIf { it.isNotBlank() }?.let { add("型号编号" to it) }
-        if (assessment?.potentiallyVulnerable == true) {
-            add("风险提示" to "型号已命中 WPS 潜在风险名单。此提示基于广播型号匹配，未验证当前设备或固件存在漏洞。")
-        }
-        scanned?.frequency?.takeIf { it > 0 }?.let { frequency ->
-            add("频率" to "$frequency MHz · ${frequencyBand(frequency)} · 信道 ${frequencyToChannel(frequency) ?: "未知"}")
-        }
-        if (scanned != null) {
-            add("安全能力" to (scanned.capabilities.takeIf { it.isNotBlank() }
-                ?.replace("[", "")?.replace("]", " ")?.trim()
-                ?: "未知"))
-        }
-        if (captured != null && captured.securityProtocols.isNotEmpty()) {
-            add("安全类型" to captured.securityProtocols.joinToString(" / "))
-        }
-        signalDbm?.let { add("信号强度" to "$it dBm") }
-        if (captured != null) {
-            add("设备数量" to "${captured.devices.size} 台")
-            add("成功握手" to "${captured.devices.sumOf(::successfulHandshakeCount)} 次")
+        assessment?.modelDisplay?.let { add("型号" to it) }
+        if (security != null || scanned != null) add("安全能力" to (security ?: "未知"))
+        if (protocols != null && protocols != security) add("安全类型" to protocols)
+        if (captureMode && captured != null) {
             val parsedCount = captured.devices.sumOf { it.parsedCommunicationCount }
-            add("通信解析" to if (parsedCount > 0L) {
-                "已解析 $parsedCount 条 · ${captured.devices.count { it.parsedCommunicationCount > 0L }} 台设备"
-            } else "暂无可解析的通信数据")
+            if (parsedCount > 0) {
+                val parsedDevices = captured.devices.count { it.parsedCommunicationCount > 0L }
+                add("通信解析" to "${parsedDevices}台设备，${parsedCount}条记录")
+            }
         }
     }
-
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            rows.forEachIndexed { index, (label, value) ->
-                if (index > 0) {
-                    HorizontalDivider(
-                        thickness = 0.5.dp,
-                        color = MiuixTheme.colorScheme.dividerLine.copy(alpha = 0.6f),
-                    )
+    val colors = MiuixTheme.colorScheme
+    Card(Modifier.fillMaxWidth(), cornerRadius = 18.dp, colors = wifiDetailColors()) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 13.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Icon(Icons.Rounded.Router, null, tint = colors.primary,
+                    modifier = Modifier.size(40.dp).background(colors.primary.copy(alpha = 0.1f),
+                        RoundedCornerShape(13.dp)).padding(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(name, style = MiuixTheme.textStyles.title4, fontWeight = FontWeight.SemiBold)
+                    bssid?.let { Text(it, style = MiuixTheme.textStyles.footnote1,
+                        color = colors.onSurfaceVariantSummary) }
                 }
-                InfoRow(label = label, value = value)
+                signal?.let {
+                    Column(horizontalAlignment = Alignment.End) {
+                        SignalBars(WifiManager.calculateSignalLevel(it, 5), colors.primary, Modifier.size(22.dp, 15.dp))
+                        Text("$it dBm", style = MiuixTheme.textStyles.footnote1, fontWeight = FontWeight.Medium,
+                            color = colors.primary, modifier = Modifier.padding(top = 3.dp))
+                    }
+                }
+            }
+            if (frequency != null) {
+                Row(Modifier.fillMaxWidth().padding(top = 12.dp)
+                    .background(colors.primary.copy(alpha = 0.07f), RoundedCornerShape(12.dp))
+                    .padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val metrics = listOf("频段" to frequencyBand(frequency), "信道" to
+                        (frequencyToChannel(frequency)?.toString() ?: "未知"), "频率" to "$frequency MHz")
+                    metrics.forEachIndexed { index, (label, value) ->
+                        if (index > 0) Spacer(Modifier.size(1.dp, 24.dp).background(colors.dividerLine))
+                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(value, style = MiuixTheme.textStyles.body2, fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center)
+                            Text(label, style = MiuixTheme.textStyles.footnote2, color = colors.onSurfaceVariantSummary)
+                        }
+                    }
+                }
+            }
+            if (rows.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    rows.forEach { (label, value) -> InfoRow(label, value) }
+                }
+            }
+            if (assessment?.potentiallyVulnerable == true) {
+                Text("型号已命中WPS潜在风险名单。此提示基于广播型号匹配，未验证当前设备或固件存在漏洞。",
+                    Modifier.padding(top = 8.dp), style = MiuixTheme.textStyles.footnote1, color = colors.error)
             }
         }
     }
@@ -631,58 +637,40 @@ private fun AccessPointOverviewCard(
 private fun DeviceCard(
     device: MonitorDevice,
     onClick: () -> Unit,
-    onCommunicationClick: () -> Unit,
+    onCommunicationClick: ((MonitorDevice) -> Unit)?,
 ) {
+    val colors = MiuixTheme.colorScheme
+    val name = device.name?.takeIf { it.isNotBlank() && it != device.mac }
     val handshakeCount = successfulHandshakeCount(device)
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        onClick = onClick,
-        showIndication = true,
-        pressFeedbackType = PressFeedbackType.Tilt,
-    ) {
-        BasicComponent(
-            title = device.name ?: device.mac,
-            summary = device.name?.let { device.mac },
-            startAction = {
-                Icon(
-                    imageVector = Icons.Rounded.Smartphone,
-                    contentDescription = null,
-                    modifier = Modifier.padding(end = 8.dp).size(24.dp),
-                    tint = MiuixTheme.colorScheme.onBackground,
-                )
-            },
-            endActions = {
-                if (handshakeCount > 0) {
-                    Badge(
-                        containerColor = MiuixTheme.colorScheme.primary,
-                        contentColor = MiuixTheme.colorScheme.onPrimary,
-                    ) {
-                        Text("成功握手${handshakeCount}次", softWrap = true)
-                    }
-                }
-            },
-            onClick = onClick,
-        )
-        BasicComponent(
-            title = if (device.parsedCommunicationCount > 0L) "查看通信数据" else "暂无可解析的通信数据",
-            summary = if (device.parsedCommunicationCount > 0L) {
-                "已解析 ${device.parsedCommunicationCount} 条 · 按此设备和接入点筛选"
-            } else decryptionStatusText(device.decryptionStatus),
-            onClick = if (device.parsedCommunicationCount > 0L) onCommunicationClick else null,
-        )
-    }
-}
-
-@Composable
-private fun CaptureHintCard(text: String) {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Text(
-            text = text,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 18.dp),
-            style = MiuixTheme.textStyles.body2,
-            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-            textAlign = TextAlign.Center,
-        )
+    Card(Modifier.fillMaxWidth(), cornerRadius = 15.dp, colors = wifiDetailColors()) {
+        Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 13.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.Smartphone, null, tint = colors.primary, modifier = Modifier.size(20.dp))
+            Column(Modifier.weight(1f)) {
+                Text(name ?: device.mac, style = MiuixTheme.textStyles.body2, fontWeight = FontWeight.Medium,
+                    maxLines = if (name == null) 2 else 1, overflow = TextOverflow.Ellipsis)
+                if (name != null) Text(device.mac, style = MiuixTheme.textStyles.footnote1,
+                    color = colors.onSurfaceVariantSummary)
+            }
+            if (handshakeCount > 0) {
+                Text("成功握手${handshakeCount}次", style = MiuixTheme.textStyles.footnote1, color = colors.primary,
+                    modifier = Modifier.background(colors.primary.copy(alpha = 0.09f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 7.dp, vertical = 3.dp))
+            }
+            Icon(Icons.Rounded.ChevronRight, null, Modifier.size(18.dp), tint = colors.onSurfaceVariantSummary)
+        }
+        if (device.parsedCommunicationCount > 0L) {
+            HorizontalDivider(Modifier.padding(start = 42.dp, end = 14.dp), thickness = 0.5.dp)
+            val action = if (onCommunicationClick == null) Modifier else Modifier.clickable { onCommunicationClick(device) }
+            Row(Modifier.fillMaxWidth().then(action).padding(start = 42.dp, end = 13.dp, top = 9.dp, bottom = 9.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("通信数据", Modifier.weight(1f), style = MiuixTheme.textStyles.footnote1, color = colors.primary)
+                Text("已解析${device.parsedCommunicationCount}条", style = MiuixTheme.textStyles.footnote1,
+                    color = colors.onSurfaceVariantSummary)
+                if (onCommunicationClick != null) Icon(Icons.Rounded.ChevronRight, null,
+                    Modifier.padding(start = 9.dp).size(18.dp), tint = colors.primary)
+            }
+        }
     }
 }
 
@@ -815,7 +803,7 @@ private fun InfoRow(label: String, value: String) {
     ) {
         Text(
             text = label,
-            modifier = Modifier.width(84.dp),
+            modifier = Modifier.width(62.dp),
             style = MiuixTheme.textStyles.footnote1,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )
@@ -926,7 +914,7 @@ private fun ApCard(
         ),
         onClick = onClick,
         showIndication = true,
-        pressFeedbackType = PressFeedbackType.Tilt,
+        pressFeedbackType = PressFeedbackType.None,
     ) {
         Column(
             modifier = Modifier
@@ -984,7 +972,6 @@ private fun ApCard(
                     style = MiuixTheme.textStyles.headline2,
                     fontWeight = FontWeight.Bold,
                     color = signalColor,
-                    fontFamily = FontFamily.Monospace,
                 )
                 signalUnits.forEach { unit ->
                     Text(
@@ -1012,7 +999,6 @@ private fun ApCard(
             Text(
                 text = ap.BSSID!!,
                 style = MiuixTheme.textStyles.footnote1,
-                fontFamily = FontFamily.Monospace,
                 color = contentColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1050,7 +1036,6 @@ private fun ApCard(
                 Text(
                     text = capShort,
                     style = MiuixTheme.textStyles.footnote2,
-                    fontFamily = FontFamily.Monospace,
                     color = contentColor.copy(alpha = 0.7f),
                     lineHeight = 14.sp,
                     maxLines = 3,
@@ -1079,7 +1064,7 @@ private fun VirtualApCard(
         ),
         onClick = onClick,
         showIndication = true,
-        pressFeedbackType = PressFeedbackType.Tilt,
+        pressFeedbackType = PressFeedbackType.None,
     ) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -1189,7 +1174,7 @@ private fun CapturedApCard(
         cornerRadius = 16.dp,
         onClick = onClick,
         showIndication = true,
-        pressFeedbackType = PressFeedbackType.Tilt,
+        pressFeedbackType = PressFeedbackType.None,
     ) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -1222,7 +1207,6 @@ private fun CapturedApCard(
                 style = MiuixTheme.textStyles.headline2,
                 fontWeight = FontWeight.Bold,
                 color = signalColor,
-                fontFamily = FontFamily.Monospace,
             )
             HorizontalDivider(
                 thickness = 0.5.dp,
@@ -1236,7 +1220,6 @@ private fun CapturedApCard(
             Text(
                 text = captured.bssid,
                 style = MiuixTheme.textStyles.footnote1,
-                fontFamily = FontFamily.Monospace,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1265,7 +1248,6 @@ private fun ApChip(text: String) {
         Text(
             text = text,
             style = MiuixTheme.textStyles.footnote2,
-            fontFamily = FontFamily.Monospace,
             color = MiuixTheme.colorScheme.onSecondaryContainer,
             softWrap = true,
         )
@@ -1380,7 +1362,6 @@ private fun SavedWifiConfigCard(
                     Text(
                         text = "ID ${config.networkId}",
                         style = MiuixTheme.textStyles.footnote2,
-                        fontFamily = FontFamily.Monospace,
                         color = MiuixTheme.colorScheme.onTertiaryContainer,
                         fontWeight = FontWeight.Bold
                     )
@@ -1542,7 +1523,6 @@ private fun SavedInfoRow(label: String, value: String) {
         Text(
             text = value,
             style = MiuixTheme.textStyles.footnote1,
-            fontFamily = FontFamily.Monospace,
             color = contentColor,
             modifier = Modifier.weight(0.62f),
             textAlign = TextAlign.End
@@ -1561,15 +1541,6 @@ private fun successfulHandshakeDeviceCount(accessPoint: MonitorAccessPoint?): In
         ?.distinctBy { it.mac.lowercase() }
         ?.count()
         ?: 0
-
-private fun accessPointTitle(entry: MergedAccessPoint?): String =
-    entry?.scanned?.SSID?.takeIf { it.isNotBlank() }
-        ?: entry?.captured?.ssid?.takeIf { it.isNotBlank() }
-        ?: entry?.virtual?.ssid?.removeSurrounding("\"")?.takeIf { it.isNotBlank() }
-        ?: entry?.captured?.bssid
-        ?: entry?.scanned?.BSSID
-        ?: entry?.virtual?.bssid
-        ?: "接入点"
 
 @Composable
 private fun signalInfo(level: Int): Pair<String, Color> = when (level) {

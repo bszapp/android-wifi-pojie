@@ -18,6 +18,7 @@ struct Hc22000Input {
     std::string access_point;
     std::string device;
     Bytes ssid;
+    Bytes pmkid;
     std::optional<HandshakeValidation> validation;
 };
 

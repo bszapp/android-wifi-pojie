@@ -9,6 +9,12 @@ void add(Json &values, const std::string &value) {
     if (std::find(values.begin(), values.end(), value) == values.end()) values.push_back(value);
 }
 bool contains(const Json &values, const std::string &value) { return std::find(values.begin(), values.end(), value) != values.end(); }
+void attach(Store &store, int64_t handshake, int64_t packet) {
+    if (!packet) return;
+    // SELECT from packets keeps the foreign key valid when a retained context frame was evicted.
+    store.sql("INSERT OR IGNORE INTO handshake_packets(handshake,packet) SELECT ?,id FROM packets WHERE id=?")
+        .bind(1, handshake).bind(2, packet).step();
+}
 Bytes binary(const Json &value) {
     return value.is_binary() ? Bytes(value.get_binary().begin(), value.get_binary().end()) : Bytes();
 }
@@ -27,49 +33,53 @@ void quality(Json &metadata, const Json &state) {
 }
 }
 void HandshakeDisplay::save(int64_t id, Json metadata, const Json &state, int64_t packet) {
-    // Build HC22000 from persisted EAPOL state so late SSID backfill also succeeds.
-    if (!metadata.contains("hc22000") && !metadata.at("ssid").is_null()
-        && state.contains("m2Frame") && state.contains("m2Mic")
-        && (state.contains("m1Nonce") || state.contains("m3Nonce"))) {
+    // Rebuild HC22000 from persisted EAPOL state so late SSID backfill, PMKID and M2 all combine.
+    if (!metadata.at("ssid").is_null()
+        && (state.contains("m1Pmkid")
+            || (state.contains("m2Frame") && state.contains("m2Mic")
+                && (state.contains("m1Nonce") || state.contains("m3Nonce"))))) {
         Bytes ssid;
         auto ap = store_.sql("SELECT ssid FROM aps WHERE bssid=?");
         ap.bind(1, metadata.at("bssid").get<std::string>());
         if (ap.step()) ssid = ap.blob(0);
         if (!ssid.empty()) {
-            HandshakeValidation validation;
-            validation.eapol_frame = binary(state.at("m2Frame"));
-            validation.message_integrity_code = binary(state.at("m2Mic"));
-            validation.supplicant_nonce = state.contains("m2Nonce") ? binary(state.at("m2Nonce")) : Bytes();
-            validation.descriptor_version = uint8_t(state.value("m2Version", 0));
-            const uint64_t m2_replay = state.value("m2Replay", uint64_t(0));
-            if (state.contains("m1Nonce")) {
-                validation.authenticator_nonce = binary(state.at("m1Nonce"));
-                validation.message_pair = state.contains("m1Replay") && state.at("m1Replay").get<uint64_t>() == m2_replay
-                    ? uint8_t(0x00) : uint8_t(0x80);
-            } else {
-                validation.authenticator_nonce = binary(state.at("m3Nonce"));
-                validation.message_pair = state.contains("m3Replay") && state.at("m3Replay").get<uint64_t>() == m2_replay + 1
-                    ? uint8_t(0x02) : uint8_t(0x82);
-            }
             Hc22000Input input{
                 metadata.at("bssid").get<std::string>(),
                 metadata.at("deviceMac").get<std::string>(),
                 std::move(ssid),
-                std::move(validation),
+                state.contains("m1Pmkid") ? binary(state.at("m1Pmkid")) : Bytes(),
+                std::nullopt,
             };
+            if (state.contains("m2Frame") && state.contains("m2Mic")
+                && (state.contains("m1Nonce") || state.contains("m3Nonce"))) {
+                HandshakeValidation validation;
+                validation.eapol_frame = binary(state.at("m2Frame"));
+                validation.message_integrity_code = binary(state.at("m2Mic"));
+                validation.supplicant_nonce = state.contains("m2Nonce") ? binary(state.at("m2Nonce")) : Bytes();
+                validation.descriptor_version = uint8_t(state.value("m2Version", 0));
+                const uint64_t m2_replay = state.value("m2Replay", uint64_t(0));
+                if (state.contains("m1Nonce")) {
+                    validation.authenticator_nonce = binary(state.at("m1Nonce"));
+                    validation.message_pair = state.contains("m1Replay") && state.at("m1Replay").get<uint64_t>() == m2_replay
+                        ? uint8_t(0x00) : uint8_t(0x80);
+                } else {
+                    validation.authenticator_nonce = binary(state.at("m3Nonce"));
+                    validation.message_pair = state.contains("m3Replay") && state.at("m3Replay").get<uint64_t>() == m2_replay + 1
+                        ? uint8_t(0x02) : uint8_t(0x82);
+                }
+                input.validation = std::move(validation);
+            }
             if (auto value = generate_hc22000(input)) metadata["hc22000"] = *value;
-        }
-    }
+            else metadata.erase("hc22000");
+        } else metadata.erase("hc22000");
+    } else metadata.erase("hc22000");
     metadata["canValidate"] = metadata.contains("hc22000");
     quality(metadata, state);
     Bytes value = Json::to_cbor(state);
     store_.sql("INSERT INTO handshakes VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata,state=excluded.state")
         .bind(1, id).bind(2, metadata.at("bssid").get<std::string>()).bind(3, metadata.at("deviceMac").get<std::string>()).bind(4, metadata.dump()).bind(5, View(value)).step();
     store_.sql("UPDATE handshake_activity SET deadline=? WHERE handshake=?").bind(1, metadata.at("startUnixMillis").get<int64_t>() + 10000).bind(2, id).step();
-    if (packet) {
-        store_.sql("DELETE FROM handshake_packets WHERE handshake=?").bind(1, id).step();
-        store_.sql("INSERT INTO handshake_packets VALUES(?,?)").bind(1, id).bind(2, packet).step();
-    }
+    attach(store_, id, packet);
     if (metadata.contains("hc22000") && id > store_.meta("hiddenThroughPacket")) {
         // The list only needs the display summary. Keep protocol state out of the communication index.
         Json item{{"bssid", metadata.at("bssid")}, {"deviceMac", metadata.at("deviceMac")},
@@ -83,7 +93,14 @@ void HandshakeDisplay::save(int64_t id, Json metadata, const Json &state, int64_
         if (record) {
             if (packet) store_.sql("UPDATE records SET packet=? WHERE id=?").bind(1, packet).bind(2, record).step();
             store_.update_record(record, std::move(item));
-        } else if (packet) store_.record(packet, item, Priority::handshake);
+        } else {
+            int64_t origin = packet;
+            if (!origin) {
+                auto p = store_.sql("SELECT packet FROM handshake_packets WHERE handshake=? ORDER BY packet LIMIT 1");
+                p.bind(1, id); if (p.step()) origin = p.integer(0);
+            }
+            if (origin) store_.record(origin, item, Priority::handshake);
+        }
     }
     store_.changed("handshake", std::to_string(id));
     store_.changed("device", metadata.at("bssid").get<std::string>() + "/" + metadata.at("deviceMac").get<std::string>());
@@ -120,12 +137,16 @@ void HandshakeDisplay::context(const Frame &frame, int64_t id) {
         if (current == previous_context) return;
         auto s = store_.sql("SELECT id,metadata,state FROM handshakes WHERE bssid=? ORDER BY id"); s.bind(1, bssid);
         while (s.step()) {
+            int64_t handshake = s.integer(0);
             Json metadata = Json::parse(s.text(1)), state = Json::from_cbor(s.blob(2));
             Json previous = metadata;
             if (named) { metadata["ssid"] = utf8(View(frame.ssid)); add(metadata["capturedPacketTypes"], "SSID_CONTEXT"); }
             if (security) metadata["securityContext"] = value["advertisedSecurity"];
             if (!frame.security.empty()) metadata["securityProtocols"] = frame.security;
-            if (metadata != previous) save(s.integer(0), std::move(metadata), state, 0);
+            if (metadata != previous) {
+                save(handshake, std::move(metadata), state, 0);
+                attach(store_, handshake, id);
+            }
         }
     };
     if (!frame.bssid.empty()) update(frame.bssid);
@@ -169,6 +190,9 @@ void HandshakeDisplay::observe(const Packet &packet, const Frame &frame, int64_t
         metadata["securityProtocols"] = context.value("securityProtocols", Json::array());
         auto ap = store_.sql("SELECT ssid FROM aps WHERE bssid=?"); ap.bind(1, frame.bssid); if (ap.step()) { Bytes ssid = ap.blob(0); if (!ssid.empty()) metadata["ssid"] = utf8(View(ssid)); }
         save(id, metadata, state, packet_id);
+        auto context_packet = store_.sql("SELECT packet FROM state WHERE key=?");
+        context_packet.bind(1, "displayContext:" + frame.bssid);
+        if (context_packet.step()) attach(store_, id, context_packet.integer(0));
         store_.sql("INSERT INTO handshake_activity VALUES(?,?)").bind(1, id).bind(2, now + 10000).step();
     }
     metadata["lastUnixMillis"] = std::max(metadata["lastUnixMillis"].get<int64_t>(), now);
@@ -179,6 +203,7 @@ void HandshakeDisplay::observe(const Packet &packet, const Frame &frame, int64_t
         if (frame.eapol->message == 1) {
             state["m1Nonce"] = Json::binary(frame.eapol->nonce);
             state["m1Replay"] = frame.eapol->replay;
+            if (!frame.eapol->pmkid.empty()) state["m1Pmkid"] = Json::binary(frame.eapol->pmkid);
         }
         if (frame.eapol->message == 2) {
             metadata["m2AttemptCount"] = metadata.value("m2AttemptCount", 0) + 1;

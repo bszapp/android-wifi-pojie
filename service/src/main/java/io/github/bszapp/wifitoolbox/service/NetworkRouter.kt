@@ -153,8 +153,10 @@ internal class NetworkRouter(
                 listOfNotNull(flow.ipv4?.hostAddress, flow.ipv6?.hostAddress),
                 (time - flow.assignedAt) / 1000)
         }
+        // Android转换器绑定的是包头转换用的内部地址，不能用来判断系统出口。
+        val exit = top.external.takeUnless { top.androidOrigin }
         RouterStatus(parent?.ipv4?.hostAddress, parent?.ipv6?.hostAddress,
-            top.external[0]?.hostAddress, top.external[1]?.hostAddress, top.dns.toList(), wired, radios)
+            exit?.get(0)?.hostAddress, exit?.get(1)?.hostAddress, top.dns.toList(), wired, radios)
     }
 
     fun publicIp(v6: Boolean): String? = synchronized(lock) {

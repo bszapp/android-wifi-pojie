@@ -94,6 +94,10 @@ internal class CaptureClient(
 ) : CaptureReader(CaptureRepositories.get(context, controller), module, context) {
     override val changes = controller.moduleChanges.filter { it.moduleId == module }.map { Unit }
 
+    suspend fun configure(options: CaptureParserOptions): WorldCaptureState = withContext(Dispatchers.IO) {
+        PagedDataTransport.decode(controller.transact(module, options), WorldCaptureState::class.java)
+    }
+
     override suspend fun state(): WorldCaptureState = withContext(Dispatchers.IO) {
         PagedDataTransport.decode(
             controller.transact(module, CaptureReadState()),

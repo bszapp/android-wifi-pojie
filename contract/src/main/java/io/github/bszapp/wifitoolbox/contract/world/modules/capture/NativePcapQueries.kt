@@ -11,6 +11,13 @@ open class NativePcapQueries(private val parser: NativePcapParser) {
 
     fun health(): JSONObject = query("health")
 
+    fun configure(options: CaptureParserOptions) {
+        query("parserOptions", JSONObject()
+            .put("showProbeOnly", options.showProbeOnly)
+            .put("frameTypes", JSONArray(options.frameTypes))
+            .put("parseData", options.includesData))
+    }
+
     fun range(): MonitorCommunicationRange = range(query("communicationRange"))
 
     fun window(request: CaptureReadWindow): MonitorCommunicationWindowPage {

@@ -19,7 +19,7 @@ internal class NativeCaptureSession(
 ) : AutoCloseable {
     data class Snapshot(
         val session: Long, val latestId: Long, val bytes: Long,
-        val accessPoints: Int, val disconnections: Int, val revision: Long,
+        val accessPoints: Int, val disconnections: Int, val revision: Long, val historyBytes: Long,
     )
     @Volatile var snapshot: Snapshot? = null
         private set
@@ -74,11 +74,11 @@ internal class NativeCaptureSession(
                 .put("nowUnixMillis", System.currentTimeMillis()))
             snapshot = Snapshot(state.getLong("sessionGeneration"), state.getLong("latestCommunicationId"),
                 state.optLong("retainedCaptureBytes"), state.optInt("accessPointCount"),
-                state.optInt("disconnectionCount"), state.optLong("revision"))
+                state.optInt("disconnectionCount"), state.optLong("revision"), state.optLong("historyBytes"))
             val failures = listOf("historyError", "contentError", "metadataError")
                 .map { state.getString(it) }.filter(String::isNotEmpty)
             analysisError = failures.takeIf { it.isNotEmpty() }?.joinToString("；")
-            val signature = listOf("sessionGeneration", "revision", "historyPending", "contentPending", "metadataPending")
+            val signature = listOf("sessionGeneration", "revision", "historyBytes", "historyPending", "contentPending", "metadataPending")
                 .joinToString(":") { state.get(it).toString() } + ":" + analysisError.orEmpty()
             if (signature != lastState) {
                 lastState = signature

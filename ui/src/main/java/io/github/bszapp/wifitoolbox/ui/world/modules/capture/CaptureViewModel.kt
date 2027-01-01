@@ -117,6 +117,22 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
             catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "操作失败") } }
         }
     }
+    internal fun configureParser(options: CaptureParserOptions) {
+        val local = localTool
+        if (local != null) return local.configure(options)
+        val client = reader as? CaptureClient ?: return
+        viewModelScope.launch {
+            try {
+                val updated = client.configure(options)
+                if (reader === client) capture.value = updated
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                mutable.update { it.copy(error = error.message ?: "无法更新解析设置") }
+            }
+        }
+    }
+
     fun clearNonHandshakeData() {
         val tool = localTool
         if (tool != null) tool.clear(handshakesOnly = true)

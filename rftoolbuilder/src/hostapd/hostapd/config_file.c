@@ -3988,6 +3988,10 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		bss->wps_independent = atoi(pos);
 	} else if (os_strcmp(buf, "ap_setup_locked") == 0) {
 		bss->ap_setup_locked = atoi(pos);
+	} else if (os_strcmp(buf, "wps_lock_disabled") == 0) {
+		bss->wps_lock_disabled = atoi(pos);
+	} else if (os_strcmp(buf, "wps_random_defect") == 0) {
+		bss->wps_random_defect = atoi(pos);
 	} else if (os_strcmp(buf, "uuid") == 0) {
 		if (uuid_str2bin(pos, bss->uuid)) {
 			wpa_printf(MSG_ERROR, "Line %d: invalid UUID", line);

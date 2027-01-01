@@ -428,6 +428,7 @@ fun qaHashcatSheet(
     selectedDictionaryIds: Set<String> = emptySet(),
     taskId: String? = null,
     busy: Boolean = false,
+    handshakeText: String? = null,
 ): HashcatSheetState = HashcatSheetState(
     show = true,
     page = page,
@@ -435,6 +436,7 @@ fun qaHashcatSheet(
     selectedDictionaryIds = selectedDictionaryIds,
     taskId = taskId,
     busy = busy,
+    handshakeText = handshakeText,
 )
 
 class QaWifiListPageActions : WifiListDefaultActions {

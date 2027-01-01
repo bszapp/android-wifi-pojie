@@ -16,8 +16,21 @@ fun HashcatScreen(snackbarHostState: SnackbarHostState, viewModel: HashcatViewMo
     val dictionaries by viewModel.dictionaries.collectAsStateWithLifecycle()
     val kernels by viewModel.kernels.collectAsStateWithLifecycle()
     LaunchedEffect(initialHandshake) { initialHandshake?.let(viewModel::openIncoming) }
+    LaunchedEffect(viewModel, snackbarHostState) {
+        viewModel.notices.collect { message ->
+            snackbarHostState.showSnackbar(message)
+        }
+    }
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(viewModel::readFile)
+    }
+    var pendingExportTaskId by remember { mutableStateOf<String?>(null) }
+    val exportDictionaryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        val taskId = pendingExportTaskId
+        pendingExportTaskId = null
+        if (uri != null && taskId != null) {
+            viewModel.exportDictionary(taskId, uri)
+        }
     }
     HashcatScreenContent(
         tasks = tasks,
@@ -41,10 +54,17 @@ fun HashcatScreen(snackbarHostState: SnackbarHostState, viewModel: HashcatViewMo
             override fun reselectDictionaries(id: String) = viewModel.reselectDictionaries(id)
             override fun deleteTask(id: String) = viewModel.deleteTask(id)
             override fun toggleTask(id: String) = viewModel.toggleTask(id)
+            override fun viewHandshake(id: String) = viewModel.viewHandshake(id)
+            override fun exportDictionary(id: String) {
+                pendingExportTaskId = id
+                exportDictionaryLauncher.launch("hashcat-dictionary-${id.take(8)}.txt")
+            }
             override fun pickFile() = pickFile.launch(arrayOf("*/*"))
             override fun openSpeedTest() = viewModel.openSpeedTest()
-            override fun selectSpeedTest(protocol: io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol) =
-                viewModel.selectSpeedTest(protocol)
+            override fun selectSpeedTestProtocol(protocol: io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol) =
+                viewModel.selectSpeedTestProtocol(protocol)
+            override fun selectSpeedTestCredential(credential: io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestCredential) =
+                viewModel.selectSpeedTestCredential(credential)
             override fun speedTest() = viewModel.speedTest()
             override fun openPrecompile() = viewModel.openPrecompile()
             override fun dismissPrecompile() = viewModel.dismissPrecompile()

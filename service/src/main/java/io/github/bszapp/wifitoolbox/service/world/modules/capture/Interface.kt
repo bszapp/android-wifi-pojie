@@ -88,6 +88,10 @@ private class CaptureRuntime(
     ): ParcelFileDescriptor? {
         require(attachment == null) { "监听模块请求不接受附件" }
         return when (request) {
+            is CaptureParserOptions -> {
+                captures.configure(request)
+                PagedDataTransport.encode(captures.state())
+            }
             is CaptureReadState -> PagedDataTransport.encode(captures.state())
             is CaptureReadNonHandshakeBytes -> PagedDataTransport.encode(
                 CaptureLong(captures.nonHandshakeBytes()),

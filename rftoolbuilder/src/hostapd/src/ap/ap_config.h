@@ -510,6 +510,8 @@ struct hostapd_bss_config {
 #ifdef CONFIG_WPS
 	int wps_independent;
 	int ap_setup_locked;
+	int wps_lock_disabled;
+	int wps_random_defect;
 	u8 uuid[16];
 	char *wps_pin_requests;
 	char *device_name;

@@ -60,6 +60,8 @@ string configuration(const Channel& bus) {
             require(pin.size()==8 && pin.find_first_not_of("0123456789")==string::npos,"WPS PIN无效");
             text<<"ap_pin="<<pin<<"\n";
         }
+        if (c.value("wpsLockDisabled",false)) text<<"wps_lock_disabled=1\n";
+        if (c.value("wpsRandomDefect",false)) text<<"wps_random_defect=1\n";
     }
     return text.str();
 }
@@ -86,7 +88,7 @@ std::map<string,string> fields(const string& reply) {
 }
 }
 
-string Hotspot::command(const string& request) {
+string Hotspot::command(const string& request, int timeoutMs) {
     Fd fd(checked(socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0),"hostapd socket"));
     sockaddr_un addr{};
     addr.sun_family=AF_UNIX;
@@ -98,7 +100,7 @@ string Hotspot::command(const string& request) {
     checked(connect(fd.get(),reinterpret_cast<sockaddr*>(&addr),sizeof(addr)),"hostapd connect");
     checked(send(fd.get(),request.data(),request.size(),MSG_NOSIGNAL),"hostapd send");
     pollfd p{fd.get(),POLLIN,0};
-    require(poll(&p,1,1000)>0,"热点控制超时");
+    require(poll(&p,1,timeoutMs)>0,"热点控制超时");
     char response[16384];
     string text(response,checked(recv(fd.get(),response,sizeof(response),0),"hostapd recv"));
     while (!text.empty() && (text.back()=='\r'||text.back()=='\n')) text.pop_back();
@@ -211,11 +213,19 @@ void Hotspot::start(const string& gateway) {
     const auto now=Clock::now();
     auto deadline=now+15s;
     string state="未就绪";
+    auto nextStatus=now;
     while (!stopped) {
         drain();
         try {
             auto values=fields(command("STATUS"));
-            if (values.count("state")) state=values["state"];
+            if (values.count("state")) {
+                state=values["state"];
+                if (Clock::now()>=nextStatus && state!="ENABLED") {
+                    bus.event({{"op","radio"},{"state",state},{"mac",values["bssid[0]"]},
+                               {"channel",values["channel"]},{"freq",values["freq"]}});
+                    nextStatus=Clock::now()+500ms;
+                }
+            }
         } catch (const std::runtime_error&) {}
         if (state=="ENABLED") break;
         if (state=="DFS") deadline=now+660s;
@@ -256,22 +266,39 @@ void Hotspot::actions() {
     }
 }
 
-std::vector<Json> Hotspot::report(const string& mac, const std::map<string,string>& leases,
+Json Hotspot::status(const string& mac) {
+    auto values=fields(command("STATUS",350));
+    require(!values["state"].empty(),"热点状态不可用");
+    Json data={{"op","radio"},{"state",values["state"]},{"mac",values.count("bssid[0]")?values["bssid[0]"]:mac},
+               {"channel",values["channel"]},{"freq",values["freq"]}};
+    if (bus.cfg.value("wps",false)) {
+        try {
+            auto s=command("WPS_GET_STATUS",100);
+            auto at=s.find("PBC Status: ");
+            if (at!=string::npos) data["pbc"]=s.substr(at+12,s.find('\n',at)-at-12);
+        } catch (const std::runtime_error&) {
+            // WPS查询失败时仍发布本轮基本状态。
+        }
+    }
+    return data;
+}
+
+std::vector<Json> Hotspot::report(const std::map<string,string>& leases,
                                   const std::map<string,string>& names) {
     std::vector<Json> batches;
-    auto status=fields(command("STATUS"));
-    require(status.count("state"),"热点状态不可用");
     std::map<string,Json> rows;
     Set seen;
-    auto response=command("STA-FIRST");
-    while (!response.empty() && response.find("FAIL")!=0) {
+    auto response=command("STA-FIRST",400);
+    while (!response.empty()) {
+        // hostapd以空报文结束枚举。FAIL表示当前游标失效，不能将半份列表当成完整快照。
+        require(!stopped && response.find("FAIL")!=0,"设备列表读取中断");
         string id=response.substr(0,response.find('\n'));
         for (char& c:id) c=tolower(static_cast<unsigned char>(c));
         require(macValid(id) && seen.insert(id).second,"关联表已变化");
         auto info=fields(response);
         if (info["flags"].find("[AUTHORIZED]")!=string::npos)
             rows[id]={{"online",true},{"seconds",info["connected_time"]},{"signal",info["signal"]},{"ips",Json::array()}};
-        response=command("STA-NEXT "+id);
+        response=command("STA-NEXT "+id,400);
     }
     for (auto& [key,address]:leases) {
         string id=key.substr(0,12);
@@ -279,13 +306,7 @@ std::vector<Json> Hotspot::report(const string& mac, const std::map<string,strin
         if (!rows.count(id)) rows[id]={{"online",false},{"ips",Json::array()}};
         rows[id]["ips"].push_back(address);
     }
-    Json data={{"op","radio"},{"iface",bus.iface},{"state",status["state"]},{"mac",status.count("bssid[0]")?status["bssid[0]"]:mac},
-               {"channel",status["channel"]},{"freq",status["freq"]},{"first",true},{"clients",Json::array()}};
-    if (bus.cfg.value("wps",false)) {
-        auto s=command("WPS_GET_STATUS");
-        auto at=s.find("PBC Status: ");
-        if (at!=string::npos) data["pbc"]=s.substr(at+12,s.find('\n',at)-at-12);
-    }
+    Json data={{"op","stations"},{"first",true},{"clients",Json::array()}};
     for (auto& [id,row]:rows) {
         if (data["clients"].size()==24) {
             data["last"]=false;

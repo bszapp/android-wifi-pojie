@@ -5,6 +5,9 @@
 #include "handshake_display.h"
 #include "wire.h"
 
+#include <deque>
+#include <map>
+#include <set>
 #include <mutex>
 #include <atomic>
 #include <condition_variable>
@@ -36,10 +39,24 @@ private:
     std::vector<Packet> pending_;
     uint64_t pending_weight_ = 0, batch_started_ = 0;
     bool in_batch_ = false, offline_batch_ = false;
+    bool show_probe_only_ = false;
+    bool parse_data_ = true;
     bool history_pending_ = false;
+    bool history_runnable() const { return history_pending_ && parse_data_; }
+    std::string device_filter() const;
     bool content_pending_ = false;
     bool metadata_pending_ = false;
     bool stopping_ = false;
+    // Keep offsets only. Disabled subtypes keep their place without waking the worker.
+    struct HistoryQueue {
+        std::deque<std::pair<int64_t, int64_t>> packets;
+        int64_t bytes = 0;
+    };
+    std::map<std::string, HistoryQueue> history_queues_;
+    std::set<std::string> selected_types_;
+    bool scoped_ = false;
+    bool selected(const std::string &type) const { return !scoped_ || selected_types_.count(type); }
+    int64_t history_bytes() const;
     int64_t history_cursor_ = 0;
     std::string history_error_;
     std::string content_error_;

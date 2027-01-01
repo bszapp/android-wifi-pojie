@@ -497,9 +497,10 @@ open class MainService(
     override fun startHashcat(request: io.github.bszapp.wifitoolbox.contract.hashcat.HashcatLaunch, inputs: ParcelFileDescriptor) = communication.callFromApp {
         inputs.use { hashcatManager.start(request.id, it, false, request.revision, request.createdAt, request.mode) }
     }
-    override fun startHashcatSpeedTest(program: ParcelFileDescriptor, mode: String, protocol: String): String = communication.callFromApp {
+    override fun startHashcatSpeedTest(program: ParcelFileDescriptor, mode: String, protocol: String, credential: String): String = communication.callFromApp {
         program.use { hashcatManager.startSpeedTest(it, io.github.bszapp.wifitoolbox.contract.hashcat.HashcatMode.valueOf(mode),
-            io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol.valueOf(protocol)) }
+            io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol.valueOf(protocol),
+            io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestCredential.valueOf(credential)) }
     }
     override fun resumeHashcat(request: io.github.bszapp.wifitoolbox.contract.hashcat.HashcatLaunch, inputs: ParcelFileDescriptor) = communication.callFromApp {
         inputs.use { hashcatManager.start(request.id, it, true, request.revision, request.createdAt, request.mode) }

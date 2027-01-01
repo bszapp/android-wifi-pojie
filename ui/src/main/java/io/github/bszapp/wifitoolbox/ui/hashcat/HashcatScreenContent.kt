@@ -36,10 +36,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Memory
@@ -65,6 +68,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,6 +79,7 @@ import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatKernelState
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatKernelStep
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatMode
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatNetwork
+import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestCredential
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskSnapshot
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskState
@@ -112,9 +117,10 @@ import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Back
+import top.yukonga.miuix.kmp.icon.extended.MoreCircle
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-enum class HashcatSheetPage { INPUT, DICTIONARIES, SPEED_TEST, DETAIL }
+enum class HashcatSheetPage { INPUT, DICTIONARIES, SPEED_TEST, DETAIL, HANDSHAKE }
 
 data class HashcatSheetState(
     val show: Boolean = false,
@@ -122,10 +128,12 @@ data class HashcatSheetState(
     val input: String = "",
     val selectedDictionaryIds: Set<String> = emptySet(),
     val speedTestProtocol: HashcatSpeedTestProtocol? = null,
+    val speedTestCredential: HashcatSpeedTestCredential? = null,
     val taskId: String? = null,
     val busy: Boolean = false,
     val message: String? = null,
     val mode: HashcatMode = HashcatMode.GPU,
+    val handshakeText: String? = null,
 )
 
 /** 独立的预编译管理弹层状态，与任务管理完全解耦。 */
@@ -151,9 +159,12 @@ interface HashcatScreenActions {
     fun reselectDictionaries(id: String)
     fun deleteTask(id: String)
     fun toggleTask(id: String)
+    fun viewHandshake(id: String)
+    fun exportDictionary(id: String)
     fun pickFile()
     fun openSpeedTest()
-    fun selectSpeedTest(protocol: HashcatSpeedTestProtocol)
+    fun selectSpeedTestProtocol(protocol: HashcatSpeedTestProtocol)
+    fun selectSpeedTestCredential(credential: HashcatSpeedTestCredential)
     /** 创建服务端合成的速度测试任务并直接运行。 */
     fun speedTest()
     fun openPrecompile()
@@ -205,7 +216,7 @@ fun HashcatScreenContent(
                     actions = {
                         IconButton(onClick = actions::openPrecompile) {
                             Icon(
-                                imageVector = Icons.Rounded.Build,
+                                imageVector = MiuixIcons.MoreCircle,
                                 contentDescription = "预编译管理",
                                 tint = MiuixTheme.colorScheme.onBackground,
                             )
@@ -305,6 +316,7 @@ fun HashcatScreenContent(
             sheet.page == HashcatSheetPage.DICTIONARIES && sheet.taskId != null -> "重选字典"
             sheet.page == HashcatSheetPage.DICTIONARIES -> "选择字典"
             sheet.page == HashcatSheetPage.SPEED_TEST -> "速度测试"
+            sheet.page == HashcatSheetPage.HANDSHAKE -> "原始握手"
             else -> "新建任务"
         },
         onDismissRequest = actions::dismiss,
@@ -341,6 +353,7 @@ fun HashcatScreenContent(
                         HashcatSheetPage.DICTIONARIES -> itemsDictionaries(sheet, dictionaries, actions)
                         HashcatSheetPage.SPEED_TEST -> itemsSpeedTest(sheet, actions)
                         HashcatSheetPage.DETAIL -> itemsDetail(sheet, tasks, connected, actions)
+                        HashcatSheetPage.HANDSHAKE -> itemsHandshake(sheet)
                     }
                     sheet.message?.let { message ->
                         item(key = "sheet-message") { SheetMessage(message) }
@@ -767,7 +780,7 @@ private fun SheetBottomActions(
             TextButton(
                 text = if (sheet.busy) "准备中" else "开始测试",
                 onClick = actions::speedTest,
-                enabled = connected && !sheet.busy && sheet.speedTestProtocol != null,
+                enabled = connected && !sheet.busy && sheet.speedTestProtocol != null && sheet.speedTestCredential != null,
                 modifier = Modifier.weight(1f),
                 colors = ButtonDefaults.textButtonColorsPrimary(),
             )
@@ -797,6 +810,12 @@ private fun SheetBottomActions(
                 )
             }
         }
+        HashcatSheetPage.HANDSHAKE -> TextButton(
+            text = "返回",
+            onClick = actions::previous,
+            enabled = !sheet.busy,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
@@ -1241,37 +1260,67 @@ private fun LazyListScope.itemsDictionaries(
     }
 }
 
-// ── 弹层：速度测试协议选择页 ───────────────────────────────────────────────────
+// ── 弹层：速度测试协议与包类型选择页 ───────────────────────────────────────────────
 
 private fun LazyListScope.itemsSpeedTest(sheet: HashcatSheetState, actions: HashcatScreenActions) {
     item(key = "speedtest-hint") {
         Text(
-            "选择速度测试使用的握手协议，随机密码位于字典第100000行",
+            "选择握手协议与包类型，随机密码位于字典第100000行",
             modifier = Modifier.padding(horizontal = 4.dp),
             style = MiuixTheme.textStyles.footnote1,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )
     }
-    item(key = "speedtest-options") {
+    item(key = "speedtest-protocol") {
+        SmallTitle(text = "握手协议")
         SheetPanel {
             Column(Modifier.fillMaxWidth()) {
-                listOf(
-                    HashcatSpeedTestProtocol.WPA1 to "WPA1-TKIP四次握手",
-                    HashcatSpeedTestProtocol.WPA2 to "WPA2-CCMP四次握手",
-                ).forEachIndexed { index, (protocol, summary) ->
+                val protocols = listOf(
+                    HashcatSpeedTestProtocol.WPA1 to "WPA1-TKIP",
+                    HashcatSpeedTestProtocol.WPA2 to "WPA2-CCMP（通常情况）",
+                    HashcatSpeedTestProtocol.WPA2_80211W to "WPA2-802.11w",
+                )
+                protocols.forEachIndexed { index, (protocol, title) ->
                     val checked = sheet.speedTestProtocol == protocol
                     BasicComponent(
-                        title = protocol.name,
-                        summary = summary,
-                        onClick = { actions.selectSpeedTest(protocol) },
+                        title = title,
+                        onClick = { actions.selectSpeedTestProtocol(protocol) },
                         endActions = {
                             Checkbox(
                                 state = if (checked) ToggleableState.On else ToggleableState.Off,
-                                onClick = { actions.selectSpeedTest(protocol) },
+                                onClick = { actions.selectSpeedTestProtocol(protocol) },
                             )
                         },
                     )
-                    if (index < 1) {
+                    if (index < protocols.lastIndex) {
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    }
+                }
+            }
+        }
+    }
+    item(key = "speedtest-credential") {
+        SmallTitle(text = "包类型")
+        SheetPanel {
+            Column(Modifier.fillMaxWidth()) {
+                val credentials = listOf(
+                    HashcatSpeedTestCredential.PMKID to "PMKID的WPA*01",
+                    HashcatSpeedTestCredential.EAPOL to "EAPOL的WPA*02（通常情况）",
+                )
+                credentials.forEachIndexed { index, (credential, summary) ->
+                    val checked = sheet.speedTestCredential == credential
+                    BasicComponent(
+                        title = credential.name,
+                        summary = summary,
+                        onClick = { actions.selectSpeedTestCredential(credential) },
+                        endActions = {
+                            Checkbox(
+                                state = if (checked) ToggleableState.On else ToggleableState.Off,
+                                onClick = { actions.selectSpeedTestCredential(credential) },
+                            )
+                        },
+                    )
+                    if (index < credentials.lastIndex) {
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     }
                 }
@@ -1413,6 +1462,29 @@ private fun LazyListScope.itemsDetail(
             }
         }
     }
+    item(key = "detail-files") {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            SheetActionChip(
+                icon = Icons.Rounded.Description,
+                label = "查看握手",
+                enabled = !sheet.busy,
+                primary = false,
+                onClick = { actions.viewHandshake(task.id) },
+                modifier = Modifier.weight(1f),
+            )
+            SheetActionChip(
+                icon = Icons.Rounded.Download,
+                label = "导出字典",
+                enabled = !sheet.busy,
+                primary = false,
+                onClick = { actions.exportDictionary(task.id) },
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
     item(key = "detail-secondary") {
         Row(
             Modifier.fillMaxWidth(),
@@ -1440,9 +1512,51 @@ private fun LazyListScope.itemsDetail(
     }
 }
 
+// ── 弹层：原始握手页 ─────────────────────────────────────────────────────────
+
+private fun LazyListScope.itemsHandshake(sheet: HashcatSheetState) {
+    val text = sheet.handshakeText
+    when {
+        text == null -> item(key = "handshake-loading") {
+            SheetPanel {
+                Text(
+                    "正在读取握手文本",
+                    modifier = Modifier.padding(16.dp),
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
+        }
+        !text.isNullOrEmpty() -> item(key = "handshake-content") {
+            SheetPanel {
+                SelectionContainer {
+                    Text(
+                        text = text.trimEnd('\r', '\n'),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        style = MiuixTheme.textStyles.footnote1.copy(fontFamily = FontFamily.Monospace),
+                        color = MiuixTheme.colorScheme.onBackground,
+                    )
+                }
+            }
+        }
+        else -> item(key = "handshake-empty") {
+            SheetPanel {
+                Text(
+                    "未找到握手文本",
+                    modifier = Modifier.padding(16.dp),
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun FindingRow(key: String, position: Long, password: String) {
-    var visible by rememberSaveable(key, password) { mutableStateOf(false) }
+    var visible by rememberSaveable(key, password) { mutableStateOf(true) }
     Row(
         modifier = Modifier
             .fillMaxWidth()

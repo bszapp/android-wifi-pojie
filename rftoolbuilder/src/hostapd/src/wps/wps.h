@@ -660,6 +660,11 @@ struct wps_context {
 	int ap_setup_locked;
 
 	/**
+	 * wps_random_defect - Simulate weak PRNG vulnerable to pixiewps
+	 */
+	int wps_random_defect;
+
+	/**
 	 * uuid - Own UUID
 	 */
 	u8 uuid[16];

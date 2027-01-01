@@ -379,7 +379,7 @@ internal class WorldMonitorPcapTail(
                 val normalized = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
                 repeat(4) { normalized.putInt(fields.int) }
             }
-            return PcapRecord(header, payload)
+            return PcapRecord(header, payload, source.fd, next - length)
         }
         // 活动写入时保留半条记录的位置，停止时只交付边界以内的完整记录。
         if (until != Long.MAX_VALUE) finished = true

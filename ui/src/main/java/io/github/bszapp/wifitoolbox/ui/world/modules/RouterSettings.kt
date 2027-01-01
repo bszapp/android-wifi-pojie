@@ -53,8 +53,13 @@ private fun SaveActions(
                 val latest = controller.snapshot.value?.modules?.find { it.id == page.id }?.configuration as? HotspotConfig
                     ?: error("路由器不可用")
                 val next = change(latest)
-                if (latest != next) controller.patch(WorldPatch(
-                    configureModules = listOf(WorldModuleConfiguration(page.id, next))))
+                if (latest != next) {
+                    controller.patch(WorldPatch(configureModules = listOf(WorldModuleConfiguration(page.id, next))))
+                } else if (page.section == RouterSection.WIFI) {
+                    withContext(Dispatchers.IO) {
+                        PagedDataTransport.decode(controller.transact(page.id, RetryRouterAp(page.input)), RetryRouterAp::class.java)
+                    }
+                }
                 done()
             } catch (e: CancellationException) {
                 throw e
@@ -93,8 +98,8 @@ internal fun RouterSettings(controller: IWorldController, page: RouterPage, modu
             var ipv6 by rememberSaveable { mutableStateOf(config.requestedV6) }
             if (info != null) Details {
                 Detail("上游", if (info.ipv4 == null) "未连接" else "已连接")
-                info.ipv4?.let { Detail("分配的IPv4", it) }
-                info.ipv6?.let { Detail("分配的IPv6", it) }
+                info.ipv4?.let { Detail("上游分配的IPv4", it) }
+                info.ipv6?.let { Detail("上游分配的IPv6", it) }
                 info.exitV4?.let { Detail("出口IPv4", it) }
                 info.exitV6?.let { Detail("出口IPv6", it) }
                 info.dns.forEach { Detail("DNS", it) }
@@ -157,6 +162,7 @@ private fun NetworkFields(current: NetworkSegment, enabled: Boolean, wireless: B
 @Composable
 private fun WiFiSettings(controller: IWorldController, page: RouterPage, module: WorldModule, config: HotspotConfig,
                          radio: RouterRadio?, done: () -> Unit) {
+    val navigator = LocalNavigator.current
     val input = page.input
     val ap = config.access(input)
     var enabled by rememberSaveable { mutableStateOf(ap.segment.enabled) }
@@ -168,15 +174,22 @@ private fun WiFiSettings(controller: IWorldController, page: RouterPage, module:
     var mac by rememberSaveable { mutableStateOf(ap.mac) }
     var wps by rememberSaveable { mutableStateOf(ap.wps) }
     var pin by rememberSaveable { mutableStateOf(ap.pin) }
+    var wpsLockDisabled by rememberSaveable { mutableStateOf(ap.wpsLockDisabled) }
+    var wpsRandomDefect by rememberSaveable { mutableStateOf(ap.wpsRandomDefect) }
     var advanced by rememberSaveable { mutableStateOf(false) }
     Details {
-        Detail("当前状态", radioState(ap, module, radio))
+        Detail("当前状态", radioState(ap, input in module.interfaceInputs, radio))
         if (radio != null) {
-            Detail("MAC地址", radio.mac.uppercase())
+            if (radio.mac.isNotBlank()) Detail("MAC地址", radio.mac.uppercase())
             radio.frequency?.let { Detail("工作频率", "${it}MHz") }
             radio.channel?.let { Detail("当前信道", it.toString()) }
-            Detail("在线设备", "${radio.clients.count { it.online }}台")
         }
+    }
+    radio?.stateWarning()?.let { Message(it, true) }
+    if (radio?.error != null) Message("调整设置后保存，或直接保存以重试此接入点")
+    Card(Modifier.fillMaxWidth()) {
+        ArrowPreference(title = "接入设备", summary = radio?.clientSummary()
+            ?: "查看此接入点的设备", onClick = { navigator.push(page.copy(section = RouterSection.DEVICES)) })
     }
     Card(Modifier.fillMaxWidth()) {
         SwitchPreference(title = "启用WiFi", checked = enabled, onCheckedChange = { enabled = it })
@@ -196,12 +209,19 @@ private fun WiFiSettings(controller: IWorldController, page: RouterPage, module:
     if (auth != HotspotAuth.OPEN) Field("WiFi密码", password) { password = it }
     Card(Modifier.fillMaxWidth()) {
         SwitchPreference(title = "WPS配网", checked = wps, onCheckedChange = { wps = it })
-        if (wps && ap.wps && radio?.state == "ENABLED") PbcAction(controller, page, radio)
+        if (wps && ap.wps && radio?.state == "ENABLED" && !radio.stateStale(System.currentTimeMillis()))
+            PbcAction(controller, page, radio)
         ArrowPreference(title = "接入点MAC地址", summary = mac.ifBlank { "使用网卡地址" }, onClick = { advanced = !advanced })
     }
     if (advanced) Field("MAC地址，留空使用网卡地址", mac) { mac = it }
     if (wps) {
         Field("固定PIN，留空仅用按钮配网", pin, true) { pin = it }
+        Card(Modifier.fillMaxWidth()) {
+            SwitchPreference(title = "禁用WPS Lock", summary = "允许重复尝试路由器PIN而不触发锁定",
+                checked = wpsLockDisabled, onCheckedChange = { wpsLockDisabled = it })
+            SwitchPreference(title = "存在wps随机数缺陷", summary = "模拟存在wps缺陷的弱随机数设备",
+                checked = wpsRandomDefect, onCheckedChange = { wpsRandomDefect = it })
+        }
         if (!ap.wps || !ap.segment.enabled) Message("保存并开启WiFi后可开始按钮配网")
     }
     val range = NetworkFields(ap.segment, enabled, true)
@@ -209,7 +229,8 @@ private fun WiFiSettings(controller: IWorldController, page: RouterPage, module:
     SaveActions(controller, page, done, if (removable) "删除网卡配置" else null,
         remove = { latest -> latest.copy(accessPoints = latest.accessPoints.filterNot { it.input == input }) }) { latest ->
         val next = WirelessAccessPoint(input, range(), ssid, if (auth == HotspotAuth.OPEN) "" else password,
-            band, channel, auth, mac.trim().lowercase(), wps, pin.trim())
+            band, channel, auth, mac.trim().lowercase(), wps, pin.trim(),
+            wpsLockDisabled = wps && wpsLockDisabled, wpsRandomDefect = wps && wpsRandomDefect)
         val profiles = latest.accessPoints.toMutableList()
         val index = profiles.indexOfFirst { it.input == input }
         if (index == -1) profiles.add(next) else profiles[index] = next

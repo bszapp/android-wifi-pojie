@@ -532,8 +532,9 @@ struct Link : Lease {
 void route(Channel& bus) {
     Link link(bus);
     link.open();
-    auto nextAd=Clock::now(), nextReport=nextAd, nextGateway=nextAd;
+    auto nextAd=Clock::now(), nextStatus=nextAd, nextReport=nextAd, nextGateway=nextAd;
     // Join before destroying link. Only the packet loop writes the IPC stream.
+    std::future<Json> status;
     std::future<std::vector<Json>> report;
     while (!stopped) {
         if (!bus.ap) {
@@ -546,17 +547,30 @@ void route(Channel& bus) {
                 link.gateway->process();
                 nextGateway=Clock::now()+5ms;
             }
+            // 每个网卡进程有自己的两条采集任务，按启动时刻计时，同类查询不重入。
+            if (status.valid() && status.wait_for(0s)==std::future_status::ready) {
+                Json sample;
+                try {sample=status.get();}
+                catch (const std::exception&) {sample={{"op","radioFailed"}};}
+                bus.event(sample);
+            }
+            if (!status.valid() && Clock::now()>=nextStatus) {
+                nextStatus=std::max(nextStatus+500ms,Clock::now()+1ms);
+                try {
+                    status=std::async(std::launch::async,&Hotspot::status,&link.ap,macText(link.mac));
+                } catch (const std::system_error&) {bus.event({{"op","radioFailed"}});}
+            }
             if (report.valid() && report.wait_for(0s)==std::future_status::ready) {
                 std::vector<Json> batches;
-                try {
-                    batches=report.get();
-                    nextReport=Clock::now()+2s;
-                } catch (const std::runtime_error&) {nextReport=Clock::now()+1s;}
-                for (auto& batch:batches) bus.event(batch);
+                try {batches=report.get();}
+                catch (const std::exception&) {bus.event({{"op","stationsFailed"}});}
+                for (const auto& batch:batches) bus.event(batch);
             }
             if (!report.valid() && Clock::now()>=nextReport) {
-                report=std::async(std::launch::async,&Hotspot::report,&link.ap,
-                                  macText(link.mac),link.clients,link.names);
+                nextReport=std::max(nextReport+1s,Clock::now()+1ms);
+                try {
+                    report=std::async(std::launch::async,&Hotspot::report,&link.ap,link.clients,link.names);
+                } catch (const std::system_error&) {bus.event({{"op","stationsFailed"}});}
             }
         }
         if (Clock::now()>=nextAd) {

@@ -80,6 +80,7 @@ private val qaScenes = listOf(
     "sheet-hashcat-detail-paused",
     "sheet-hashcat-detail-succeeded",
     "sheet-hashcat-detail-exhausted",
+    "sheet-hashcat-handshake",
 )
 
 @Composable
@@ -253,6 +254,16 @@ private fun qaSceneContent(name: String) {
             val tasks = qaHashcatTasks()
             QaHashcatScreen(page = HashcatSheetPage.DETAIL, taskId = "hashcat-4", tasks = listOf(tasks[3]))
         }
+        "sheet-hashcat-handshake" -> PreviewSheetHost {
+            QaHashcatScreen(
+                page = HashcatSheetPage.HANDSHAKE,
+                taskId = "hashcat-1",
+                handshakeText = listOf(
+                    "WPA*01*4913d600f2c8ac9eb5f6a2c4d1e3b7a9*aabbccddeeff*2eb4fdc3a4ff6601*486f6d65*663b97af9e01*2eb4fdc3a4b3fa4d01*8",
+                    "WPA*02**aabbccddeeff*2eb4fdc3a4ff6601*6f6666696365*663b97af9e01*2eb4fdc3a4b3fa4d01*2",
+                ).joinToString("\n"),
+            )
+        }
         else -> Box(modifier = Modifier.fillMaxSize()) {
             Text(text = "场景 $name 尚未接线")
         }
@@ -271,11 +282,12 @@ private fun QaHashcatScreen(
     selectedDictionaryIds: Set<String> = emptySet(),
     taskId: String? = null,
     busy: Boolean = false,
+    handshakeText: String? = null,
 ) {
     HashcatScreenContent(
         tasks = tasks ?: if (empty) emptyList() else qaHashcatTasks(),
         connected = true,
-        sheet = qaHashcatSheet(page ?: HashcatSheetPage.INPUT, input, selectedDictionaryIds, taskId, busy)
+        sheet = qaHashcatSheet(page ?: HashcatSheetPage.INPUT, input, selectedDictionaryIds, taskId, busy, handshakeText)
             .copy(show = page != null),
         precompile = precompile,
         dictionaries = qaHashcatDictionaries(),
@@ -299,9 +311,12 @@ private object QaHashcatScreenActions : HashcatScreenActions {
     override fun reselectDictionaries(id: String) = Unit
     override fun deleteTask(id: String) = Unit
     override fun toggleTask(id: String) = Unit
+    override fun viewHandshake(id: String) = Unit
+    override fun exportDictionary(id: String) = Unit
     override fun pickFile() = Unit
     override fun openSpeedTest() = Unit
-    override fun selectSpeedTest(protocol: io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol) = Unit
+    override fun selectSpeedTestProtocol(protocol: io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol) = Unit
+    override fun selectSpeedTestCredential(credential: io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestCredential) = Unit
     override fun speedTest() = Unit
     override fun openPrecompile() = Unit
     override fun dismissPrecompile() = Unit

@@ -13,7 +13,7 @@ internal interface CaptureRecorder : AutoCloseable {
     fun clearProgress(): MonitorCaptureClearProgress?
     fun interruptClear(operation: Long)
     fun settleClear()
-    fun acceptFrame(source: Long, header: ByteArray, data: ByteArray, offset: Int, length: Int)
+    fun acceptFrame(source: Long, record: io.github.bszapp.wifitoolbox.service.PcapRecord)
     fun flush()
     fun stop()
 

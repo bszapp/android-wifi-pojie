@@ -40,6 +40,8 @@ internal class WorldCapturePool(
     private var receiving = false
     // 每个输入只保存最后一个待读完的任务。下一次录制立即写入文件，按原顺序解析。
     private val tails = mutableMapOf<String, Deferred<Unit>>()
+    private val draining = mutableSetOf<RecordingReader>()
+    private var parserOptions = CaptureParserOptions()
     private val scans = mutableSetOf<Long>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessions = mutableMapOf<Pair<Long, String>, InputSession>()
@@ -107,10 +109,14 @@ internal class WorldCapturePool(
             } catch (error: Exception) { reportError("刷新监听流", error) }
         }, 0, 60, TimeUnit.MILLISECONDS)
         scope.launch {
+            var lastBacklog = 0L
             while (isActive) {
                 // 定时提交与收包控制互不等待，读者到达截止位置时另行提交。
                 delay(500)
                 val recorder = synchronized(lock) { recorders[module] } ?: continue
+                val backlog = synchronized(lock) { backlogBytes() }
+                if (backlog != lastBacklog && maxOf(backlog, lastBacklog) >= CaptureParserOptions.WARNING_BYTES) onChanged()
+                lastBacklog = backlog
                 try { recorder.flush() } catch (error: Exception) { reportError("提交监听解析缓存", error) }
             }
         }
@@ -195,7 +201,7 @@ internal class WorldCapturePool(
             val recorder = task.await()
             input.packets.collect { record ->
                 diagnostics.frame.measure(frameLock) {
-                    recorder.acceptFrame(session.source, record.header, record.bytes, 0, record.bytes.size)
+                    recorder.acceptFrame(session.source, record)
                 }
             }
             recorder.flush()
@@ -293,6 +299,7 @@ internal class WorldCapturePool(
             }
             synchronized(lock) {
                 if (available) {
+                    if (parserOptions != CaptureParserOptions()) recorder.configure(parserOptions)
                     recorders[module] = recorder
                     if (receiving) recorder.start()
                 }
@@ -338,6 +345,7 @@ internal class WorldCapturePool(
         session.reader = null
         session.readerError = null
         tails[session.inputSourceId] = reader.job
+        draining.add(reader)
         return session.inputSourceId to reader
     }
 
@@ -348,6 +356,7 @@ internal class WorldCapturePool(
         } finally {
             // 旧任务只能回收自己的句柄，失败也不能停止已经重开的录制。
             reader.job.invokeOnCompletion { error ->
+                synchronized(lock) { draining.remove(reader) }
                 runCatching { reader.input.close() }.onFailure { reportError("关闭监听输入", it) }
                 synchronized(lock) { if (tails[id] === reader.job) tails.remove(id) }
                 if (error != null && error !is CancellationException) reportError("读取监听积压数据", error)
@@ -419,6 +428,21 @@ internal class WorldCapturePool(
 
     fun scanning(module: Long): Boolean = synchronized(lock) { module in scans }
 
+    fun configure(options: CaptureParserOptions) {
+        synchronized(lock) {
+            recorders[module]?.configure(options)
+            parserOptions = options
+        }
+        onChanged()
+    }
+
+    private fun backlogBytes(): Long {
+        val recorder = recorders[module] ?: return 0L
+        val unread = sessions.values.sumOf { it.reader?.input?.unreadBytes ?: 0L } +
+            draining.sumOf { it.input.unreadBytes }
+        return parserOptions.backlogBytes(recorder.deferredBytes, recorder.snapshot?.historyBytes ?: 0L, unread)
+    }
+
     fun state(): WorldCaptureState {
         return diagnostics.state.measure(lock) {
             val recorder = recorders[module]
@@ -428,6 +452,8 @@ internal class WorldCapturePool(
             val states = inputs.associateWith { runCatching { session(it).control.state() }.getOrNull() }
             WorldCaptureState(
                 recording = receiving,
+                parserOptions = parserOptions,
+                backlogBytes = backlogBytes(),
                 clearProgress = recorder?.clearProgress(),
                 bytes = snapshot?.bytes ?: 0L,
                 sources = names,

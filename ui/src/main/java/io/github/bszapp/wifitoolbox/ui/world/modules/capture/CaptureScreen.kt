@@ -80,7 +80,9 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
     val filters by model.filters.collectAsStateWithLifecycle()
     val worldCapture by model.worldCapture.collectAsStateWithLifecycle()
     val accessPoints by model.accessPoints.collectAsStateWithLifecycle()
-    val busy = local?.progress?.collectAsStateWithLifecycle()?.value
+    val busy = local?.busy?.collectAsStateWithLifecycle()?.value == true
+    val backlog = local?.replayBytes?.collectAsStateWithLifecycle()?.value ?: worldCapture?.backlogBytes ?: 0L
+    val parserOptions = local?.parserOptions ?: worldCapture?.parserOptions
     val localError = local?.errors?.collectAsStateWithLifecycle()?.value?.firstOrNull()
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -116,9 +118,9 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
                         if (!search) { keyword = ""; focusManager.clearFocus() }
                     }
                     CaptureAction(Icons.Rounded.FilterList, "筛选") { selector = ""; showFilter = true }
-                    if (busy == null) CaptureAction(Icons.Rounded.DeleteSweep, "仅清空非握手数据（保留DHCP设备名协商）") { model.clearNonHandshakeData() }
+                    if (!busy) CaptureAction(Icons.Rounded.DeleteSweep, "仅清空非握手数据（保留DHCP设备名协商）") { model.clearNonHandshakeData() }
                 })
-            if (busy != null) PcapProgressCard(busy)
+            if (parserOptions != null) ParserBacklog(parserOptions, backlog, model::configureParser)
             if (search) SearchBar(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                 inputField = {
@@ -159,7 +161,7 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
             }
             (display.error ?: localError)?.let { Text(it, color = colors.error, modifier = Modifier.align(Alignment.TopCenter)
                 .padding(top = padding.calculateTopPadding()).padding(16.dp), style = MiuixTheme.textStyles.body2) }
-            if (display.count == 0 && display.error == null && localError == null && busy == null) {
+            if (display.count == 0 && display.error == null && localError == null && !busy) {
                 Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(Icons.Rounded.ManageSearch, null, Modifier.size(64.dp), tint = colors.onSurfaceVariantSummary)
                     Spacer(Modifier.height(12.dp))

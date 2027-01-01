@@ -70,6 +70,9 @@ internal data class MonitorState(
 internal data class PcapRecord(
     val header: ByteArray,
     val bytes: ByteArray,
+    // 仅在当前记录交付期间有效。需要延后读取的消费者自行复制描述符。
+    val file: java.io.FileDescriptor? = null,
+    val payloadOffset: Long = -1L,
 )
 
 internal data class FlowCommandResult(

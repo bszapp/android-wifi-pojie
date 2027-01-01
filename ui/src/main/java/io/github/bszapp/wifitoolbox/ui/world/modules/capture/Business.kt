@@ -18,6 +18,7 @@ import io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiGroupCard
 import io.github.bszapp.wifitoolbox.ui.widget.wifilist.WifiDetailSheet
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.CaptureParserOptions
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.WorldCaptureState
 import io.github.bszapp.wifitoolbox.ui.model.WifiQrNetwork
 import androidx.compose.ui.platform.LocalContext
@@ -203,6 +204,23 @@ internal fun WorldCapturePanel(
         exportSelection.launch("监听-${module.id}-${device.replace(":", "")}.pcap")
     }
     val current = capture
+    var requestedOptions by remember(client) { mutableStateOf<CaptureParserOptions?>(null) }
+    val parserOptions = requestedOptions ?: current?.parserOptions
+    val parserBacklog = if (parserOptions?.frameTypes == current?.parserOptions?.frameTypes)
+        current?.backlogBytes ?: 0L else 0L
+    fun configureParser(options: CaptureParserOptions) {
+        requestedOptions = options
+        commands.runTaskCommand {
+            stateMutex.withLock {
+                if (requestedOptions != options) return@withLock
+                try {
+                    capture = client.configure(options)
+                } finally {
+                    if (requestedOptions == options) requestedOptions = null
+                }
+            }
+        }
+    }
     val navigator = io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator.current
     var frequencySource by remember { mutableStateOf<String?>(null) }
     var selectSource by remember { mutableStateOf(false) }
@@ -304,7 +322,11 @@ internal fun WorldCapturePanel(
         WorldToolbarButton(ListToolbarAction.CAPTURE, current != null) {
             navigator.push(Route.Capture(module = module.id))
         }
-        WorldToolbarButton(ListToolbarAction.EXPORT, (current?.bytes ?: 0) > 0) { export.launch("监听-${module.id}.pcap") }
+        CaptureParserMenu(parserOptions, parserBacklog,
+            ListPageMenuOption("export", ListToolbarAction.EXPORT.description, enabled = (current?.bytes ?: 0L) > 0L) {
+                export.launch("监听-${module.id}.pcap")
+            }, ::configureParser)
+
         WorldToolbarMenu(ListToolbarAction.CLEAR.icon, "清理抓取数据", listOf(
             ListPageMenuOption("all", "清空抓取数据（${formatMonitorByteCount(current?.bytes ?: 0L)}）",
                 enabled = (current?.bytes ?: 0) > 0) { commands.run {
@@ -338,6 +360,7 @@ internal fun WorldCapturePanel(
     }) { modifier, padding ->
         LazyColumn(modifier, contentPadding = PaddingValues(start = 12.dp, end = 12.dp,
             top = padding.calculateTopPadding(), bottom = bottom + 160.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (parserOptions != null) parserBacklogWarning(parserOptions, parserBacklog, ::configureParser)
             current?.errors?.forEach { (source, reason) -> item { BasicComponent(title = source, summary = reason) } }
             error?.let { item { BasicComponent(title = "读取失败", summary = it) } }
             if (module.status != ModuleStatus.WORKING || current?.recording == true) item {
@@ -365,24 +388,25 @@ internal fun WorldCapturePanel(
     }
     detail?.let { initial ->
         val group = groups.firstOrNull { it.ssid == initial.ssid } ?: initial
-        WifiDetailSheet(show = detailOpen, group = group, deviceAssessments = assessments,
+        WifiDetailSheet(show = detailOpen, group = group, deviceAssessments = assessments, captureMode = true,
             onDismiss = { detailOpen = false }, onDismissFinished = { detail = null },
             capturedAccessPoints = detailPoints,
             onOpenCommunication = openCommunication, deviceDetailContent = { ap, device ->
-                var liveDevice by remember(ap.bssid, device.mac) { mutableStateOf(device) }
+                var liveRecords by remember(ap.bssid, device.mac, current?.communicationSession) { mutableStateOf(device.handshakes) }
                 LaunchedEffect(ap.bssid, device.mac, controller, current?.communicationSession) {
                     controller.moduleChanges
                         .filter { it.moduleId == module.id }
                         .onStart { emit(io.github.bszapp.wifitoolbox.contract.world.WorldModuleChange(module.id, -1L)) }
                         .conflate()
                         .collect {
-                            liveDevice = device.copy(handshakes = client.handshakes(
+                            liveRecords = client.handshakes(
                                 current?.communicationSession ?: 0L,
                                 ap.bssid,
                                 device.mac,
-                            ))
+                            )
                         }
                 }
+                val liveDevice = device.copy(handshakes = liveRecords)
                 MonitorDeviceDetailSheet(ap, liveDevice, savedNetworks = savedConfigurations, handshakeTest = handshakeTest,
                     onClearHandshakeTestResult = { handshakeTest = MonitorHandshakeTestUiState() },
                     onDismiss = { detailOpen = false },

@@ -19,10 +19,7 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
                            private val admission: (String, String?) -> Unit = { _, _ -> }) : AutoCloseable {
     private var key: String? = null
     @Volatile private var running: Session? = null
-    fun radioStatus(): RouterRadio? {
-        val sample = running?.radio ?: return null
-        return sample.second.takeIf { System.nanoTime() - sample.first < 8_000_000_000L }
-    }
+    fun radioStatus(): RouterRadio? = running?.radio
     @Volatile var failure: String? = null
         private set
 
@@ -69,6 +66,7 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
             .put("channel", config.channel).put("password", config.passphrase)
             .put("band", if (config.band == HotspotBand.BAND_5) "a" else "g").put("auth", config.auth.name)
             .put("mac", config.mac).put("wps", config.wps).put("pin", config.pin)
+            .put("wpsLockDisabled", config.wpsLockDisabled).put("wpsRandomDefect", config.wpsRandomDefect)
             .put("v4", config.segment.ipv4).put("v6", config.segment.ipv6).put("whitelist", policy.whitelist)
         val signature = settings.toString()
         if (signature == key && failure == null) {
@@ -81,7 +79,7 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
         if (key == signature) return
         close()
         key = signature
-        val session = Session(segment)
+        val session = Session(segment, config.getString("iface"))
         running = session
         try {
             forwarding = active
@@ -100,7 +98,7 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
         failure = null
     }
 
-    private inner class Session(val segment: NetworkSegment?) {
+    private inner class Session(val segment: NetworkSegment?, val inputName: String) {
         val pbc = java.util.concurrent.ConcurrentHashMap<String, ArrayBlockingQueue<Boolean>>()
         fun command(value: JSONObject) {
             val bytes = value.toString().toByteArray()
@@ -242,31 +240,44 @@ internal class NetworkEdge(private val host: WorldModuleHost, private val router
             }
         }
 
-        @Volatile var radio: Pair<Long, RouterRadio>? = null
-        private val stations = mutableListOf<RouterClient>()
+        @Volatile var radio = RouterRadio(inputName, "", "", null, null, emptyList())
+        private var stationBatch: MutableList<RouterClient>? = null
 
-        private fun readRadio(q: JSONObject) {
-            check(segment != null)
-            if (q.getBoolean("first")) stations.clear()
-            val input = q.getString("iface")
+        // 两类消息都由此会话的FIFO读线程合并。只有完整批次才能替换上一份设备列表。
+        private fun readStations(q: JSONObject) {
+            if (q.getBoolean("first")) stationBatch = mutableListOf()
+            val stations = checkNotNull(stationBatch)
             val rows = q.getJSONArray("clients")
             for (i in 0 until rows.length()) {
                 val row = rows.getJSONObject(i)
                 val ips = row.getJSONArray("ips")
-                stations += RouterClient(input, row.getString("name"), List(ips.length()) { ips.getString(it) },
+                stations += RouterClient(inputName, row.getString("name"), List(ips.length()) { ips.getString(it) },
                     row.optString("seconds").toLongOrNull(), row.getString("mac"),
                     row.optString("signal").toIntOrNull(), row.getBoolean("online"))
             }
             if (q.getBoolean("last")) {
-                radio = System.nanoTime() to RouterRadio(input, q.getString("state"), q.getString("mac"),
-                    q.optString("channel").toIntOrNull(), q.optString("freq").toIntOrNull(), stations.toList(), q.optString("pbc"))
+                radio = radio.copy(clients = stations.toList(), clientsUpdatedAt = System.currentTimeMillis(),
+                    clientsFailed = false)
+                stationBatch = null
             }
         }
 
         private fun control(q: JSONObject): JSONObject {
             val reply = JSONObject()
             when (q.getString("op")) {
-                "radio" -> readRadio(q)
+                "radio" -> radio = radio.copy(state = q.getString("state"), mac = q.getString("mac"),
+                    channel = q.optString("channel").toIntOrNull(), frequency = q.optString("freq").toIntOrNull(),
+                    pbc = q.optString("pbc", radio.pbc), stateUpdatedAt = System.currentTimeMillis(), stateFailed = false)
+                "radioFailed" -> radio = radio.copy(stateFailed = true)
+                "stations", "stationsFailed" -> try {
+                    if (q.getString("op") == "stations") readStations(q) else {
+                        stationBatch = null
+                        radio = radio.copy(clientsFailed = true)
+                    }
+                } catch (_: Exception) {
+                    stationBatch = null
+                    radio = radio.copy(clientsFailed = true)
+                }
                 "pbcResult" -> pbc[q.getString("token")]?.offer(q.getBoolean("ok"))
                 "rejected", "blockedName" -> if (running === this && segment != null) {
                     val mac = q.getString("mac").lowercase()

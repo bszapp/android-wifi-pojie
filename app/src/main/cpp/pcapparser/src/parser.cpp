@@ -122,7 +122,7 @@ void Parser::apply(const Packet &packet) {
         }
     }
     Priority priority = frame.retention;
-    if (frame.type == 2 && !frame.encrypted && frame.body.size >= 8 && frame.body[0] == 0xaa && frame.body[1] == 0xaa)
+    if (parse_data_ && frame.type == 2 && !frame.encrypted && frame.body.size >= 8 && frame.body[0] == 0xaa && frame.body[1] == 0xaa)
         priority = std::max(priority, protocols_.priority(be16(frame.body, 6), frame.body.sub(8)));
     while (store_.low_space(packet.bytes.size() * 4 + 16384)) {
         if (!store_.evict(priority)) { store_.add_meta("droppedPackets", 1); return; }
@@ -162,7 +162,7 @@ void Parser::replay_batch(bool retry_together) {
                 if ((error.code & 255) != SQLITE_FULL) throw;
                 Frame frame = parse_frame(packet);
                 Priority priority = frame.retention;
-                if (frame.type == 2 && !frame.encrypted && frame.body.size >= 8) priority = std::max(priority, protocols_.priority(be16(frame.body, 6), frame.body.sub(8)));
+                if (parse_data_ && frame.type == 2 && !frame.encrypted && frame.body.size >= 8) priority = std::max(priority, protocols_.priority(be16(frame.body, 6), frame.body.sub(8)));
                 if (!store_.evict(priority)) { ++dropped_; done = true; }
             } catch (...) { store_.rollback(); known_keys_.reset_cache(); protocols_.reset(); throw; }
         }
@@ -185,7 +185,7 @@ void Parser::consume(const Packet &packet, Frame &frame, Priority priority) {
         store_.sql("INSERT INTO disconnections VALUES(?,?,?)").bind(1, id).bind(2, id).bind(3, metadata.dump()).step();
         store_.changed("disconnection", std::to_string(id));
     }
-    if (!frame.encrypted || !history_pending_) decode(packet, frame, id);
+    if (parse_data_ && (!frame.encrypted || !history_pending_)) decode(packet, frame, id);
     if (protocols_.content_pending()) { content_pending_ = true; history_wakeup_.notify_all(); }
     if (id % 128 == 0) store_.sql("DELETE FROM samples WHERE ts<?").bind(1, store_.meta("latestTimestamp") - 5000000000LL).step();
 }
@@ -233,7 +233,14 @@ void Parser::decode(const Packet &packet, Frame &frame, int64_t id, bool histori
     }
     if (decoded) store_.sql("UPDATE packets SET decoded=1 WHERE id=?").bind(1, id).step();
 }
+int64_t Parser::history_bytes() const {
+    int64_t bytes = 0;
+    for (const auto &entry : history_queues_)
+        if (selected(entry.first)) bytes += entry.second.bytes;
+    return bytes;
+}
 void Parser::request_history() {
+    history_queues_.clear();
     history_pending_ = true; history_cursor_ = 0; history_error_.clear();
     store_.meta("historyPending", 1); store_.meta("historyCursor", 0);
     history_wakeup_.notify_all();
@@ -246,20 +253,20 @@ void Parser::request_metadata() {
 void Parser::history_loop() {
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
-        history_wakeup_.wait(lock, [this] { return stopping_ || history_pending_ || content_pending_ || metadata_pending_; });
+        history_wakeup_.wait(lock, [this] { return stopping_ || history_runnable() || content_pending_ || metadata_pending_; });
         // Coalesce rolling notifications without forcing a commit on each deleted chunk.
         // The deadline is measured from the first packet, including time already spent in this batch.
-        if (in_batch_ && metadata_pending_ && !history_pending_ && !content_pending_ && !stopping_) {
+        if (in_batch_ && metadata_pending_ && !history_runnable() && !content_pending_ && !stopping_) {
             const auto started = batch_started_;
             const auto elapsed = monotonic_millis() - started;
             const uint64_t delay = offline_batch_ ? 12 : 100;
             if (elapsed < delay) history_wakeup_.wait_for(lock, std::chrono::milliseconds(delay - elapsed), [this, started] {
-                return stopping_ || !in_batch_ || batch_started_ != started || !metadata_pending_ || history_pending_ || content_pending_;
+                return stopping_ || !in_batch_ || batch_started_ != started || !metadata_pending_ || history_runnable() || content_pending_;
             });
         }
         query_wakeup_.wait_for(lock, std::chrono::milliseconds(1), [this] { return stopping_ || waiting_queries_ == 0; });
         if (stopping_) return;
-        try { if (history_pending_) replay_history_batch(); content_pending_ = content_pending_ || protocols_.content_pending(); }
+        try { if (history_runnable()) replay_history_batch(); content_pending_ = content_pending_ || protocols_.content_pending(); }
         catch (const std::exception &error) {
             store_.rollback(); known_keys_.reset_cache(); protocols_.reset();
             history_error_ = std::string(error.what()).substr(0, 1024);
@@ -276,15 +283,16 @@ void Parser::history_loop() {
         } catch (const std::exception &error) {
             store_.rollback(); metadata_error_ = std::string(error.what()).substr(0, 1024); metadata_pending_ = false;
         }
-        if (history_pending_ || content_pending_ || metadata_pending_) history_wakeup_.wait_for(lock, std::chrono::milliseconds(1), [this] { return stopping_; });
+        if (history_runnable() || content_pending_ || metadata_pending_) history_wakeup_.wait_for(lock, std::chrono::milliseconds(1), [this] { return stopping_; });
     }
 }
 void Parser::replay_history_batch() {
     finish_batch();
     if (!history_pending_) return;
-    int64_t start_cursor = history_cursor_;
     uint64_t started = monotonic_millis(), weight = 0;
     bool preparing = known_keys_.pending();
+    bool indexed = false;
+    int64_t latest = 0;
     const uint64_t batch_limit = std::max<uint64_t>(16384, std::min(store_.memory_budget() / 8, store_.journal_reserve() / 4));
     store_.begin();
     try {
@@ -296,26 +304,66 @@ void Parser::replay_history_batch() {
             }
             preparing = false;
         }
-        Packet packet; int64_t id;
-        {
-            auto s = store_.sql("SELECT p.id,p.source,p.ts,p.link,p.original,p.payload FROM packets p WHERE p.id>? AND p.decoded=0 AND p.encrypted=1 AND (EXISTS(SELECT 1 FROM known_keys k WHERE k.bssid=p.bssid AND k.mac=p.mac) OR (p.mac='' AND EXISTS(SELECT 1 FROM group_keys g WHERE g.bssid=p.bssid))) ORDER BY p.id LIMIT 1"); s.bind(1, history_cursor_);
-            if (!s.step()) { history_pending_ = false; break; }
-            id = s.integer(0); packet.source = uint64_t(s.integer(1)); packet.timestamp_ns = uint64_t(s.integer(2)); packet.link_type = uint32_t(s.integer(3)); packet.original_length = uint32_t(s.integer(4)); packet.bytes = s.blob(5);
+        // Index outstanding rows in short slices. No payload reads during enumeration.
+        // New input can extend the tail between batches.
+        if (!indexed) {
+            indexed = true;
+            latest = store_.scalar("SELECT coalesce(max(id),0) FROM packets");
+            const auto end = std::min<int64_t>(latest, history_cursor_ + 4096);
+            if (end > history_cursor_) {
+                auto rows = store_.sql("SELECT p.id,p.subtype,length(p.payload)+16 FROM packets p WHERE p.id>? AND p.id<=? AND p.decoded=0 AND p.encrypted=1 AND (EXISTS(SELECT 1 FROM known_keys k WHERE k.bssid=p.bssid AND k.mac=p.mac) OR (p.mac='' AND EXISTS(SELECT 1 FROM group_keys g WHERE g.bssid=p.bssid))) ORDER BY p.id");
+                rows.bind(1, history_cursor_).bind(2, end);
+                bool exhausted = true;
+                while (rows.step()) {
+                    history_cursor_ = rows.integer(0);
+                    auto &queue = history_queues_[rows.text(1)];
+                    queue.packets.emplace_back(history_cursor_, rows.integer(2));
+                    queue.bytes += rows.integer(2);
+                    if (monotonic_millis() - started >= 12) { exhausted = false; break; }
+                }
+                if (exhausted) history_cursor_ = end;
+                if (monotonic_millis() - started >= 12) break;
+            }
         }
-        history_cursor_ = id;
+        HistoryQueue *next = nullptr;
+        for (auto &entry : history_queues_) {
+            auto &items = entry.second.packets;
+            if (!items.empty() && selected(entry.first) && (!next || items.front().first < next->packets.front().first))
+                next = &entry.second;
+        }
+        if (!next) {
+            if (history_cursor_ >= latest) history_pending_ = false;
+            break;
+        }
+        const auto [id, bytes] = next->packets.front();
+        next->packets.pop_front();
+        next->bytes -= bytes;
+        Packet packet;
+        {
+            auto s = store_.sql("SELECT source,ts,link,original,payload FROM packets WHERE id=? AND decoded=0");
+            s.bind(1, id);
+            if (!s.step()) continue;
+            packet.source = uint64_t(s.integer(0)); packet.timestamp_ns = uint64_t(s.integer(1)); packet.link_type = uint32_t(s.integer(2)); packet.original_length = uint32_t(s.integer(3)); packet.bytes = s.blob(4);
+        }
         Frame frame = parse_frame(packet);
         decode(packet, frame, id, true); store_.add_meta("revision", 1);
         weight += packet.bytes.size() * 8 + 16384;
         if (weight >= batch_limit || monotonic_millis() - started >= 12) break;
       }
-      store_.meta("historyPending", history_pending_ ? 1 : 0); store_.meta("historyCursor", history_cursor_);
+      int64_t checkpoint = history_cursor_;
+      for (const auto &entry : history_queues_)
+          if (!entry.second.packets.empty()) checkpoint = std::min(checkpoint, entry.second.packets.front().first - 1);
+      store_.meta("historyPending", history_pending_ || checkpoint < history_cursor_ ? 1 : 0);
+      store_.meta("historyCursor", checkpoint);
       store_.commit();
     } catch (const DbError &error) {
-        store_.rollback(); known_keys_.reset_cache(); protocols_.reset(); history_cursor_ = start_cursor;
+        store_.rollback(); known_keys_.reset_cache(); protocols_.reset(); history_queues_.clear();
+        history_cursor_ = store_.meta("historyCursor"); history_pending_ = true;
         if ((error.code & 255) == SQLITE_FULL && store_.evict(Priority::other)) return;
         throw;
     } catch (...) {
-        store_.rollback(); known_keys_.reset_cache(); protocols_.reset(); history_cursor_ = start_cursor;
+        store_.rollback(); known_keys_.reset_cache(); protocols_.reset(); history_queues_.clear();
+        history_cursor_ = store_.meta("historyCursor"); history_pending_ = true;
         throw;
     }
 }
@@ -380,7 +428,9 @@ void Parser::update_entities(const Packet &packet, const Frame &f, int64_t id) {
         ap["ssid"] = utf8(View(f.ssid));
     }
     if (f.visibility) ap["ssidVisibility"] = f.visibility == 1 ? "VISIBLE" : "HIDDEN";
-    if (f.signal && f.a2 == f.bssid) ap["lastSignal"] = Json{{"dbm", *f.signal}, {"ts", packet.timestamp_ns}};
+    if (f.signal && f.a2 == f.bssid &&
+        (!ap.contains("lastSignal") || ap["lastSignal"].value("ts", uint64_t(0)) <= packet.timestamp_ns))
+        ap["lastSignal"] = Json{{"dbm", *f.signal}, {"ts", packet.timestamp_ns}};
     for (const auto &value : f.security) if (std::find(ap["securityProtocols"].begin(), ap["securityProtocols"].end(), value) == ap["securityProtocols"].end()) ap["securityProtocols"].push_back(value);
     store_.sql("UPDATE aps SET metadata=? WHERE bssid=?").bind(1, ap.dump()).bind(2, f.bssid).step();
     store_.changed("accessPoint", f.bssid);
@@ -392,7 +442,9 @@ void Parser::update_entities(const Packet &packet, const Frame &f, int64_t id) {
             auto identity = store_.sql("SELECT name,priority FROM identities WHERE mac=?"); identity.bind(1, f.device);
             if (identity.step()) { metadata["name"] = identity.text(0); metadata["namePriority"] = identity.integer(1); }
         }
-        if (f.signal && f.a2 == f.device) metadata["lastSignal"] = Json{{"dbm", *f.signal}, {"ts", packet.timestamp_ns}};
+        if (f.signal && f.a2 == f.device &&
+            (!metadata.contains("lastSignal") || metadata["lastSignal"].value("ts", uint64_t(0)) <= packet.timestamp_ns))
+            metadata["lastSignal"] = Json{{"dbm", *f.signal}, {"ts", packet.timestamp_ns}};
         if (f.encrypted && metadata.value("decryptionStatus", "") == "plaintext") {
             metadata["decryptionStatus"] = "protocolUnknown";
             if (metadata.value("protocol", "") == "open") metadata["protocol"] = "unknown";
@@ -474,6 +526,7 @@ void Parser::clear_locked(bool handshakes_only) {
     dropped_ = 0;
     history_pending_ = false;
     history_cursor_ = 0;
+    history_queues_.clear();
     history_error_.clear();
     content_pending_ = false;
     content_error_.clear();
@@ -495,16 +548,22 @@ Json Parser::signal(const std::string &bssid, const std::string &mac) {
     bool recent = a.integer(3) > 0;
     return Json{{"latestDbm", latest}, {"averageDbm", recent ? a.real(0) : double(latest)}, {"minimumDbm", recent ? a.integer(1) : latest}, {"maximumDbm", recent ? a.integer(2) : latest}, {"sampleCount", recent ? a.integer(3) : 1}, {"lastSeenUnixMillis", last / 1000000}};
 }
+std::string Parser::device_filter() const {
+    if (show_probe_only_) return {};
+    // Filter before LIMIT so a full page of probe responses cannot hide later devices.
+    return " AND (NOT EXISTS(SELECT 1 FROM counters c WHERE c.bssid=d.bssid AND c.mac=d.mac AND c.subtype='management.5')"
+           " OR EXISTS(SELECT 1 FROM counters c WHERE c.bssid=d.bssid AND c.mac=d.mac AND c.subtype<>'management.5'))";
+}
 Json Parser::point(const std::string &bssid) {
     auto s = store_.sql("SELECT metadata FROM aps WHERE bssid=?"); s.bind(1, bssid);
     if (!s.step()) return Json::object();
     Json value = decode_json(s.text(0)); value.erase("lastSignal"); value["signal"] = signal(bssid, "");
-    auto count = store_.sql("SELECT count(*) FROM devices WHERE bssid=?"); count.bind(1, bssid); count.step(); value["deviceCount"] = count.integer(0);
+    auto count = store_.sql("SELECT count(*) FROM devices d WHERE bssid=?" + device_filter()); count.bind(1, bssid); count.step(); value["deviceCount"] = count.integer(0);
     auto handshakes = store_.sql("SELECT count(DISTINCT mac) FROM handshakes WHERE bssid=? AND json_extract(metadata,'$.canValidate')=1 "
                                   "AND json_extract(metadata,'$.status')='success' AND json_extract(metadata,'$.captureQuality')='complete'"); handshakes.bind(1, bssid); handshakes.step(); value["handshakeDeviceCount"] = handshakes.integer(0); return value;
 }
 Json Parser::device(const std::string &bssid, const std::string &mac) {
-    auto s = store_.sql("SELECT metadata FROM devices WHERE bssid=? AND mac=?"); s.bind(1, bssid).bind(2, mac);
+    auto s = store_.sql("SELECT metadata FROM devices d WHERE bssid=? AND mac=?" + device_filter()); s.bind(1, bssid).bind(2, mac);
     if (!s.step()) return Json::object();
     Json value = decode_json(s.text(0)); value.erase("lastSignal"); value.erase("namePriority"); value.erase("activeContext"); value["frameGroups"] = Json::array();
     std::string decryption = value.value("decryptionStatus", "protocolUnknown");
@@ -548,6 +607,23 @@ Json Parser::query(const Json &request) {
     WaitingQuery waiting(waiting_queries_, query_wakeup_);
     std::lock_guard<std::mutex> lock(mutex_);
     std::string op = request.value("op", "health");
+    if (op == "parserOptions") {
+        const bool parse_data = request.at("parseData").get<bool>();
+        const bool probes = request.at("showProbeOnly").get<bool>();
+        // Only the query callback filter; never touch the stored cache for this option.
+        show_probe_only_ = probes;
+        const auto types = request.at("frameTypes").get<std::set<std::string>>();
+        if (parse_data != parse_data_ || !scoped_ || types != selected_types_) {
+            finish_batch();
+            selected_types_ = types;
+            scoped_ = true;
+            parse_data_ = parse_data;
+            if (history_bytes() > 0) history_pending_ = true;
+            if (parse_data_) history_wakeup_.notify_all();
+            store_.add_meta("revision", 1);
+        }
+        return Json{{"ok",true}, {"revision",store_.meta("revision")}};
+    }
     if (op == "beginLive") {
         store_.begin_live();
         return Json{{"live",true}};
@@ -565,7 +641,9 @@ Json Parser::query(const Json &request) {
             const auto expire = deadline >= 0 && deadline <= now;
             int64_t cutoff = -1;
             bool publish = false;
-            if (store_.live() && !history_pending_) {
+            if (store_.live()) {
+                // Publish mature groups during history replay too. The input clock
+                // still protects the five-second merge window for recent traffic.
                 // While behind, advance by capture time only. An idle live input also
                 // advances by wall time. A frozen and drained input has no future packet.
                 auto state = request.value("inputState","current");
@@ -591,7 +669,8 @@ Json Parser::query(const Json &request) {
             }
         }
         Json result = store_.health(); result["droppedPackets"] = result["droppedPackets"].get<uint64_t>() + dropped_;
-        result["historyPending"] = history_pending_; result["historyCursor"] = history_cursor_; result["historyError"] = history_error_;
+        result["historyBytes"] = history_runnable() ? history_bytes() : 0;
+        result["historyPending"] = history_runnable(); result["historyCursor"] = history_cursor_; result["historyError"] = history_error_;
         result["keyPreparationPending"] = known_keys_.pending();
         result["contentPending"] = content_pending_; result["contentError"] = content_error_;
         result["metadataPending"] = metadata_pending_; result["metadataError"] = metadata_error_;
@@ -660,7 +739,7 @@ Json Parser::query(const Json &request) {
         while (s.step()) if (!append(point(s.text(0)), "bssid")) break;
     } else if (op == "devices") {
         std::string bssid = request.at("bssid");
-        auto s = store_.sql("SELECT mac FROM devices WHERE bssid=? AND mac>? ORDER BY mac LIMIT ?"); s.bind(1, bssid).bind(2, request.value("after", "")).bind(3, limit + 1);
+        auto s = store_.sql("SELECT mac FROM devices d WHERE bssid=? AND mac>?" + device_filter() + " ORDER BY mac LIMIT ?"); s.bind(1, bssid).bind(2, request.value("after", "")).bind(3, limit + 1);
         while (s.step()) if (!append(device(bssid, s.text(0)), "mac")) break;
     } else if (op == "records") {
         std::string bssid = request.value("bssid", ""), mac = request.value("mac", ""), kind = request.value("kind", ""), keyword = request.value("keyword", "");
@@ -791,15 +870,20 @@ void Parser::export_pcap(int fd, const Json &filter) {
         sql += " AND " + std::string(column) + "=?";
         arguments.push_back(value);
     };
-    text_filter("bssid", filter.value("bssid", ""));
-    text_filter("mac", filter.value("mac", ""));
+    // A handshake export is scoped by handshake_packets, which includes AP broadcast SSID context
+    // frames whose mac column is empty; bssid/mac equality would drop those frames.
+    const std::string handshake = filter.value("handshake", "");
+    if (handshake.empty()) {
+        text_filter("bssid", filter.value("bssid", ""));
+        text_filter("mac", filter.value("mac", ""));
+    }
     const auto add_id_filter = [&](const char *table, const char *key, const std::string &value) {
         if (value.empty()) return;
         try { (void)std::stoll(value); } catch (...) { throw std::invalid_argument("invalid PCAP export record id"); }
         sql += " AND id IN(SELECT packet FROM " + std::string(table) + " WHERE " + key + "=?)";
         arguments.push_back(value);
     };
-    add_id_filter("handshake_packets", "handshake", filter.value("handshake", ""));
+    add_id_filter("handshake_packets", "handshake", handshake);
     if (filter.contains("disconnection") && !filter.at("disconnection").get<std::string>().empty()) {
         const std::string value = filter.at("disconnection").get<std::string>();
         try { (void)std::stoll(value); } catch (...) { throw std::invalid_argument("invalid PCAP export disconnection id"); }
@@ -818,7 +902,7 @@ void Parser::export_pcap(int fd, const Json &filter) {
             sql += ")";
         }
     }
-    sql += " ORDER BY id";
+    sql += " ORDER BY ts,id";
     auto s = store_.sql(sql);
     for (size_t index = 0; index < arguments.size(); ++index) s.bind(int(index + 1), arguments[index]);
     uint32_t link = 0; bool header = false;

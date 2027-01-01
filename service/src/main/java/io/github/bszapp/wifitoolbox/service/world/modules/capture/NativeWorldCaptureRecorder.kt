@@ -34,7 +34,11 @@ internal class NativeWorldCaptureRecorder(
         android.system.Os.chmod(directory.absolutePath, 448) // 0700
         NativePcapParser(directory.absolutePath, 0L, 0L)
     }
-    private val session = NativeCaptureSession(parser, savedNetworks, onChanged, reportError, inputState)
+    private val packets = DeferredPcapInput(parser, directory, onChanged)
+    val deferredBytes: Long get() = packets.activeBytes
+    private val session = NativeCaptureSession(parser, savedNetworks, onChanged, reportError) {
+        if (packets.activeBytes > 0L) "backlog" else inputState()
+    }
     val snapshot get() = session.snapshot
     private val queries = session.queries
     private val reportErrorCallback = reportError
@@ -55,11 +59,13 @@ internal class NativeWorldCaptureRecorder(
     @Volatile private var progress: MonitorCaptureClearProgress? = null
 
     override val analysisError: String?
-        get() = session.analysisError
+        get() = packets.error ?: session.analysisError
 
     init {
         session.start()
     }
+
+    fun configure(options: CaptureParserOptions) = packets.configure(options, queries)
 
     override fun start() {
         check(!closed) { "原生录制器已关闭" }
@@ -85,7 +91,7 @@ internal class NativeWorldCaptureRecorder(
                 }
                 val result = runCatching {
                     if (switching) {
-                        parser.clear(keep)
+                        packets.clear(keep)
                         val size = bytes()
                         MonitorCaptureClearProgress(keep, false, MonitorCaptureClearStage.FINISHED, size, size, operation)
                     } else null
@@ -113,9 +119,10 @@ internal class NativeWorldCaptureRecorder(
 
     override fun settleClear() = Unit
 
-    override fun acceptFrame(source: Long, header: ByteArray, data: ByteArray, offset: Int, length: Int) {
+    override fun acceptFrame(source: Long, record: io.github.bszapp.wifitoolbox.service.PcapRecord) {
+        val header = record.header
+        val length = record.bytes.size
         require(header.size >= 16) { "监听包头长度无效" }
-        require(offset >= 0 && length >= 0 && offset <= data.size - length) { "监听包数据范围无效" }
         val packetHeader = ByteBuffer.wrap(header, 0, 16).order(ByteOrder.LITTLE_ENDIAN)
         val seconds = packetHeader.int.toLong() and 0xffffffffL
         val micros = packetHeader.int.toLong() and 0xffffffffL
@@ -129,9 +136,8 @@ internal class NativeWorldCaptureRecorder(
                 // 收包状态只控制写入源。已冻结的读者仍须消费截止位置之前的帧。
                 if (closed) return
                 clearBarrier ?: run {
-                    val bytes = if (offset == 0 && length == data.size) data else data.copyOfRange(offset, offset + length)
-                    parser.acceptPacket(source, seconds * 1_000_000_000L + micros * 1_000L, 127, original, bytes)
-                    dirty = true
+                    if (packets.accept(source, seconds * 1_000_000_000L + micros * 1_000L, 127, original,
+                            record.bytes, record.file, record.payloadOffset)) dirty = true
                     return
                 }
             }
@@ -212,7 +218,7 @@ internal class NativeWorldCaptureRecorder(
         clearJob?.cancel(false)
         executor.shutdown()
         runCatching { executor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS) }
-        session.close()
+        try { packets.close() } finally { session.close() }
         directory.deleteRecursively()
     }
 }

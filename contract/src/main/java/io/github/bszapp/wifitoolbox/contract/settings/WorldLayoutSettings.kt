@@ -252,7 +252,8 @@ private fun WorldConfiguration.json(): JSONObject = when (this) {
             for (ap in accessPoints) put(JSONObject().put("input", ap.input).put("segment", ap.segment.json())
                 .put("ssid", ap.ssid).put("passphrase", ap.passphrase).put("channel", ap.channel)
                 .put("band", ap.band.name).put("auth", ap.auth.name)
-                .put("mac", ap.mac).put("wps", ap.wps).put("pin", ap.pin))
+                .put("mac", ap.mac).put("wps", ap.wps).put("pin", ap.pin)
+                .put("wpsLockDisabled", ap.wpsLockDisabled).put("wpsRandomDefect", ap.wpsRandomDefect))
         })
         .put("access", JSONObject().put("whitelist", access.whitelist).put("allowed", JSONArray(access.allowed))
             .put("blocked", JSONArray(access.blocked)).put("names", JSONArray(access.names)))
@@ -284,7 +285,8 @@ private fun JSONObject.configuration(default: WorldConfiguration?): WorldConfigu
                 WirelessAccessPoint(ap.getString("input"), ap.getJSONObject("segment").segment(),
                     ap.getString("ssid"), ap.getString("passphrase"), HotspotBand.valueOf(ap.getString("band")),
                     ap.getInt("channel"), HotspotAuth.valueOf(ap.getString("auth")),
-                    ap.optString("mac"), ap.optBoolean("wps"), ap.optString("pin"))
+                    ap.optString("mac"), ap.optBoolean("wps"), ap.optString("pin"),
+                    ap.optBoolean("wpsLockDisabled"), ap.optBoolean("wpsRandomDefect"))
             } },
             getBoolean("fixed"), getString("requestedV4"), getString("requestedV6"),
             getJSONArray("forwards").let { rules -> List(rules.length()) { i ->

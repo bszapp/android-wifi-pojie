@@ -1,6 +1,7 @@
 #include "parser.h"
 #include "hc22000.h"
 
+#include <cstdio>
 #include <ctime>
 #include <iostream>
 #include <memory>
@@ -32,46 +33,78 @@ Packet eapol(uint64_t timestamp, unsigned message) {
     frame[5] = uint8_t(flags >> 8); frame[6] = uint8_t(flags); frame[16] = message < 3 ? 1 : 2;
     packet.bytes.insert(packet.bytes.end(), frame.begin(), frame.end()); packet.original_length = uint32_t(packet.bytes.size()); return packet;
 }
-std::string notice(std::time_t when) {
-    std::tm local{};
-    char prefix[11]{};
-    expect(localtime_r(&when, &local) && std::strftime(prefix, sizeof(prefix), "[%H:%M:%S]", &local) == 10, "local time");
-    return std::string(prefix) + "该握手记录已经包含密码哈希信息";
+Packet eapol_pmkid(uint64_t timestamp, const Bytes &pmkid) {
+    Packet packet = eapol(timestamp, 1);
+    Bytes rsn{48, 38, 1, 0, 0xac, 0x0f, 0x00, 0x04, 1, 0, 0xac, 0x0f, 0x00, 0x04,
+        1, 0, 0xac, 0x0f, 0x00, 0x02, 0, 0, 1, 0};
+    rsn.insert(rsn.end(), pmkid.begin(), pmkid.end());
+    size_t frame_start = 32;
+    packet.bytes[frame_start + 3] = uint8_t(95 + rsn.size());
+    packet.bytes[frame_start + 49] = 0x11;
+    packet.bytes[frame_start + 97] = uint8_t(rsn.size() >> 8);
+    packet.bytes[frame_start + 98] = uint8_t(rsn.size());
+    packet.bytes.insert(packet.bytes.end(), rsn.begin(), rsn.end());
+    packet.original_length = uint32_t(packet.bytes.size());
+    return packet;
 }
-void test_notice() {
-    Hc22000Input input{};
-    expect(!generate_hc22000(input), "missing input has no notice");
+void test_hc22000() {
+    const Bytes pmkid = unhex("112233445566778899aabbccddeeff00");
+    Hc22000Input input{"02:00:00:00:00:01", "02:00:00:00:00:02", {}, {}, std::nullopt};
+    expect(!generate_hc22000(input), "missing input has no hc22000");
     input.ssid = Bytes{'a'};
-    expect(!generate_hc22000(input), "a network name alone has no notice");
+    input.pmkid = Bytes(15, 0);
+    expect(!generate_hc22000(input), "short PMKID has no hc22000");
+    input.pmkid = pmkid;
+    auto pmkid_line = generate_hc22000(input);
+    expect(pmkid_line && *pmkid_line == "WPA*01*112233445566778899aabbccddeeff00*020000000001*020000000002*61***", "PMKID produces WPA*01");
     input.validation.emplace().eapol_frame.resize(96);
-    expect(!generate_hc22000(input), "truncated frame has no notice");
-    input.validation->eapol_frame.resize(97);
-    auto before = std::time(nullptr);
-    auto value = generate_hc22000(input);
-    expect(value == notice(before) || value == notice(std::time(nullptr)), "notice uses execution time");
+    expect(generate_hc22000(input) == pmkid_line, "truncated EAPOL still yields WPA*01");
+    input.validation->eapol_frame.assign(99, 0);
+    input.validation->eapol_frame[81] = 0x77;
+    input.validation->message_integrity_code.assign(16, 0x88);
+    input.validation->authenticator_nonce.assign(32, 0x99);
+    input.validation->message_pair = 0x80;
+    auto both = generate_hc22000(input);
+    expect(both && both->find("WPA*01*") == 0 && both->find("\nWPA*02*") != std::string::npos, "PMKID and EAPOL produce both lines");
+    std::string wpa02 = both->substr(both->find("\nWPA*02*") + 1);
+    std::vector<std::string> fields;
+    for (size_t start = 0;;) {
+        size_t end = wpa02.find('*', start);
+        fields.push_back(end == std::string::npos ? wpa02.substr(start) : wpa02.substr(start, end - start));
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    expect(fields.size() == 9 && fields[2] == std::string(32, '8'), "WPA*02 uses supplied MIC");
+    expect(fields[7].substr(162, 32) == std::string(32, '0'), "EAPOL MIC bytes are zeroed");
+    input.validation.reset();
     input.ssid.resize(33);
-    expect(!generate_hc22000(input), "oversized SSID has no notice");
+    expect(!generate_hc22000(input), "oversized SSID has no hc22000");
     input.ssid.clear();
-    expect(!generate_hc22000(input), "empty SSID has no notice");
-    char pattern[] = "/var/tmp/pcapparser-notice-XXXXXX";
+    expect(!generate_hc22000(input), "empty SSID has no hc22000");
+
+    char pattern[] = "/var/tmp/pcapparser-hc22000-XXXXXX";
     auto directory = mkdtemp(pattern); if (!directory) throw std::runtime_error("mkdtemp failed");
     Parser parser(directory, 8 << 20, 8 << 20);
-    parser.packet(eapol(1000000000, 1)); parser.packet(eapol(1200000000, 2));
+    parser.packet(eapol_pmkid(1000000000, pmkid));
     auto list = [&] { return parser.query(Json{{"op", "records"}, {"kind", "wpa_handshake"}}); };
-    expect(list()["count"] == 0, "no notice before network identification");
+    expect(list()["count"] == 0, "no handshake before network identification");
     Bytes body(12, 0); Bytes name = unhex("000474657374"); body.insert(body.end(), name.begin(), name.end());
-    before = std::time(nullptr);
     parser.packet(management(1300000000, 5, body, true));
     Json result = list();
     auto saved = result.at("values")[0].at("handshake").at("hc22000");
-    expect(result["count"] == 1 && (saved == notice(before) || saved == notice(std::time(nullptr))), "late identification publishes the notice once");
+    expect(result["count"] == 1 && saved == "WPA*01*112233445566778899aabbccddeeff00*020000000001*020000000002*74657374***",
+        "PMKID alone publishes a complete handshake after late identification");
     auto published = [&] { return parser.query(Json{{"op", "handshakes"}, {"publishedOnly", true}})["values"]; };
-    expect(published().size() == 1 && published()[0]["status"] == "inProgress", "offline queries keep capture time");
+    expect(published().size() == 1 && published()[0]["canValidate"] == true, "PMKID handshake is validatable");
+    parser.packet(eapol(1400000000, 2));
+    saved = parser.query(Json{{"op", "handshakes"}})["values"][0].at("hc22000");
+    expect(saved.get<std::string>().find("WPA*01*") == 0 && saved.get<std::string>().find("\nWPA*02*") != std::string::npos,
+        "M2 combines with M1 PMKID into both formats");
     auto revision = parser.query(Json{{"op", "health"}}).at("revision");
     auto live = parser.query(Json{{"op", "health"}, {"nowUnixMillis", 11000}});
-    expect(live["revision"] > revision && published()[0]["status"] == "unknown" && published()[0]["hc22000"] == saved, "idle recorder expires without changing notice");
+    expect(live["revision"] > revision && published()[0]["status"] == "unknown" && published()[0]["hc22000"] == saved, "idle recorder preserves both formats");
     parser.clear(true);
-    expect(list()["count"] == 0 && parser.query(Json{{"op", "handshakes"}})["values"][0]["hc22000"] == saved, "timeline keeps notice while list stays empty");
+    expect(list()["count"] == 0 && parser.query(Json{{"op", "handshakes"}})["values"][0]["hc22000"] == saved, "timeline keeps hc22000 while list stays empty");
 }
 void test_display() {
     char pattern[] = "/var/tmp/pcapparser-display-XXXXXX"; const char *directory = mkdtemp(pattern); if (!directory) throw std::runtime_error("mkdtemp failed");
@@ -103,8 +136,8 @@ void test_display() {
     expect(parser->query(Json{{"op", "handshakes"}, {"publishedOnly", true}})["values"].size() == 1, "unpublished observations stay out of the app");
     Json page = parser->query(Json{{"op", "handshakes"}, {"bssid", "02:00:00:00:00:01"}, {"limit", 1}});
     expect(page["values"].size() == 1 && page["nextAfter"].is_string(), "display query is keyset paged");
-    expect(records()[0]["hc22000"] == first.at("hc22000") && records()[0]["canValidate"] == true, "display and action use the same notice");
-    expect(!records()[1].contains("hc22000") && records()[1]["canValidate"] == false, "rejected association has no notice");
+    expect(records()[0]["hc22000"] == first.at("hc22000") && records()[0]["canValidate"] == true, "display and action use the same hc22000");
+    expect(!records()[1].contains("hc22000") && records()[1]["canValidate"] == false, "rejected association has no hc22000");
     std::string serialized = records().dump();
     for (const char *field : {"mic", "nonce", "eapolFrame", "exportPacketCount"}) expect(serialized.find(std::string("\"") + field + "\"") == std::string::npos, "display metadata contains no verifier or packet export material");
     parser->flush(); parser.reset();
@@ -159,8 +192,65 @@ void test_credentials() {
     expect(device(*parser)["decryptionStatus"] == "noPassword" && parser->query(Json{{"op", "credentialRequests"}})["values"].empty(), "current-epoch reply resolves the request");
     expect(parser->query(Json{{"op", "integrity"}})["foreignKeyViolations"] == 0, "credential lifecycle preserves foreign keys");
 }
+Packet beacon(uint64_t timestamp) {
+    Packet packet = association(); packet.timestamp_ns = timestamp; packet.bytes.resize(24);
+    packet.bytes[0] = uint8_t(8 << 4);
+    for (unsigned i = 0; i < 6; ++i) {
+        packet.bytes[10 + i] = packet.bytes[16 + i];
+        packet.bytes[4 + i] = 0xff;
+    }
+    Bytes body(12, 0); Bytes ssid = unhex("000474657374");
+    body.insert(body.end(), ssid.begin(), ssid.end());
+    packet.bytes.insert(packet.bytes.end(), body.begin(), body.end());
+    packet.original_length = uint32_t(packet.bytes.size()); return packet;
+}
+std::vector<Bytes> exported_frames(Parser &parser, const Json &filter) {
+    FILE *file = tmpfile(); if (!file) throw std::runtime_error("tmpfile failed");
+    int fd = fileno(file);
+    parser.export_pcap(fd, filter);
+    rewind(file);
+    Bytes data;
+    for (int ch; (ch = fgetc(file)) != EOF;) data.push_back(uint8_t(ch));
+    fclose(file);
+    expect(data.size() >= 24, "exported pcap has a global header");
+    std::vector<Bytes> frames;
+    for (size_t offset = 24; offset + 16 <= data.size();) {
+        uint32_t length = uint32_t(data[offset + 8]) | (uint32_t(data[offset + 9]) << 8)
+            | (uint32_t(data[offset + 10]) << 16) | (uint32_t(data[offset + 11]) << 24);
+        expect(offset + 16 + length <= data.size(), "exported pcap record is complete");
+        frames.emplace_back(data.begin() + offset + 16, data.begin() + offset + 16 + length);
+        offset += 16 + length;
+    }
+    return frames;
+}
+void test_handshake_export() {
+    char pattern[] = "/var/tmp/pcapparser-export-XXXXXX";
+    const char *directory = mkdtemp(pattern); if (!directory) throw std::runtime_error("mkdtemp failed");
+    Parser parser(directory, 8 << 20, 8 << 20);
+    Packet context = beacon(900000000);
+    Packet auth = management(1000000000, 11, unhex("000001000000"));
+    Packet assoc = association(); assoc.timestamp_ns = 1050000000;
+    Packet m1 = eapol(1100000000, 1), m2 = eapol(1200000000, 2);
+    Packet m3 = eapol(1300000000, 3), m4 = eapol(1400000000, 4);
+    Packet deauth = management(1500000000, 12, Bytes{1, 0}, true);
+    for (const Packet &packet : {context, auth, assoc, m1, m2, m3, m4, deauth}) parser.packet(packet);
+    Json handshakes = parser.query(Json{{"op", "handshakes"}})["values"];
+    expect(handshakes.size() == 1, "one handshake is observed");
+    Json filter{{"bssid", "02:00:00:00:00:01"}, {"mac", "02:00:00:00:00:02"},
+        {"handshake", handshakes[0]["id"]}};
+    auto frames = exported_frames(parser, filter);
+    expect(frames.size() == 7, "handshake export keeps every observed frame plus SSID context");
+    expect(frames.front() == context.bytes && frames.back() == m4.bytes,
+        "handshake export starts with AP broadcast SSID context and ends with the final EAPOL frame");
+    expect(frames[1] == auth.bytes && frames[2] == assoc.bytes && frames[3] == m1.bytes
+        && frames[4] == m2.bytes && frames[5] == m3.bytes,
+        "handshake export preserves original packet order");
+    auto eapol_only = exported_frames(parser, Json{{"bssid", "02:00:00:00:00:01"},
+        {"mac", "02:00:00:00:00:02"}, {"subtypes", Json::array({"data.eapol"})}});
+    expect(eapol_only.size() == 4, "non-handshake subtype export still filters by bssid and mac");
+}
 }
 int main() {
-    try { test_notice(); test_credentials(); test_display(); std::cout << "credential, protocol and display states passed\n"; return 0; }
+    try { test_hc22000(); test_credentials(); test_display(); test_handshake_export(); std::cout << "credential, protocol, display and export states passed\n"; return 0; }
     catch (const std::exception &error) { std::cerr << error.what() << '\n'; return 1; }
 }

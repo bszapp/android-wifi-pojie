@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import io.github.bszapp.wifitoolbox.contract.AppControllerProvider
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatMode
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatNetwork
+import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestCredential
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskState
 import io.github.bszapp.wifitoolbox.ui.dictionary.DictionaryResource
@@ -14,7 +15,9 @@ import io.github.bszapp.wifitoolbox.ui.dictionary.DictionaryStore
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -30,6 +33,8 @@ class HashcatViewModel(application: Application) : AndroidViewModel(application)
     val precompile = _precompile.asStateFlow()
     private val _dictionaries = MutableStateFlow<List<DictionaryResource>>(emptyList())
     val dictionaries = _dictionaries.asStateFlow()
+    private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val notices = _notices.asSharedFlow()
     private var incomingOpened = false
 
     init {
@@ -107,6 +112,49 @@ class HashcatViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun viewHandshake(id: String) {
+        val form = _sheet.value
+        if (form.busy) return
+        _sheet.value = form.copy(
+            show = true,
+            page = HashcatSheetPage.HANDSHAKE,
+            taskId = id,
+            handshakeText = null,
+            busy = true,
+            message = null,
+        )
+        viewModelScope.launch {
+            try {
+                val text = controller.readHandshake(id)
+                val current = _sheet.value
+                if (current.page == HashcatSheetPage.HANDSHAKE && current.taskId == id) {
+                    _sheet.compareAndSet(current, current.copy(handshakeText = text, busy = false, message = null))
+                }
+            } catch (error: Throwable) {
+                taskError(error)
+            }
+        }
+    }
+
+    fun exportDictionary(id: String, uri: Uri) {
+        val form = _sheet.value
+        if (form.busy) return
+        _sheet.value = form.copy(busy = true, message = null)
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { output ->
+                        controller.exportDictionary(id, output)
+                    } ?: error("无法打开导出位置")
+                }
+                _sheet.value = _sheet.value.copy(busy = false)
+                _notices.tryEmit("已导出字典文件")
+            } catch (error: Throwable) {
+                taskError(error)
+            }
+        }
+    }
+
     fun dismiss() {
         _sheet.value = _sheet.value.copy(show = false, message = null)
     }
@@ -149,10 +197,17 @@ class HashcatViewModel(application: Application) : AndroidViewModel(application)
     fun previous() {
         val form = _sheet.value
         val page = when {
+            form.page == HashcatSheetPage.HANDSHAKE -> HashcatSheetPage.DETAIL
             form.page == HashcatSheetPage.DICTIONARIES && form.taskId != null -> HashcatSheetPage.DETAIL
             else -> HashcatSheetPage.INPUT
         }
-        _sheet.value = form.copy(page = page, message = null, speedTestProtocol = null)
+        _sheet.value = form.copy(
+            page = page,
+            message = null,
+            speedTestProtocol = null,
+            speedTestCredential = null,
+            handshakeText = null,
+        )
     }
 
     fun select(id: String) {
@@ -217,22 +272,33 @@ class HashcatViewModel(application: Application) : AndroidViewModel(application)
     fun openSpeedTest() {
         val form = _sheet.value
         if (form.busy) return
-        _sheet.value = form.copy(page = HashcatSheetPage.SPEED_TEST, speedTestProtocol = null, message = null)
+        _sheet.value = form.copy(
+            page = HashcatSheetPage.SPEED_TEST,
+            speedTestProtocol = null,
+            speedTestCredential = null,
+            message = null,
+        )
     }
 
-    fun selectSpeedTest(protocol: HashcatSpeedTestProtocol) {
+    fun selectSpeedTestProtocol(protocol: HashcatSpeedTestProtocol) {
         if (_sheet.value.busy) return
         _sheet.value = _sheet.value.copy(speedTestProtocol = protocol, message = null)
+    }
+
+    fun selectSpeedTestCredential(credential: HashcatSpeedTestCredential) {
+        if (_sheet.value.busy) return
+        _sheet.value = _sheet.value.copy(speedTestCredential = credential, message = null)
     }
 
     fun speedTest() {
         val form = _sheet.value
         val protocol = form.speedTestProtocol
-        if (form.busy || protocol == null) return
+        val credential = form.speedTestCredential
+        if (form.busy || protocol == null || credential == null) return
         viewModelScope.launch {
             _sheet.value = form.copy(busy = true, message = null)
             try {
-                val id = controller.startSpeedTest(form.mode, protocol)
+                val id = controller.startSpeedTest(form.mode, protocol, credential)
                 _sheet.value = HashcatSheetState(show = true, page = HashcatSheetPage.DETAIL, taskId = id, mode = form.mode)
             } catch (error: Throwable) {
                 taskError(error)

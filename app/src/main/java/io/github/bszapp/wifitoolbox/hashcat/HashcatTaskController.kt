@@ -312,10 +312,14 @@ class HashcatTaskController(
         }
     }
 
-    override suspend fun startSpeedTest(mode: HashcatMode, protocol: HashcatSpeedTestProtocol): String = withContext(Dispatchers.IO) {
+    override suspend fun startSpeedTest(
+        mode: HashcatMode,
+        protocol: HashcatSpeedTestProtocol,
+        credential: HashcatSpeedTestCredential,
+    ): String = withContext(Dispatchers.IO) {
         val active = requireBinding()
         val id = ParcelFileDescriptor.open(program, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
-            active.service.startHashcatSpeedTest(fd, mode.name, protocol.name)
+            active.service.startHashcatSpeedTest(fd, mode.name, protocol.name, credential.name)
         }
         // 本地只落一条元数据占位；握手与字典由服务合成，完成后会经备份通道归档到 App。
         synchronized(storeLock) {
@@ -353,6 +357,25 @@ class HashcatTaskController(
         check(snapshot.state == HashcatTaskState.PAUSED) { "任务未处于暂停状态" }
         upload(active, taskId, resume = true)
         fetch(active, taskId)
+    }
+
+    override suspend fun readHandshake(taskId: String): String = withContext(Dispatchers.IO) {
+        require(UUID.fromString(taskId).toString() == taskId) { "任务ID无效" }
+        synchronized(storeLock) {
+            val file = File(taskDirectory(taskId), "handshake.hc22000")
+            check(file.isFile) { "未找到任务握手文件，请等待任务备份完成" }
+            file.readText(Charsets.UTF_8)
+        }
+    }
+
+    override suspend fun exportDictionary(taskId: String, output: java.io.OutputStream) = withContext(Dispatchers.IO) {
+        require(UUID.fromString(taskId).toString() == taskId) { "任务ID无效" }
+        synchronized(storeLock) {
+            val file = File(taskDirectory(taskId), "dictionary.txt")
+            check(file.isFile) { "未找到任务字典文件，请等待任务备份完成" }
+            file.inputStream().use { input -> input.copyTo(output, 64 * 1024) }
+        }
+        Unit
     }
 
     suspend fun prepareServiceShutdown(service: IMainService) = withContext(Dispatchers.IO) {

@@ -8,7 +8,7 @@ namespace pcap {
 struct Eapol {
     int message = 0, version = 0;
     uint64_t replay = 0;
-    Bytes nonce, mic, frame;
+    Bytes nonce, mic, frame, pmkid;
 };
 struct Frame {
     View dot, body, elements;

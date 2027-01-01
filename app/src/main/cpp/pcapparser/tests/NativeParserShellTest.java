@@ -26,7 +26,8 @@ public final class NativeParserShellTest {
     }
 
     static boolean isNotice(String value) {
-        return value.matches("\\[([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\]该握手记录已经包含密码哈希信息");
+        return !value.isEmpty() && java.util.Arrays.stream(value.split("\n")).allMatch(line ->
+            line.matches("WPA\\*0[12]\\*[0-9a-f]{32}\\*[0-9a-f]{12}\\*[0-9a-f]{12}\\*[0-9a-f]{0,64}\\*[0-9a-f]{0,64}\\*[0-9a-f]{0,512}\\*[0-9a-f]{0,2}"));
     }
 
     private static JSONObject query(NativePcapParser parser, JSONObject request) throws Exception {

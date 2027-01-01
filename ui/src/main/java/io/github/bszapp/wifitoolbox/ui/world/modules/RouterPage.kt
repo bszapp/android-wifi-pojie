@@ -1,6 +1,11 @@
 package io.github.bszapp.wifitoolbox.ui.world.modules
 
 import android.os.Parcelable
+import android.os.SystemClock
+import java.util.WeakHashMap
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.Date
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -24,7 +29,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation3.runtime.NavKey
-import io.github.bszapp.wifitoolbox.contract.PagedDataTransport
 import io.github.bszapp.wifitoolbox.contract.world.*
 import io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator
 import io.github.bszapp.wifitoolbox.ui.world.title
@@ -38,7 +42,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
 
 internal enum class RouterSection(val title: String) {
     ACCESS("访问控制"), HOME("路由器"), DEVICES("接入设备"), WAN("上游网络"), WIFI("WiFi设置"),
-    LAN("管口设置"), FORWARDS("端口转发"), RULE("转发规则")
+    RADIOS("无线接入点"), DEVICE("设备详情"), LAN("管口设置"), FORWARDS("端口转发"), RULE("转发规则")
 }
 
 @Parcelize
@@ -47,6 +51,7 @@ internal data class RouterPage(
     val section: RouterSection = RouterSection.HOME,
     val input: String = "",
     val index: Int = -1,
+    val client: String = "",
 ) : NavKey, Parcelable
 
 @Composable
@@ -67,32 +72,53 @@ internal fun RouterDestination(controller: IWorldController, page: RouterPage) {
     } else RouterScreen(controller, page, module, back, 0.dp, navigator.current() == page)
 }
 
+// 只有前台页轮询，同一控制器下的同一路由器跨页面复用最后一份快照。
+private class RouterCache {
+    var status by mutableStateOf<RouterStatus?>(null)
+    var failure by mutableStateOf<String?>(null)
+    var lastSuccess = 0L
+}
+
+private val routerCaches = WeakHashMap<IWorldController, MutableMap<Long, RouterCache>>()
+
+private fun lastUpdate(at: Long): String {
+    val time = SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(Date(at))
+    return "上次更新于$time"
+}
+
 @Composable
 internal fun RouterScreen(controller: IWorldController, page: RouterPage, module: WorldModule,
                           navigation: @Composable () -> Unit, bottom: Dp, active: Boolean) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var status by remember(module.id) { mutableStateOf<RouterStatus?>(null) }
-    var failure by remember(module.id) { mutableStateOf<String?>(null) }
+    val cache = remember(controller, module.id) {
+        val entries = routerCaches.getOrPut(controller) { mutableMapOf() }
+        val ids = controller.snapshot.value?.modules?.mapTo(hashSetOf()) { it.id }.orEmpty()
+        entries.keys.retainAll(ids)
+        entries.getOrPut(module.id) { RouterCache() }
+    }
     LaunchedEffect(controller, module.id, active, lifecycle, page.section) {
         if (!active || page.section == RouterSection.FORWARDS) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (isActive) {
+                val start = SystemClock.elapsedRealtime()
                 try {
-                    status = withContext(Dispatchers.IO) {
-                        PagedDataTransport.decode(controller.transact(module.id, ReadRouterStatus), RouterStatus::class.java)
+                    cache.status = withContext(Dispatchers.IO) {
+                        RouterStatusTransport.decode(controller.transact(module.id, ReadRouterStatus))
                     }
-                    failure = null
+                    cache.lastSuccess = System.currentTimeMillis()
+                    cache.failure = null
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    status = null
-                    failure = e.message ?: "无法读取网络状态"
+                    val reason = e.message ?: "无法读取网络状态"
+                    cache.failure = if (cache.lastSuccess == 0L) reason
+                        else "$reason，数据已过期，${lastUpdate(cache.lastSuccess)}"
                 }
-                delay(2000)
+                delay((500L - (SystemClock.elapsedRealtime() - start)).coerceAtLeast(1L))
             }
         }
     }
-    RouterBody(controller, page, module, navigation, bottom, status, failure)
+    RouterBody(controller, page, module, navigation, bottom, cache.status, cache.failure)
 }
 
 @Composable
@@ -104,6 +130,7 @@ internal fun RouterBody(controller: IWorldController, page: RouterPage, module: 
         RouterSection.HOME -> module.title()
         RouterSection.LAN -> "管口L${page.index + 1}"
         RouterSection.WIFI -> "WiFi设置（${page.input}）"
+        RouterSection.DEVICES -> if (page.input.isEmpty()) "接入设备" else "接入设备（${page.input}）"
         RouterSection.RULE -> if (page.index == -1) "添加转发规则" else "编辑转发规则"
         else -> page.section.title
     }
@@ -111,17 +138,23 @@ internal fun RouterBody(controller: IWorldController, page: RouterPage, module: 
         Box(Modifier.fillMaxSize().padding(padding).imePadding(), contentAlignment = Alignment.TopCenter) {
             val body = Modifier.widthIn(max = 680.dp).fillMaxSize()
             val footer = bottom + 20.dp
-            if (page.section == RouterSection.DEVICES) {
-                DeviceList(controller, page, body, info, module, config, failure, footer)
+            val radios = remember(module.interfaceInputs, config.accessPoints, info) {
+                RadioIndex(module.interfaceInputs, config, info)
+            }
+            if (page.section == RouterSection.RADIOS) {
+                RadioList(page, body, radios, failure, footer)
+            } else if (page.section == RouterSection.DEVICES) {
+                DeviceList(page, body, info, radios, failure, footer)
             } else Column(body.verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)
                 .padding(top = 8.dp, bottom = footer), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (page.section == RouterSection.HOME) {
-                    NetworkOverview(info, module, config, failure)
+                    NetworkOverview(info, module, radios, failure)
                     module.error?.let { Message(it, true) }
                 }
                 failure?.let { Message(it, true) }
                 when (page.section) {
-                    RouterSection.HOME -> RouterMenu(module, config, info)
+                    RouterSection.HOME -> RouterMenu(module, config, info, radios)
+                    RouterSection.DEVICE -> DeviceDetails(controller, page, info, config, failure)
                     RouterSection.ACCESS -> AccessSettings(controller, page, config, info)
                     RouterSection.FORWARDS -> ForwardList(page, config)
                     else -> RouterSettings(controller, page, module, config, info) {
@@ -152,25 +185,72 @@ private val RouterStatus.devices get() = wired + radios.flatMap { it.clients }
 internal fun HotspotConfig.access(input: String) = accessPoints.find { it.input == input } ?: WirelessAccessPoint(input)
 internal fun RouterStatus?.radio(input: String) = this?.radios?.find { it.input == input }
 
-internal fun radioState(ap: WirelessAccessPoint, module: WorldModule, radio: RouterRadio?): String = when {
-    ap.input !in module.interfaceInputs -> "未接入网卡"
+private class RadioIndex(inputs: List<String>, config: HotspotConfig, info: RouterStatus?) {
+    val connected = inputs.toSet()
+    val profiles = config.accessPoints.associateBy { it.input }
+    val live = info?.radios.orEmpty().associateBy { it.input }
+    val names = (connected + profiles.keys + live.keys).toList()
+    private val now = System.currentTimeMillis()
+    val enabled = connected.filter { profiles[it]?.segment?.enabled == true }
+    val failed = enabled.count { live[it]?.error != null }
+    val missing = enabled.count { name ->
+        val radio = live[name]
+        radio == null || radio.error == null && (radio.stateUpdatedAt == 0L || radio.stateStale(now))
+    }
+    val broadcasting = enabled.count { name ->
+        val radio = live[name]
+        radio?.state == "ENABLED" && !radio.stateStale(now)
+    }
+    val online = info?.let {
+        it.wired.count { device -> device.online } + live.values.sumOf { radio ->
+            if (radio.clientsUpdatedAt == 0L || radio.clientsStale(now)) 0 else radio.clients.count { device -> device.online }
+        }
+    }
+    val warnings = enabled.mapNotNull { name ->
+        val radio = live[name]
+        val text = if (radio == null) "正在读取设备列表" else radio.clientWarning()
+        text?.let { name to it }
+    }
+}
+
+internal fun RouterRadio.stateWarning(): String? = when {
+    error != null -> error
+    stateFailed && stateUpdatedAt == 0L -> "状态读取失败，正在重试"
+    stateStale(System.currentTimeMillis()) -> "状态已过期，${lastUpdate(stateUpdatedAt)}"
+    else -> null
+}
+
+internal fun RouterRadio.clientWarning(): String? = when {
+    error != null -> "接入点异常"
+    clientsUpdatedAt == 0L -> if (clientsFailed) "设备列表读取失败，正在重试" else "正在读取设备列表"
+    clientsStale(System.currentTimeMillis()) -> "设备列表已过期，${lastUpdate(clientsUpdatedAt)}"
+    else -> null
+}
+
+internal fun RouterRadio.clientSummary(): String =
+    clientWarning() ?: "${clients.count { it.online }}台在线"
+
+internal fun radioState(ap: WirelessAccessPoint, connected: Boolean, radio: RouterRadio?): String = when {
+    !connected -> "未接入网卡"
     !ap.segment.enabled -> "已关闭"
-    radio?.state == "ENABLED" -> "已开启"
-    radio?.state == "DISABLED" -> "已停用"
-    radio?.state == "DFS" -> "检测信道中"
-    radio != null -> "启动中"
-    else -> "未获取状态"
+    radio?.error != null -> "异常"
+    radio == null -> "正在读取"
+    radio.stateStale(System.currentTimeMillis()) -> "等待更新"
+    radio.state == "ENABLED" -> "已开启"
+    radio.state == "DISABLED" -> "已停用"
+    radio.state == "DFS" -> "检测信道中"
+    else -> "启动中"
 }
 
 @Composable
-private fun NetworkOverview(info: RouterStatus?, module: WorldModule, config: HotspotConfig, failure: String?) {
+private fun NetworkOverview(info: RouterStatus?, module: WorldModule, radios: RadioIndex, failure: String?) {
     val navigator = LocalNavigator.current
-    val clients = info?.devices?.count { it.online }
+    val clients = radios.online
     val uplink = info?.ipv4 != null
     val primary = colorScheme.primary
     val muted = colorScheme.onSurfaceVariantActions
     val idle = if (failure == null) "读取中" else "未知"
-    val waiting = config.accessPoints.any { it.segment.enabled && it.input in module.interfaceInputs && info.radio(it.input) == null }
+    val waiting = radios.warnings.isNotEmpty()
     Card(modifier = Modifier.fillMaxWidth()) {
         Box(Modifier.fillMaxWidth().padding(vertical = 22.dp)) {
             Canvas(Modifier.fillMaxWidth().height(38.dp)) {
@@ -185,10 +265,14 @@ private fun NetworkOverview(info: RouterStatus?, module: WorldModule, config: Ho
             }
             Row {
                 for (i in 0..2) {
-                    val section = if (i == 0) RouterSection.WAN else RouterSection.DEVICES
+                    val section = when (i) {
+                        0 -> RouterSection.WAN
+                        1 -> RouterSection.RADIOS
+                        else -> RouterSection.DEVICES
+                    }
                     val enabled = when (i) { 0 -> uplink; 1 -> module.error == null; else -> (clients ?: 0) > 0 }
                     val ink = if (i == 1 && module.error != null) colorScheme.error else if (enabled) primary else muted
-                    val action = if (i == 1) Modifier else Modifier.clickable { navigator.push(RouterPage(module.id, section)) }
+                    val action = Modifier.clickable { navigator.push(RouterPage(module.id, section)) }
                     Column(Modifier.weight(1f).then(action), horizontalAlignment = Alignment.CenterHorizontally) {
                         Canvas(Modifier.size(38.dp)) {
                             val w = size.width
@@ -221,8 +305,12 @@ private fun NetworkOverview(info: RouterStatus?, module: WorldModule, config: Ho
                         Text(listOf("上游设置","路由器","接入设备")[i], color = if (i == 1) colorScheme.onSurface else primary, fontWeight = FontWeight.Medium, fontSize = 16.sp)
                         Text(when (i) {
                             0 -> when { info == null -> idle; !uplink -> "未连接"; else -> info.ipv4.orEmpty() }
-                            1 -> when { module.error != null -> "异常"; info == null -> idle; info.exitV6 != null -> "双栈出口"; info.exitV4 != null -> "IPv4出口"; else -> "局域网" }
-                            else -> when { clients == null -> idle; waiting -> "状态不全"; else -> "${clients}台在线" }
+                            1 -> when {
+                                module.error != null -> "异常"
+                                module.status == ModuleStatus.IDLE -> "空闲"
+                                else -> module.status.label
+                            }
+                            else -> when { clients == null -> idle; waiting -> "已确认${clients}台在线"; else -> "${clients}台在线" }
                         }, color = colorScheme.onSurfaceVariantSummary, fontSize = 13.sp, textAlign = TextAlign.Center)
                     }
                 }
@@ -232,25 +320,20 @@ private fun NetworkOverview(info: RouterStatus?, module: WorldModule, config: Ho
 }
 
 @Composable
-private fun RouterMenu(module: WorldModule, config: HotspotConfig, info: RouterStatus?) {
+private fun RouterMenu(module: WorldModule, config: HotspotConfig, info: RouterStatus?, radios: RadioIndex) {
     val navigator = LocalNavigator.current
     fun open(section: RouterSection, input: String = "", index: Int = -1) =
         navigator.push(RouterPage(module.id, section, input, index))
-    val interfaces = (module.interfaceInputs + config.accessPoints.map { it.input }).distinct()
-    SmallTitle(text = "无线网络")
     Card(Modifier.fillMaxWidth()) {
-        if (interfaces.isEmpty()) BasicComponent(title = "未接入网卡", summary = "用传送带将网卡接口流接到路由器的网卡入口")
-        for (input in interfaces) {
-            val ap = config.access(input)
-            val radio = info.radio(input)
-            val channel = radio?.channel ?: ap.channel
-            ArrowPreference(title = ap.ssid, summary = "$input，${ap.band.title}，信道$channel",
-                endActions = { Text(radioState(ap, module, radio), fontSize = 13.sp,
-                    color = if (radio?.state == "ENABLED") colorScheme.primary else colorScheme.onSurfaceVariantSummary) },
-                onClick = { open(RouterSection.WIFI, input) })
-        }
-    }
-    Card(Modifier.fillMaxWidth()) {
+        ArrowPreference(title = "接入设备", summary = "查看有线和无线设备详情",
+            onClick = { open(RouterSection.DEVICES) })
+        ArrowPreference(title = "无线接入点", summary = when {
+            radios.names.isEmpty() -> "未接入网卡"
+            info == null -> "已接入${radios.connected.size}张网卡"
+            radios.failed > 0 -> "${radios.broadcasting}个已开启，${radios.failed}个异常"
+            radios.missing > 0 -> "${radios.broadcasting}个已开启，${radios.missing}个等待更新"
+            else -> "已接入${radios.connected.size}张网卡，${radios.broadcasting}个已开启"
+        }, onClick = { open(RouterSection.RADIOS) })
         val pending = info?.pending.orEmpty().size
         ArrowPreference(title = "访问控制", summary = if (config.access.whitelist) "仅允许白名单设备" else "允许黑名单以外的设备",
             endActions = { if (pending > 0) Text("${pending}台待批准", color = colorScheme.primary) },
@@ -278,34 +361,128 @@ private fun elapsed(seconds: Long): String = buildString {
 }
 
 @Composable
-private fun DeviceList(controller: IWorldController, page: RouterPage, modifier: Modifier, info: RouterStatus?, module: WorldModule, config: HotspotConfig, error: String?, bottom: Dp) {
-    val devices = info?.devices.orEmpty()
+private fun RadioList(page: RouterPage, modifier: Modifier, radios: RadioIndex, error: String?, bottom: Dp) {
+    val navigator = LocalNavigator.current
     LazyColumn(modifier, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = bottom),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (info == null) item { Message(error ?: "正在读取设备", error != null) }
-        val unknown = config.accessPoints.filter { it.segment.enabled && it.input in module.interfaceInputs && info.radio(it.input) == null }
-        if (info != null && unknown.isNotEmpty()) item { Message("未取得无线设备列表，" + unknown.joinToString("、") { it.input }) }
-        if (info != null && devices.isEmpty() && unknown.isEmpty()) item { BasicComponent(title = "暂无接入设备") }
-        for (online in listOf(true, false)) {
-            val group = devices.filter { it.online == online }
-            if (group.isEmpty()) continue
-            item { SmallTitle(text = if (online) "在线（${group.size}）" else "已离线，仍保留租约（${group.size}）") }
-            items(group) { device ->
-                Card(Modifier.fillMaxWidth()) {
-                    val access = if (device.mac == null) "管口L" + device.port.removePrefix("lan") else {
-                        val ap = config.access(device.port)
-                        "${ap.ssid}（${ap.band.title}，${ap.input}）"
-                    }
-                    BasicComponent(title = device.name.ifBlank { "未命名设备" }, summary = access)
-                    device.seconds?.let { Detail("在线时长", elapsed(it)) }
-                    device.signal?.let { Detail("信号强度", "${it}dBm") }
-                    device.mac?.let { Detail("MAC地址", it.uppercase()) }
-                    if (device.addresses.isEmpty()) Detail("IP地址", "暂无地址")
-                    device.addresses.forEach { Detail(if (':' in it) "IPv6" else "IPv4", it) }
-                    if (device.mac != null) DeviceAccessAction(controller, page, device, config)
-                    Spacer(Modifier.height(12.dp))
+        if (error != null) item { Message(error, true) }
+        if (radios.names.isEmpty()) item {
+            BasicComponent(title = "未接入网卡", summary = "将多张网卡的接口流通过分汇流器接到路由器的网卡入口")
+        }
+        items(radios.names, key = { it }) { input ->
+            val ap = radios.profiles[input] ?: WirelessAccessPoint(input)
+            val radio = radios.live[input]
+            val state = radioState(ap, input in radios.connected, radio)
+            Card(Modifier.fillMaxWidth()) {
+                ArrowPreference(title = input, summary = "${ap.ssid}，${ap.band.title}，信道${radio?.channel ?: ap.channel}",
+                    endActions = { Text(state, fontSize = 13.sp,
+                        color = when {
+                            radio?.error != null -> colorScheme.error
+                            radio?.state == "ENABLED" && !radio.stateStale(System.currentTimeMillis()) -> colorScheme.primary
+                            else -> colorScheme.onSurfaceVariantSummary
+                        }) },
+                    onClick = { navigator.push(page.copy(section = RouterSection.WIFI, input = input)) })
+                radio?.stateWarning()?.let { reason ->
+                    Message(reason.lineSequence().first(), true)
+                    Spacer(Modifier.height(10.dp))
+                }
+                if (radio != null && radio.error == null) {
+                    ArrowPreference(title = "接入设备", summary = radio.clientSummary(),
+                        onClick = { navigator.push(page.copy(section = RouterSection.DEVICES, input = input)) })
                 }
             }
         }
     }
+}
+
+private val RouterClient.identity: String
+    get() = mac?.let { "wifi/$it" } ?: "lan/${addresses.joinToString(",")}"
+
+@Composable
+private fun DeviceList(page: RouterPage, modifier: Modifier, info: RouterStatus?, radios: RadioIndex,
+                       error: String?, bottom: Dp) {
+    val navigator = LocalNavigator.current
+    val devices = if (page.input.isEmpty()) info?.devices.orEmpty() else radios.live[page.input]?.clients.orEmpty()
+    val unknown = radios.warnings.filter { page.input.isEmpty() || page.input == it.first }
+    LazyColumn(modifier, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = bottom),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (error != null) item { Message(error, true) }
+        if (info == null && error == null) item { Message("正在读取设备") }
+        if (info != null) items(unknown) { (name, reason) -> Message("$name，$reason") }
+        if (info != null && devices.isEmpty() && unknown.isEmpty()) item { BasicComponent(title = "暂无接入设备") }
+        val outdated = unknown.mapTo(hashSetOf()) { it.first }
+        val groups = devices.groupBy { device ->
+            when {
+                error != null || device.mac != null && device.port in outdated -> "上次记录"
+                device.online -> "在线"
+                else -> "已离线，仍保留租约"
+            }
+        }
+        for (label in listOf("在线", "已离线，仍保留租约", "上次记录")) {
+            val group = groups[label] ?: continue
+            item { SmallTitle(text = "$label（${group.size}）") }
+            items(group, key = { "${it.port}/${it.identity}" }) { device ->
+                val ap = if (device.mac == null) null else radios.profiles[device.port]
+                val connection = when {
+                    device.mac == null -> "管口L" + device.port.removePrefix("lan")
+                    ap == null -> device.port
+                    else -> "${ap.ssid}（${ap.band.title}，${device.port}）"
+                }
+                val address = device.addresses.firstOrNull() ?: device.mac?.uppercase() ?: "暂无地址"
+                Card(Modifier.fillMaxWidth()) {
+                    ArrowPreference(title = device.name.ifBlank { device.mac?.uppercase() ?: "未命名设备" },
+                        summary = if (device.name.isBlank() && device.addresses.isEmpty()) connection else "$connection\n$address",
+                        onClick = { navigator.push(page.copy(section = RouterSection.DEVICE,
+                            input = device.port, client = device.identity)) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceDetails(controller: IWorldController, page: RouterPage, info: RouterStatus?,
+                          config: HotspotConfig, failure: String?) {
+    if (info == null) {
+        if (failure == null) Message("正在读取设备详情")
+        return
+    }
+    val radio = info.radio(page.input)
+    val wireless = page.client.startsWith("wifi/")
+    val warning = if (wireless) radio?.clientWarning() else null
+    warning?.let { Message(it) }
+    val devices = if (wireless) radio?.clients.orEmpty() else info.wired
+    val device = devices.find { it.port == page.input && it.identity == page.client }
+    if (device == null) {
+        if (warning != null) return
+        Message(if (wireless && radio == null) "暂时无法获取${page.input}的设备列表" else "设备已断开，租约已失效")
+        return
+    }
+    Card(Modifier.fillMaxWidth()) {
+        BasicComponent(title = device.name.ifBlank { "未命名设备" },
+            summary = when {
+                warning != null || failure != null -> if (device.online) "上次在线" else "上次离线"
+                device.online -> "在线"
+                else -> "已离线，仍保留租约"
+            })
+        if (wireless) {
+            val ap = config.access(page.input)
+            Detail("接入网卡", page.input)
+            Detail("WiFi名称", ap.ssid)
+            Detail("频段", ap.band.title)
+            radio?.channel?.let { Detail("信道", it.toString()) }
+            radio?.frequency?.let { Detail("工作频率", "${it}MHz") }
+        } else Detail("接入管口", "L" + device.port.removePrefix("lan"))
+        device.seconds?.let { Detail("在线时长", elapsed(it)) }
+        device.signal?.let { Detail("信号强度", "${it}dBm") }
+        Spacer(Modifier.height(12.dp))
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Spacer(Modifier.height(12.dp))
+        device.mac?.let { Detail("MAC地址", it.uppercase()) }
+        if (device.addresses.isEmpty()) Detail("IP地址", "暂无地址")
+        device.addresses.forEach { Detail(if (':' in it) "IPv6" else "IPv4", it) }
+        Spacer(Modifier.height(12.dp))
+    }
+    if (wireless) DeviceAccessAction(controller, page, device, config)
 }

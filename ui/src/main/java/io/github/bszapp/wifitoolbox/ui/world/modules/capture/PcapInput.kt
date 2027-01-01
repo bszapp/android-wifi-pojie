@@ -1,6 +1,7 @@
 package io.github.bszapp.wifitoolbox.ui.world.modules.capture
 
-import io.github.bszapp.wifitoolbox.contract.world.modules.capture.NativePcapParser
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.DeferredPcapInput
+import java.io.FileInputStream
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.InputStream
@@ -9,8 +10,13 @@ import java.nio.ByteOrder
 
 /** 从文档流读取经典PCAP的封装。只将完整记录交给JNI，进度不包含缓冲区预读的字节。 */
 internal class PcapInput(stream: InputStream) {
+    // 记录缓冲预读前的起点。文档提供方可能返回带起始偏移的文件片段或只读管道。
+    private val file = stream as? FileInputStream
+    private val base = file?.let { runCatching { it.channel.position() }.getOrNull() }
+    private val descriptor = if (base != null) file?.fd else null
     private val input = DataInputStream(stream.buffered(64 * 1024))
     private val header = ByteBuffer.allocate(24)
+    private var scratch = ByteArray(0)
     private val nanos: Boolean
     private val link: Int
     var bytes = 24L
@@ -33,7 +39,7 @@ internal class PcapInput(stream: InputStream) {
         require(link == 105 || link == 127) { "不支持链路类型$link，仅支持802.11和Radiotap" }
     }
 
-    fun submitNext(parser: NativePcapParser, source: Long): Boolean {
+    fun submitNext(parser: DeferredPcapInput, source: Long): Boolean {
         val first = input.read()
         if (first < 0) return false
         header.put(0, first.toByte())
@@ -45,9 +51,13 @@ internal class PcapInput(stream: InputStream) {
         require(length in 0..(16 * 1024 * 1024) && original >= length) { "数据包长度无效" }
         require(fraction in 0 until (if (nanos) 1_000_000_000 else 1_000_000)) { "数据包时间戳无效" }
         val timestamp = seconds * 1_000_000_000L + fraction * (if (nanos) 1L else 1000L)
-        val payload = ByteArray(length)
+        // 队列只保存位置，顺序扫描文件时重复使用同一个读缓冲区。
+        val payload = if (length > 65536) ByteArray(length) else {
+            if (scratch.size < length) scratch = ByteArray(65536)
+            scratch
+        }
         readFully(payload, 0, length, "数据包内容不完整")
-        parser.acceptPacket(source, timestamp, link, original, payload)
+        parser.accept(source, timestamp, link, original, payload, descriptor, (base ?: 0L) + bytes + 16L, length, enqueue = true)
         bytes += 16L + length
         packets++
         return true

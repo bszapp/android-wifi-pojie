@@ -1,6 +1,7 @@
 package io.github.bszapp.wifitoolbox.contract.hashcat
 
 import java.io.File
+import java.io.OutputStream
 import android.os.Parcelable
 import kotlinx.parcelize.Parcelize
 import kotlinx.coroutines.flow.SharedFlow
@@ -19,8 +20,11 @@ enum class HashcatTaskState { RUNNING, PAUSING, PAUSED, SUCCEEDED, EXHAUSTED, FA
 /** 计算后端模式；GPU 走 OpenCL 内核编译，CPU 直接运行。 */
 enum class HashcatMode { GPU, CPU }
 
-/** 速度测试合成的握手协议，对应 WPA1 的 TKIP 与 WPA2 的 CCMP 四次握手 MIC 校验。 */
-enum class HashcatSpeedTestProtocol { WPA1, WPA2 }
+/** 速度测试合成的握手协议，对应 WPA1/TKIP、WPA2/CCMP 与 WPA2/802.11w 三次握手校验。 */
+enum class HashcatSpeedTestProtocol { WPA1, WPA2, WPA2_80211W }
+
+/** 速度测试合成的握手包类型，对应 HC22000 的 WPA*01 PMKID 与 WPA*02 EAPOL。 */
+enum class HashcatSpeedTestCredential { PMKID, EAPOL }
 
 data class HashcatFinding(val password: String, val dictionaryPosition: Long)
 
@@ -152,11 +156,15 @@ interface IHashcatController {
     suspend fun clearKernels()
     suspend fun start(handshake: String, dictionary: File, dictionaryNames: List<String>, mode: HashcatMode): String
     /** 服务端原地合成随机 SpeedTest 任务（握手与字典均由服务生成），返回任务 ID。 */
-    suspend fun startSpeedTest(mode: HashcatMode, protocol: HashcatSpeedTestProtocol): String
+    suspend fun startSpeedTest(mode: HashcatMode, protocol: HashcatSpeedTestProtocol, credential: HashcatSpeedTestCredential): String
     /** 按任务原有握手、字典和计算模式直接重试，不要求重选字典。 */
     suspend fun retry(taskId: String): String
     suspend fun rerun(taskId: String, dictionary: File, dictionaryNames: List<String>, mode: HashcatMode): String
     suspend fun delete(taskId: String)
     suspend fun pause(taskId: String)
     suspend fun resume(taskId: String)
+    /** 读取任务保存在 App 本地的原始 hc22000 文本。 */
+    suspend fun readHandshake(taskId: String): String
+    /** 导出任务保存在 App 本地的原始组合字典文件。 */
+    suspend fun exportDictionary(taskId: String, output: OutputStream)
 }

@@ -8,6 +8,7 @@ import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskSnapshot
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskState
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatMemorySnapshot
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatMode
+import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestCredential
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol
 import io.github.bszapp.wifitoolbox.contract.hashcat.HASHCAT_MIB
 import io.github.bszapp.wifitoolbox.service.IHashcatCallback
@@ -129,9 +130,14 @@ internal class HashcatManager(
     }
 
     /** App 提供程序，服务端生成速度测试素材并按普通任务启动。 */
-    fun startSpeedTest(program: ParcelFileDescriptor, mode: HashcatMode, protocol: HashcatSpeedTestProtocol): String {
+    fun startSpeedTest(
+        program: ParcelFileDescriptor,
+        mode: HashcatMode,
+        protocol: HashcatSpeedTestProtocol,
+        credential: HashcatSpeedTestCredential,
+    ): String {
         synchronized(lock) { check(!exiting) { "服务正在退出" } }
-        val fixture = HashcatSpeedTest.generate(protocol)
+        val fixture = HashcatSpeedTest.generate(protocol, credential)
         val staging = File(HashcatController.runtimeBaseDirectory(), "speedtest-${fixture.id}")
         var packingStarted = false
         fun cleanupStaging() {

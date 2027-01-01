@@ -26,10 +26,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Save
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.runtime.Composable
@@ -38,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,6 +49,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -60,6 +60,7 @@ import java.util.Locale
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Checkbox
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
@@ -68,9 +69,12 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
 import io.github.bszapp.wifitoolbox.ui.component.PreviewSheetHost
+import io.github.bszapp.wifitoolbox.ui.widget.wifilist.wifiDetailColors
 import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
 import io.github.bszapp.wifitoolbox.ui.navigation.LocalNavigator
 import io.github.bszapp.wifitoolbox.ui.navigation.Route
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
@@ -122,8 +126,15 @@ internal fun previewMonitorAccessPoint(): MonitorAccessPoint {
                 capturedSteps = MonitorHandshakeStep.entries,
                 m2AttemptCount = 1,
                 exportPacketCount = 118,
-                hc22000 = "WPA*02*3ad0b9f1c8e4a27d0b6f5c3a1d9e8f70*" +
-                    "6d65736831*686f6d652d3567**00*000000000000*000000000000**",
+                hc22000 = "WPA*01*806b21b85145dbee0a6fd75f21fab66a*1c3a60445566*" +
+                    "f09fc2112233*4368696e614e65742d486f6d652d3547***\n" +
+                    "WPA*02*10b54d6a130e1d1d048eeadd543a50d2*1c3a60445566*" +
+                    "f09fc2112233*4368696e614e65742d486f6d652d3547*" +
+                    "1111111111111111111111111111111111111111111111111111111111111111*" +
+                    "0103005f02010a00200102030405060708" +
+                    "2222222222222222222222222222222222222222222222222222222222222222" +
+                    "0000000000000000000000000000000000000000000000000000000000000000" +
+                    "10b54d6a130e1d1d048eeadd543a50d20000*02",
                 capturedPacketTypes = listOf(
                     MonitorHandshakePacketType.EAPOL1,
                     MonitorHandshakePacketType.EAPOL2,
@@ -219,11 +230,35 @@ internal fun MonitorDeviceDetailSheetHandshakeTestPreview() {
     }
 }
 
-private enum class Hc22000Action {
-    SAVE,
-    COPY,
-    RUN,
-}
+internal data class Hc22000Entry(
+    val format: String,
+    val kind: String,
+    val value: String,
+)
+
+internal fun hc22000Entries(raw: String?): List<Hc22000Entry> =
+    raw?.lineSequence()
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.mapNotNull { line ->
+            val fields = line.split('*')
+            if (fields.size != 9 || fields[0] != "WPA") return@mapNotNull null
+            when (fields[1]) {
+                "01" -> Hc22000Entry("WPA*01", "PMKID", line)
+                "02" -> Hc22000Entry("WPA*02", "EAPOL", line)
+                else -> null
+            }
+        }
+        ?.sortedBy { it.format }
+        ?.toList()
+        .orEmpty()
+
+internal fun validateHc22000Password(line: String, password: String): Boolean? =
+    if (password.length >= 8) {
+        runCatching { Hc22000Validator.validate(line, password) }.getOrDefault(false)
+    } else {
+        null
+    }
 
 internal enum class MonitorHandshakeAction {
     TEST,
@@ -275,9 +310,6 @@ internal fun MonitorDeviceDetailSheet(
     var handshakeExportTarget by remember(accessPoint.bssid, device.mac) {
         mutableStateOf<MonitorHandshakeRecord?>(null)
     }
-    var hc22000Action by remember(accessPoint.bssid, device.mac) {
-        mutableStateOf<Hc22000Action?>(null)
-    }
 
     LaunchedEffect(initialHandshakeId, initialHandshakeAction) {
         val handshakeId = initialHandshakeId ?: return@LaunchedEffect
@@ -306,88 +338,39 @@ internal fun MonitorDeviceDetailSheet(
         }
     }
 
+    val frameTypes = device.frameGroups.flatMap { it.subtypes }.map { it.id }.toSet()
+    val selectedTypes = selectedSubtypeIds.intersect(frameTypes)
     val deviceDetailsContent: @Composable () -> Unit = {
+        val listState = key(page) { androidx.compose.foundation.lazy.rememberLazyListState() }
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .scrollEndHaptic()
                 .overScrollVertical(),
             contentPadding = PaddingValues(bottom = bottomPadding),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (page == DeviceSheetPage.DETAILS) 7.dp else 12.dp),
         ) {
             when (page) {
                 DeviceSheetPage.DETAILS -> {
                     item {
-                        SmallTitle(text = "设备")
-                        Card {
-                            device.name?.let { name ->
-                                BasicComponent(title = "设备名称或型号", summary = name)
-                            }
-                            BasicComponent(title = "设备 MAC", summary = device.mac)
-                        }
+                        MonitorDeviceTrafficDiagram(accessPoint, device)
                     }
                     item {
-                        SmallTitle(text = "接入点")
-                        Card {
-                            BasicComponent(
-                                title = "网络名称",
-                                summary = accessPoint.ssid ?: monitorNetworkPlaceholder(accessPoint),
-                            )
-                            BasicComponent(title = "接入点 MAC", summary = accessPoint.bssid)
-                        }
+                        DeviceSummary(device, totalByteCount, totalPacketCount,
+                            onExport = if (onExport == null || frameTypes.isEmpty()) null else ({
+                                selectedSubtypeIds = frameTypes
+                                page = DeviceSheetPage.EXPORT
+                            }),
+                            onOpen = onOpenCommunication?.let { open ->
+                                {
+                                    onDismiss()
+                                    open(accessPoint.bssid, device.mac)
+                                }
+                            })
                     }
                     item {
-                        SmallTitle(text = "信号与传输")
-                        MonitorDeviceTrafficDiagram(accessPoint = accessPoint, device = device)
-                    }
-                    item {
-                        SmallTitle(text = "802.11 帧统计")
-                        Card {
-                            BasicComponent(
-                                title = "全部数据",
-                                endActions = {
-                                    FrameStatisticsValues(totalByteCount, totalPacketCount)
-                                },
-                            )
-                        }
-                    }
-                    item {
-                        SmallTitle(text = "通信数据")
-                        Card {
-                            BasicComponent(
-                                title = when {
-                                    device.parsedCommunicationCount > 0L -> "已解析 ${device.parsedCommunicationCount} 条通信数据"
-                                    device.decryptionStatus == MonitorDecryptionStatus.READY ||
-                                        device.decryptionStatus == MonitorDecryptionStatus.PLAINTEXT -> "暂未捕获到可解析的通信数据"
-                                    else -> decryptionStatusText(device.decryptionStatus)
-                                },
-                                summary = buildString {
-                                    append(deviceProtocolText(device.protocol))
-                                    if (device.parsedCommunicationCount > 0L || device.decryptionStatus == MonitorDecryptionStatus.PLAINTEXT) {
-                                        append('\n')
-                                        append(decryptionStatusText(device.decryptionStatus))
-                                    }
-                                    if (device.decryptionStatus == MonitorDecryptionStatus.SECURE) {
-                                        append("\n此提示表示当前功能无法凭已保存密码被动解密该协议，不代表应用层与网络具有绝对安全性。")
-                                    }
-                                },
-                            )
-                            if (device.parsedCommunicationCount > 0L) {
-                                BasicComponent(title = "通信数据", summary = "按此接入点和设备筛选 · 按需读取详情",
-                                    onClick = {
-                                        onDismiss()
-                                        onOpenCommunication?.invoke(accessPoint.bssid, device.mac)
-                                    })
-                            }
-                        }
-                    }
-                    item {
-                        FrameGroupList(
-                            groups = device.frameGroups,
-                            expandedGroups = expandedGroups,
-                            selectedSubtypeIds = null,
-                            onSelectedSubtypeIdsChange = {},
-                        )
+                        DeviceFrameBreakdown(device.frameGroups, expandedGroups)
                     }
                     item {
                         SmallTitle(text = "握手包")
@@ -410,35 +393,12 @@ internal fun MonitorDeviceDetailSheet(
                             },
                         )
                     }
-                    if (onExport != null) item {
-                        Card {
-                            BasicComponent(
-                                title = "导出此设备 PCAP",
-                                summary = "按 802.11 帧类型选择导出内容",
-                                startAction = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Download,
-                                        contentDescription = null,
-                                        modifier = Modifier.padding(end = 8.dp).size(24.dp),
-                                        tint = MiuixTheme.colorScheme.onBackground,
-                                    )
-                                },
-                                onClick = {
-                                    selectedSubtypeIds = device.frameGroups
-                                        .flatMap(MonitorFrameGroupStatistics::subtypes)
-                                        .map(MonitorFrameSubtypeStatistics::id)
-                                        .toSet()
-                                    page = DeviceSheetPage.EXPORT
-                                },
-                            )
-                        }
-                    }
                 }
 
                 DeviceSheetPage.EXPORT -> {
                     item {
                         Text(
-                            text = "选择需要写入导出文件的帧子类型。",
+                            text = "按类型导出PCAP，已选${selectedTypes.size}种帧",
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             style = MiuixTheme.textStyles.body2,
                         )
@@ -447,6 +407,14 @@ internal fun MonitorDeviceDetailSheet(
                         Card {
                             BasicComponent(
                                 title = "全部数据",
+                                onClick = { selectedSubtypeIds = if (selectedTypes == frameTypes) emptySet() else frameTypes },
+                                startAction = {
+                                    Checkbox(state = when {
+                                        selectedTypes.isEmpty() -> ToggleableState.Off
+                                        selectedTypes == frameTypes -> ToggleableState.On
+                                        else -> ToggleableState.Indeterminate
+                                    }, onClick = null, modifier = Modifier.padding(end = 12.dp))
+                                },
                                 endActions = {
                                     FrameStatisticsValues(totalByteCount, totalPacketCount)
                                 },
@@ -457,7 +425,7 @@ internal fun MonitorDeviceDetailSheet(
                         FrameGroupList(
                             groups = device.frameGroups,
                             expandedGroups = expandedGroups,
-                            selectedSubtypeIds = selectedSubtypeIds,
+                            selectedSubtypeIds = selectedTypes,
                             onSelectedSubtypeIdsChange = { selectedSubtypeIds = it },
                         )
                     }
@@ -471,8 +439,8 @@ internal fun MonitorDeviceDetailSheet(
                             Spacer(Modifier.width(20.dp))
                             TextButton(
                                 text = "导出",
-                                onClick = { onExport?.invoke(selectedSubtypeIds) },
-                                enabled = selectedSubtypeIds.isNotEmpty(),
+                                onClick = { onExport?.invoke(selectedTypes) },
+                                enabled = selectedTypes.isNotEmpty(),
                                 modifier = Modifier.weight(1f),
                                 colors = ButtonDefaults.textButtonColorsPrimary(),
                             )
@@ -487,7 +455,7 @@ internal fun MonitorDeviceDetailSheet(
             show = showDeviceDetails,
             title = when (page) {
                 DeviceSheetPage.DETAILS -> "设备详情"
-                DeviceSheetPage.EXPORT -> "导出 PCAP"
+                DeviceSheetPage.EXPORT -> "导出PCAP"
             },
             allowDismiss = true,
             enableNestedScroll = true,
@@ -502,14 +470,17 @@ internal fun MonitorDeviceDetailSheet(
     val activeHandshakeTestTarget = handshakeTestTarget?.let { selected ->
         device.handshakes.firstOrNull { it.id == selected.id } ?: selected
     }
+    val handshakeTestMaxHeight = minOf(
+        520.dp,
+        LocalWindowInfo.current.containerDpSize.height * 0.72f,
+    )
     OverlayDialog(
         show = activeHandshakeTestTarget != null,
-        title = "校验握手包",
-        summary = "输入用于校验这次 WPA/WPA2 握手的密码。",
+        title = "校验&保存",
+        summary = "输入密码可显示是否正确，也可以保存/运行hc22000格式的握手数据",
         onDismissRequest = {
             handshakeTestTarget = null
             handshakeTestPassword = ""
-            hc22000Action = null
             if (initialHandshakeAction != null) onInitialActionFinished()
         },
         content = {
@@ -518,159 +489,65 @@ internal fun MonitorDeviceDetailSheet(
                 contentKey = { it?.id },
                 label = "monitor-handshake-test-target",
             ) { target ->
-            if (target != null) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    Card {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                if (target != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = handshakeTestMaxHeight)
+                            .verticalScroll(rememberScrollState())
+                            .scrollEndHaptic()
+                            .overScrollVertical(),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        val entries = hc22000Entries(target.hc22000)
+                        if (entries.isEmpty()) {
                             Text(
-                                text = target.hc22000.orEmpty(),
-                                modifier = Modifier.weight(1f),
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                color = MiuixTheme.colorScheme.onSurface,
+                                text = "暂无可校验的数据",
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 style = MiuixTheme.textStyles.body2,
                             )
-                            IconButton(
-                                onClick = {
-                                    hc22000Action = Hc22000Action.SAVE
-                                },
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Save,
-                                    contentDescription = "保存 HC22000",
-                                    modifier = Modifier.size(22.dp),
-                                    tint = MiuixTheme.colorScheme.onSurfaceVariantActions,
-                                )
-                            }
-                            IconButton(
-                                onClick = {
-                                    hc22000Action = Hc22000Action.COPY
-                                },
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentCopy,
-                                    contentDescription = "复制 HC22000",
-                                    modifier = Modifier.size(22.dp),
-                                    tint = MiuixTheme.colorScheme.onSurfaceVariantActions,
-                                )
-                            }
-                            IconButton(onClick = {
-                                hc22000Action = Hc22000Action.RUN
-                            }) {
-                                Icon(imageVector = Icons.Rounded.PlayArrow, contentDescription = "运行 WPA Hashcat",
-                                    modifier = Modifier.size(22.dp), tint = MiuixTheme.colorScheme.onSurfaceVariantActions)
-                            }
                         }
-                    }
-                    TextField(
-                        value = handshakeTestPassword,
-                        onValueChange = { handshakeTestPassword = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = "密码",
-                        maxLines = 1,
-                    )
-                    Row(modifier = Modifier.fillMaxWidth()) {
-                        TextButton(
-                            text = "取消",
-                            onClick = {
-                                handshakeTestTarget = null
-                                handshakeTestPassword = ""
-                                hc22000Action = null
-                                if (initialHandshakeAction != null) onInitialActionFinished()
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        Spacer(Modifier.width(20.dp))
-                        TextButton(
-                            text = "执行校验",
-                            onClick = {
-                                onTestHandshake?.invoke(
-                                    target.id,
-                                    handshakeTestPassword,
-                                )
-                                handshakeTestTarget = null
-                                handshakeTestPassword = ""
-                            },
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.textButtonColorsPrimary(),
-                        )
-                    }
-                }
-            }
-            }
-        },
-    )
-
-    val hc22000ActionTarget = activeHandshakeTestTarget?.takeIf {
-        hc22000Action != null && !it.hc22000.isNullOrBlank()
-    }
-    OverlayDialog(
-        show = hc22000ActionTarget != null,
-        title = when (hc22000Action) { Hc22000Action.SAVE -> "确认保存"; Hc22000Action.RUN -> "确认运行"; else -> "确认复制" },
-        summary = "将要${when (hc22000Action) { Hc22000Action.SAVE -> "保存"; Hc22000Action.RUN -> "使用 WPA Hashcat 运行"; else -> "复制" }}" +
-            "此握手包的校验hc22000格式文本，此文本可用于校验密码hash是否正确。",
-        onDismissRequest = {
-            hc22000Action = null
-        },
-        content = {
-            io.github.bszapp.wifitoolbox.ui.component.ImmediateContent(
-                targetState = hc22000ActionTarget,
-                contentKey = { it?.id },
-                label = "monitor-hc22000-action-target",
-            ) { actionTarget ->
-            if (actionTarget != null) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Row(modifier = Modifier.fillMaxWidth()) {
-                        TextButton(
-                            text = "取消",
-                            onClick = {
-                                hc22000Action = null
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        Spacer(Modifier.width(20.dp))
-                        TextButton(
-                            text = when (hc22000Action) { Hc22000Action.SAVE -> "保存"; Hc22000Action.RUN -> "继续"; else -> "复制" },
-                            onClick = {
-                                val hc22000 = actionTarget.hc22000.orEmpty()
-                                if (hc22000Action == Hc22000Action.SAVE) {
-                                    onSaveHc22000(
-                                        hc22000,
-                                        "${actionTarget.startUnixMillis}.hc22000",
-                                    )
-                                } else if (hc22000Action == Hc22000Action.RUN) {
+                        entries.forEach { entry ->
+                            Hc22000EntryCard(
+                                entry = entry,
+                                password = handshakeTestPassword,
+                                onRun = {
                                     handshakeTestTarget = null
                                     handshakeTestPassword = ""
                                     if (initialHandshakeAction != null) onInitialActionFinished()
                                     onDismiss()
-                                    navigator.push(Route.HashcatRun(hc22000))
-                                } else {
-                                    clipboardManager.setText(AnnotatedString(hc22000))
-                                    Toast.makeText(
-                                        context,
-                                        "已复制到剪贴板",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                }
-                                hc22000Action = null
+                                    navigator.push(Route.HashcatRun(entry.value))
+                                },
+                                onSave = {
+                                    onSaveHc22000(
+                                        entry.value,
+                                        "${target.startUnixMillis}-${entry.format}.hc22000",
+                                    )
+                                },
+                                onCopy = {
+                                    clipboardManager.setText(AnnotatedString(entry.value))
+                                    Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+                                },
+                            )
+                        }
+                        TextField(
+                            value = handshakeTestPassword,
+                            onValueChange = { handshakeTestPassword = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = "密码",
+                            maxLines = 1,
+                        )
+                        TextButton(
+                            text = "关闭",
+                            onClick = {
+                                handshakeTestTarget = null
+                                handshakeTestPassword = ""
+                                if (initialHandshakeAction != null) onInitialActionFinished()
                             },
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.textButtonColorsPrimary(),
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }
-            }
             }
         },
     )
@@ -764,6 +641,72 @@ internal fun MonitorDeviceDetailSheet(
 }
 
 @Composable
+private fun Hc22000EntryCard(
+    entry: Hc22000Entry,
+    password: String,
+    onRun: () -> Unit,
+    onSave: () -> Unit,
+    onCopy: () -> Unit,
+) {
+    val validation by produceState<Boolean?>(initialValue = null, entry.value, password) {
+        value = withContext(Dispatchers.Default) {
+            validateHc22000Password(entry.value, password)
+        }
+    }
+    val passedColor = if (MiuixTheme.colorScheme.surface.luminance() > .5f) Color(0xFF238636) else Color(0xFF75D38A)
+    Card {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(text = entry.format, style = MiuixTheme.textStyles.subtitle)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = entry.kind,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    style = MiuixTheme.textStyles.footnote1,
+                )
+            }
+            Text(
+                text = entry.value,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                style = MiuixTheme.textStyles.footnote2,
+            )
+            if (validation != null) {
+                Text(
+                    text = if (validation == true) "校验通过" else "校验失败",
+                    color = if (validation == true) passedColor else MiuixTheme.colorScheme.error,
+                    style = MiuixTheme.textStyles.body2,
+                )
+            }
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(
+                    text = "运行",
+                    onClick = onRun,
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                )
+                Spacer(Modifier.width(8.dp))
+                TextButton(
+                    text = "保存",
+                    onClick = onSave,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                TextButton(
+                    text = "复制",
+                    onClick = onCopy,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 internal fun HandshakeDetailsCard(accessPoint: MonitorAccessPoint, device: MonitorDevice, record: MonitorHandshakeRecord) {
     Card {
         BasicComponent(title = "网络名称", summary = accessPoint.ssid ?: monitorNetworkPlaceholder(accessPoint))
@@ -807,17 +750,27 @@ internal fun HandshakeDetailsCard(accessPoint: MonitorAccessPoint, device: Monit
         record.failedAtStep?.let { BasicComponent(title = "失败阶段", summary = handshakeStepText(it)) }
         BasicComponent(title = "M2 捕获次数", summary = record.m2AttemptCount.toString())
         BasicComponent(title = "导出包数量", summary = record.exportPacketCount.toString())
-        record.hc22000?.split('*')?.takeIf { it.size == 9 }?.let { fields ->
-            val frame = fields[7]
-            BasicComponent(title = "校验格式", summary = "Hashcat HC22000 · WPA*02")
-            BasicComponent(title = "消息配对", summary = fields[8])
-            BasicComponent(title = "MIC", summary = fields[2])
-            BasicComponent(title = "ANonce", summary = fields[6])
-            if (frame.length >= 198) {
-                BasicComponent(title = "SNonce", summary = frame.substring(34, 98))
-                BasicComponent(title = "Replay Counter", summary = frame.substring(18, 34).toULongOrNull(16)?.toString().orEmpty())
-                BasicComponent(title = "Key Descriptor Version", summary = ((frame.substring(10, 14).toIntOrNull(16) ?: 0) and 7).toString())
-                BasicComponent(title = "EAPOL 长度", summary = "${frame.length / 2} B")
+        record.hc22000?.lineSequence()?.map { it.trim() }?.filter { it.isNotEmpty() }?.forEach { line ->
+            val fields = line.split('*')
+            if (fields.size != 9) return@forEach
+            when (fields[1]) {
+                "01" -> {
+                    BasicComponent(title = "校验格式", summary = "HashcatHC22000WPA*01")
+                    BasicComponent(title = "PMKID", summary = fields[2])
+                }
+                "02" -> {
+                    BasicComponent(title = "校验格式", summary = "HashcatHC22000WPA*02")
+                    BasicComponent(title = "消息配对", summary = fields[8])
+                    BasicComponent(title = "MIC", summary = fields[2])
+                    BasicComponent(title = "ANonce", summary = fields[6])
+                    val frame = fields[7]
+                    if (frame.length >= 198) {
+                        BasicComponent(title = "SNonce", summary = frame.substring(34, 98))
+                        BasicComponent(title = "Replay Counter", summary = frame.substring(18, 34).toULongOrNull(16)?.toString().orEmpty())
+                        BasicComponent(title = "Key Descriptor Version", summary = ((frame.substring(10, 14).toIntOrNull(16) ?: 0) and 7).toString())
+                        BasicComponent(title = "EAPOL长度", summary = "${frame.length / 2}B")
+                    }
+                }
             }
         }
         if (record.captureQuality == MonitorHandshakeCaptureQuality.PARTIALLY_MISSING) {
@@ -983,6 +936,35 @@ internal fun handshakeStepText(step: MonitorHandshakeStep): String = when (step)
 }
 
 @Composable
+private fun DeviceFrameBreakdown(groups: List<MonitorFrameGroupStatistics>, expanded: MutableMap<String, Boolean>) {
+    if (groups.isEmpty()) return
+    val colors = MiuixTheme.colorScheme
+    Card(Modifier.fillMaxWidth(), cornerRadius = 16.dp, colors = wifiDetailColors()) {
+        FrameDistribution(groups, expanded)
+        groups.forEachIndexed { index, group ->
+            val open = expanded[group.id] == true
+            if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 14.dp), thickness = 0.5.dp)
+            Row(Modifier.fillMaxWidth().clickable(enabled = group.subtypes.isNotEmpty()) {
+                expanded[group.id] = !open
+            }.padding(horizontal = 14.dp, vertical = 13.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(group.displayName, Modifier.weight(1f), style = MiuixTheme.textStyles.body2,
+                    fontWeight = FontWeight.Medium)
+                Text(group.packetCount.toString(), style = MiuixTheme.textStyles.body2)
+                if (group.subtypes.isNotEmpty()) {
+                    Icon(Icons.Rounded.ExpandMore, if (open) "折叠" else "展开",
+                        Modifier.size(18.dp).rotate(if (open) 180f else 0f), tint = colors.onSurfaceVariantSummary)
+                }
+            }
+            if (open) group.subtypes.forEachIndexed { subIndex, subtype ->
+                FrameSubtypeRow(subtype = subtype, selected = null, onSelectedChange = {},
+                    marker = { FrameSubtypeMark(group.id, subIndex) })
+            }
+        }
+    }
+}
+
+@Composable
 internal fun FrameGroupList(
     groups: List<MonitorFrameGroupStatistics>,
     expandedGroups: MutableMap<String, Boolean>,
@@ -1115,6 +1097,7 @@ private fun FrameSubtypeRow(
     subtype: MonitorFrameSubtypeStatistics,
     selected: Boolean?,
     onSelectedChange: (Boolean) -> Unit,
+    marker: (@Composable () -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -1143,13 +1126,19 @@ private fun FrameSubtypeRow(
                 }
             }
         }
+        marker?.invoke()
         Text(
             text = subtype.displayName,
             modifier = Modifier.weight(1f),
             color = MiuixTheme.colorScheme.onSurface,
             style = MiuixTheme.textStyles.body2,
         )
-        FrameStatisticsValues(subtype.byteCount, subtype.packetCount)
+        if (selected == null) {
+            Text(subtype.packetCount.toString(), style = MiuixTheme.textStyles.body2,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        } else {
+            FrameStatisticsValues(subtype.byteCount, subtype.packetCount)
+        }
     }
 }
 
@@ -1169,7 +1158,61 @@ private fun FrameStatisticsValues(byteCount: Long, packetCount: Long) {
     }
 }
 
-private fun monitorNetworkPlaceholder(accessPoint: MonitorAccessPoint): String =
+@Composable
+private fun DeviceSummary(
+    device: MonitorDevice,
+    totalBytes: Long,
+    packetCount: Long,
+    onOpen: (() -> Unit)?,
+    onExport: (() -> Unit)? = null,
+) {
+    val colors = MiuixTheme.colorScheme
+    val parsed = device.parsedCommunicationCount
+    Card(Modifier.fillMaxWidth(), cornerRadius = 16.dp, colors = wifiDetailColors()) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("802.11帧统计", Modifier.weight(1f), style = MiuixTheme.textStyles.subtitle)
+                Text(formatMonitorByteCount(totalBytes), style = MiuixTheme.textStyles.body2,
+                    color = colors.primary, fontWeight = FontWeight.SemiBold)
+                Text("${packetCount}个包", style = MiuixTheme.textStyles.footnote1, color = colors.onSurfaceVariantSummary)
+            }
+            Text(deviceProtocolText(device.protocol), style = MiuixTheme.textStyles.body2)
+            val status = when {
+                parsed > 0L -> decryptionStatusText(device.decryptionStatus)
+                device.decryptionStatus == MonitorDecryptionStatus.READY -> "暂未捕获到可解析的通信数据"
+                device.decryptionStatus == MonitorDecryptionStatus.PLAINTEXT -> "明文通信，暂未捕获到可解析的通信数据"
+                device.decryptionStatus == MonitorDecryptionStatus.SECURE ->
+                    "当前无法凭已保存密码被动解密该协议，不能据此判断应用层和网络是否安全。"
+                else -> decryptionStatusText(device.decryptionStatus)
+            }
+            Text(status, style = MiuixTheme.textStyles.footnote1, color = colors.onSurfaceVariantSummary)
+        }
+        if (onExport != null) {
+            HorizontalDivider(Modifier.padding(horizontal = 14.dp), thickness = 0.5.dp)
+            Row(Modifier.fillMaxWidth().clickable(onClick = onExport).padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Download, null, Modifier.size(18.dp), tint = colors.primary)
+                Text("按类型导出PCAP", Modifier.weight(1f).padding(start = 8.dp),
+                    style = MiuixTheme.textStyles.body2, color = colors.primary)
+                Icon(Icons.Rounded.ChevronRight, null, Modifier.size(18.dp), tint = colors.primary)
+            }
+        }
+        if (parsed > 0L) {
+            HorizontalDivider(Modifier.padding(horizontal = 14.dp), thickness = 0.5.dp)
+            val action = if (onOpen == null) Modifier else Modifier.clickable(onClick = onOpen)
+            Row(Modifier.fillMaxWidth().then(action).padding(horizontal = 14.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("通信数据", Modifier.weight(1f), style = MiuixTheme.textStyles.body2, color = colors.primary)
+                Text("已解析${parsed}条", style = MiuixTheme.textStyles.footnote1, color = colors.onSurfaceVariantSummary)
+                if (onOpen != null) Icon(Icons.Rounded.ChevronRight, null,
+                    Modifier.padding(start = 6.dp).size(18.dp), tint = colors.primary)
+            }
+        }
+    }
+}
+
+internal fun monitorNetworkPlaceholder(accessPoint: MonitorAccessPoint): String =
     if (accessPoint.ssidVisibility == MonitorSsidVisibility.HIDDEN) {
         "<隐藏的网络>"
     } else {

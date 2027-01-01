@@ -44,6 +44,31 @@ bool advertises_psk(View data, bool wpa) {
         if (hex(data.sub(offset, 3)) == (wpa ? "0050f2" : "000fac") && data[offset + 3] == 2) return true;
     return false;
 }
+Bytes rsn_pmkid(View data) {
+    if (data.size < 22) return {};
+    size_t offset = 8 + 4 * size_t(le16(data, 6));
+    if (offset + 2 > data.size) return {};
+    offset += 2 + 4 * size_t(le16(data, offset));
+    if (offset + 4 > data.size) return {};
+    offset += 2;
+    unsigned count = le16(data, offset); offset += 2;
+    for (unsigned index = 0; index < count && offset + 16 <= data.size; ++index, offset += 16) {
+        View pmkid = data.sub(offset, 16);
+        if (std::any_of(pmkid.data, pmkid.data + 16, [](uint8_t value) { return value != 0; })) return pmkid.copy();
+    }
+    return {};
+}
+Bytes eapol_pmkid(View data, uint16_t flags) {
+    if (data.size < 99 || data[4] != 2 || (flags & 0x400)) return {};
+    View key_data = data.sub(99, be16(data, 97));
+    while (key_data.size >= 2) {
+        size_t length = key_data[1];
+        if (length > key_data.size - 2) break;
+        if (key_data[0] == 48) return rsn_pmkid(key_data.sub(2, length));
+        key_data = key_data.sub(2 + length);
+    }
+    return {};
+}
 }
 Json selected_security(View values) {
     while (values.size >= 2) {
@@ -87,6 +112,7 @@ std::optional<Eapol> parse_eapol(View data) {
     if (!e.message) return std::nullopt;
     e.version = flags & 7; e.replay = be64(data, 9); e.nonce = data.sub(17, 32).copy();
     e.mic = data.sub(81, 16).copy(); e.frame = data.sub(0, size).copy();
+    if (e.message == 1 && e.version >= 2) e.pmkid = eapol_pmkid(data, flags);
     return e;
 }
 Frame parse_frame(const Packet &packet) {

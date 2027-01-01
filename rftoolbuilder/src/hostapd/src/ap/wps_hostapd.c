@@ -779,6 +779,10 @@ static int wps_pwd_auth_fail(struct hostapd_data *hapd, void *ctx)
 	wpa_printf(MSG_DEBUG, "WPS: AP PIN authentication failure number %u "
 		   "(%u consecutive)",
 		   hapd->ap_pin_failures, hapd->ap_pin_failures_consecutive);
+	if (hapd->conf->wps_lock_disabled) {
+		wpa_printf(MSG_DEBUG, "WPS: AP PIN lock disabled by configuration");
+		return 0;
+	}
 	if (hapd->ap_pin_failures < 3)
 		return 0;
 
@@ -1130,6 +1134,7 @@ int hostapd_init_wps(struct hostapd_data *hapd,
 	os_memset(&cfg, 0, sizeof(cfg));
 	wps->wps_state = hapd->conf->wps_state;
 	wps->ap_setup_locked = hapd->conf->ap_setup_locked;
+	wps->wps_random_defect = hapd->conf->wps_random_defect;
 	if (is_nil_uuid(hapd->conf->uuid)) {
 		const u8 *uuid;
 		uuid = get_own_uuid(hapd->iface);

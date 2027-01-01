@@ -83,9 +83,10 @@ struct Hotspot {
     ~Hotspot();
     void start(const string& gateway);
     void drain();
-    string command(const string& request);
+    string command(const string& request, int timeoutMs = 1000);
     void actions();
-    std::vector<Json> report(const string& mac, const std::map<string,string>& leases,
+    Json status(const string& mac);
+    std::vector<Json> report(const std::map<string,string>& leases,
                              const std::map<string,string>& names);
 };
 

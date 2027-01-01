@@ -120,9 +120,12 @@ data class WirelessAccessPoint(
     val mac: String = "",
     val wps: Boolean = false,
     val pin: String = "",
+    val wpsLockDisabled: Boolean = false,
+    val wpsRandomDefect: Boolean = false,
 ) : Parcelable {
     init {
         require(mac.isEmpty() || validRouterMac(mac)) { "请输入有效的单播MAC地址" }
+        if (wpsLockDisabled || wpsRandomDefect) require(wps) { "WPS模拟选项需要开启WPS配网" }
         if (wps) {
             require(auth.name.split('_').contains("WPA2")) { "WPS需要包含WPA2的认证方式" }
             if (pin.isNotEmpty()) {
