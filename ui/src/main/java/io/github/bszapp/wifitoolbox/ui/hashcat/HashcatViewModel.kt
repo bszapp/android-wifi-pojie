@@ -5,8 +5,10 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.bszapp.wifitoolbox.contract.AppControllerProvider
+import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatMode
+import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatNetwork
+import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskState
-import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatKernelState
 import io.github.bszapp.wifitoolbox.ui.dictionary.DictionaryResource
 import io.github.bszapp.wifitoolbox.ui.dictionary.DictionaryStore
 import java.io.File
@@ -24,64 +26,73 @@ class HashcatViewModel(application: Application) : AndroidViewModel(application)
     val kernels = controller.kernels
     private val _sheet = MutableStateFlow(HashcatSheetState())
     val sheet = _sheet.asStateFlow()
+    private val _precompile = MutableStateFlow(HashcatPrecompileState())
+    val precompile = _precompile.asStateFlow()
     private val _dictionaries = MutableStateFlow<List<DictionaryResource>>(emptyList())
     val dictionaries = _dictionaries.asStateFlow()
     private var incomingOpened = false
 
     init {
+        // 只有原生库真实报告未编译时才弹出预编译管理，任务流程默认不做任何提前检查。
         viewModelScope.launch {
-            kernels.collect { snapshot ->
-                val form = _sheet.value
-                if (form.page == HashcatSheetPage.PREPARATION && !form.busy && snapshot?.state == HashcatKernelState.READY) {
-                    _sheet.compareAndSet(form, form.copy(page = HashcatSheetPage.INPUT, message = null))
-                }
+            controller.kernelMissingEvents.collect { event ->
+                openPrecompile(triggerReason = event.reason)
             }
         }
     }
 
+    // ── 任务管理 ──────────────────────────────────────────────────────────────
+
     fun open(handshake: String = "") {
-        _sheet.value = HashcatSheetState(show = true, page = HashcatSheetPage.PREPARATION, input = handshake, busy = true)
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                controller.refreshKernels()
-                val form = _sheet.value
-                if (form.page == HashcatSheetPage.PREPARATION) _sheet.compareAndSet(form, form.copy(busy = false, page =
-                    if (kernels.value?.state == HashcatKernelState.READY) HashcatSheetPage.INPUT else HashcatSheetPage.PREPARATION))
-            } catch (error: Throwable) { error(error) }
-            runCatching { DictionaryStore.getAll(getApplication()).filter { it.type == 0 } }
-                .onSuccess { _dictionaries.value = it }
-                .onFailure { error(it) }
+        _sheet.value = HashcatSheetState(show = true, page = HashcatSheetPage.INPUT, input = handshake)
+        loadDictionaries()
+    }
+
+    fun openIncoming(handshake: String) {
+        if (!incomingOpened) {
+            incomingOpened = true
+            open(handshake)
         }
     }
-    fun openIncoming(handshake: String) { if (!incomingOpened) { incomingOpened = true; open(handshake) } }
-    fun compileKernels() {
-        viewModelScope.launch {
-            _sheet.value = _sheet.value.copy(busy = true, message = null)
-            try { controller.compileKernels() }
-            catch (error: Throwable) { error(error) }
-            finally {
-                val form = _sheet.value
-                _sheet.compareAndSet(form, form.copy(busy = false, page =
-                    if (kernels.value?.state == HashcatKernelState.READY) HashcatSheetPage.INPUT else form.page))
-            }
-        }
+
+    fun inspect(id: String) {
+        _sheet.value = HashcatSheetState(show = true, page = HashcatSheetPage.DETAIL, taskId = id)
     }
-    fun inspect(id: String) { _sheet.value = HashcatSheetState(show = true, page = HashcatSheetPage.DETAIL, taskId = id) }
+
     fun reselectDictionaries(id: String) {
         if (_sheet.value.busy) return
-        if (history.value.none { it.id == id }) return
-        val selecting = HashcatSheetState(show = true, page = HashcatSheetPage.DICTIONARIES,
-            taskId = id, busy = true)
-        _sheet.value = selecting
+        val task = history.value.firstOrNull { it.id == id } ?: return
+        _sheet.value = HashcatSheetState(
+            show = true,
+            page = HashcatSheetPage.DICTIONARIES,
+            taskId = id,
+            mode = task.mode,
+        )
+        loadDictionaries()
+    }
+
+    fun retryTask(id: String) {
+        val form = _sheet.value
+        if (form.busy || !connected.value) return
+        val task = history.value.firstOrNull { it.id == id } ?: return
+        if (task.state != HashcatTaskState.FAILED) return
+        _sheet.value = HashcatSheetState(
+            show = true,
+            page = HashcatSheetPage.DETAIL,
+            taskId = id,
+            mode = task.mode,
+            busy = true,
+        )
         viewModelScope.launch {
             try {
-                _dictionaries.value = withContext(Dispatchers.IO) { DictionaryStore.getAll(getApplication()).filter { it.type == 0 } }
-                _sheet.compareAndSet(selecting, selecting.copy(busy = false))
+                controller.retry(id)
+                _sheet.value = _sheet.value.copy(busy = false, message = null)
             } catch (error: Throwable) {
-                _sheet.compareAndSet(selecting, selecting.copy(busy = false, message = error.message ?: error.javaClass.simpleName))
+                taskError(error)
             }
         }
     }
+
     fun deleteTask(id: String) {
         if (_sheet.value.busy) return
         val deleting = _sheet.value.copy(busy = true, message = "正在停止并删除任务")
@@ -95,8 +106,21 @@ class HashcatViewModel(application: Application) : AndroidViewModel(application)
             }
         }
     }
-    fun dismiss() { _sheet.value = _sheet.value.copy(show = false) }
-    fun input(value: String) { _sheet.value = _sheet.value.copy(input = value, message = null) }
+
+    fun dismiss() {
+        _sheet.value = _sheet.value.copy(show = false, message = null)
+    }
+
+    fun input(value: String) {
+        _sheet.value = _sheet.value.copy(input = value, message = null)
+    }
+
+    fun setMode(mode: HashcatMode) {
+        val current = _sheet.value
+        if (current.mode == mode) return
+        _sheet.value = current.copy(mode = mode, message = null)
+    }
+
     fun readFile(uri: Uri) {
         viewModelScope.launch {
             _sheet.value = _sheet.value.copy(busy = true)
@@ -106,29 +130,48 @@ class HashcatViewModel(application: Application) : AndroidViewModel(application)
                         ?: error("无法读取 hc22000 文件")
                 }
                 _sheet.value = _sheet.value.copy(input = text, busy = false, message = null)
-            } catch (error: Throwable) { error(error) }
+            } catch (error: Throwable) {
+                taskError(error)
+            }
         }
     }
+
     fun next() {
-        val lines = _sheet.value.input.lineSequence().filter { it.isNotBlank() }.toList()
-        if (lines.isEmpty() || lines.any { !it.startsWith("WPA*01*") && !it.startsWith("WPA*02*") }) {
-            _sheet.value = _sheet.value.copy(message = "请选择 hc22000 文件或粘贴有效文本")
-        } else _sheet.value = _sheet.value.copy(page = HashcatSheetPage.DICTIONARIES, message = null)
+        val form = _sheet.value
+        val lines = form.input.lineSequence().filter { it.isNotBlank() }.toList()
+        if (lines.isEmpty() || lines.any { !HashcatNetwork.isValidHandshake(it) }) {
+            _sheet.value = form.copy(message = "请选择有效的握手文本")
+            return
+        }
+        _sheet.value = form.copy(page = HashcatSheetPage.DICTIONARIES, message = null)
     }
+
     fun previous() {
-        _sheet.value = _sheet.value.copy(page = if (_sheet.value.taskId == null) HashcatSheetPage.INPUT else HashcatSheetPage.DETAIL,
-            message = null)
+        val form = _sheet.value
+        val page = when {
+            form.page == HashcatSheetPage.DICTIONARIES && form.taskId != null -> HashcatSheetPage.DETAIL
+            else -> HashcatSheetPage.INPUT
+        }
+        _sheet.value = form.copy(page = page, message = null, speedTestProtocol = null)
     }
+
     fun select(id: String) {
         if (_sheet.value.busy) return
         val selected = _sheet.value.selectedDictionaryIds
-        _sheet.value = _sheet.value.copy(selectedDictionaryIds = if (id in selected) selected - id else selected + id, message = null)
+        _sheet.value = _sheet.value.copy(
+            selectedDictionaryIds = if (id in selected) selected - id else selected + id,
+            message = null,
+        )
     }
+
     fun run() {
         val form = _sheet.value
         if (form.busy) return
         val selected = _dictionaries.value.filter { it.id in form.selectedDictionaryIds && it.type == 0 }
-        if (selected.isEmpty()) { _sheet.value = form.copy(message = "请选择至少一个普通字典"); return }
+        if (selected.isEmpty()) {
+            _sheet.value = form.copy(message = "请选择至少一个普通字典")
+            return
+        }
         viewModelScope.launch {
             _sheet.value = form.copy(busy = true, message = "合并字典并去重")
             var combined: File? = null
@@ -140,14 +183,20 @@ class HashcatViewModel(application: Application) : AndroidViewModel(application)
                     combined = file
                     file.bufferedWriter().use { out -> unique.forEach { out.write(it); out.newLine() } }
                     val names = selected.map { it.name ?: it.id }
-                    if (form.taskId == null) controller.start(form.input, file, names)
-                    else controller.rerun(form.taskId, file, names)
+                    if (form.taskId == null) controller.start(form.input, file, names, form.mode)
+                    else controller.rerun(form.taskId, file, names, form.mode)
                 }
-                _sheet.value = form.copy(page = HashcatSheetPage.DETAIL, taskId = id, busy = false, message = null)
-            } catch (error: Throwable) { error(error) }
-            finally { withContext(Dispatchers.IO) { combined?.let { check(it.delete()) { "无法清理组合字典临时文件" } } } }
+                _sheet.value = HashcatSheetState(show = true, page = HashcatSheetPage.DETAIL, taskId = id, mode = form.mode)
+            } catch (error: Throwable) {
+                taskError(error)
+            } finally {
+                withContext(Dispatchers.IO) {
+                    combined?.let { check(it.delete()) { "无法清理组合字典临时文件" } }
+                }
+            }
         }
     }
+
     fun toggleTask(id: String) {
         val form = _sheet.value
         if (form.busy || !connected.value) return
@@ -156,23 +205,102 @@ class HashcatViewModel(application: Application) : AndroidViewModel(application)
         _sheet.value = form.copy(busy = true, message = null)
         viewModelScope.launch {
             try {
-                if (task.state == HashcatTaskState.PAUSED) controller.resume(id) else controller.pause(id)
+                if (task.state == HashcatTaskState.PAUSED) controller.resume(id)
+                else controller.pause(id)
                 _sheet.value = _sheet.value.copy(busy = false)
-            } catch (error: Throwable) { error(error) }
+            } catch (error: Throwable) {
+                taskError(error)
+            }
         }
     }
 
-    /** 创建服务端合成的速度测试任务并关闭流程弹层；成功后直接打开任务详情。 */
-    fun speedTest() {
+    fun openSpeedTest() {
         val form = _sheet.value
         if (form.busy) return
+        _sheet.value = form.copy(page = HashcatSheetPage.SPEED_TEST, speedTestProtocol = null, message = null)
+    }
+
+    fun selectSpeedTest(protocol: HashcatSpeedTestProtocol) {
+        if (_sheet.value.busy) return
+        _sheet.value = _sheet.value.copy(speedTestProtocol = protocol, message = null)
+    }
+
+    fun speedTest() {
+        val form = _sheet.value
+        val protocol = form.speedTestProtocol
+        if (form.busy || protocol == null) return
         viewModelScope.launch {
             _sheet.value = form.copy(busy = true, message = null)
             try {
-                val id = controller.startSpeedTest()
-                _sheet.value = HashcatSheetState(show = true, page = HashcatSheetPage.DETAIL, taskId = id)
-            } catch (error: Throwable) { error(error) }
+                val id = controller.startSpeedTest(form.mode, protocol)
+                _sheet.value = HashcatSheetState(show = true, page = HashcatSheetPage.DETAIL, taskId = id, mode = form.mode)
+            } catch (error: Throwable) {
+                taskError(error)
+            }
         }
     }
-    private fun error(error: Throwable) { _sheet.value = _sheet.value.copy(busy = false, message = error.message ?: error.javaClass.simpleName) }
+
+    private fun loadDictionaries() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { DictionaryStore.getAll(getApplication()).filter { it.type == 0 } }
+                .onSuccess { _dictionaries.value = it }
+                .onFailure { taskError(it) }
+        }
+    }
+
+    private fun taskError(error: Throwable) {
+        _sheet.value = _sheet.value.copy(busy = false, message = error.message ?: error.javaClass.simpleName)
+    }
+
+    // ── 预编译管理 ────────────────────────────────────────────────────────────
+
+    fun openPrecompile(triggerReason: String? = null) {
+        _precompile.value = HashcatPrecompileState(
+            show = true,
+            triggerReason = triggerReason,
+            busy = true,
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (connected.value) controller.refreshKernels()
+                _precompile.value = _precompile.value.copy(busy = false)
+            } catch (error: Throwable) {
+                precompileError(error)
+            }
+        }
+    }
+
+    fun dismissPrecompile() {
+        _precompile.value = _precompile.value.copy(show = false, triggerReason = null, message = null)
+    }
+
+    fun compileKernels() {
+        if (_precompile.value.busy || !connected.value) return
+        viewModelScope.launch {
+            _precompile.value = _precompile.value.copy(busy = true, message = null)
+            try {
+                controller.compileKernels()
+                _precompile.value = _precompile.value.copy(busy = false)
+            } catch (error: Throwable) {
+                precompileError(error)
+            }
+        }
+    }
+
+    fun clearKernels() {
+        if (_precompile.value.busy || !connected.value) return
+        viewModelScope.launch {
+            _precompile.value = _precompile.value.copy(busy = true, message = null)
+            try {
+                controller.clearKernels()
+                _precompile.value = _precompile.value.copy(busy = false)
+            } catch (error: Throwable) {
+                precompileError(error)
+            }
+        }
+    }
+
+    private fun precompileError(error: Throwable) {
+        _precompile.value = _precompile.value.copy(busy = false, message = error.message ?: error.javaClass.simpleName)
+    }
 }

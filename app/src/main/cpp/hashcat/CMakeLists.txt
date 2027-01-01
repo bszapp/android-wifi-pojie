@@ -23,15 +23,23 @@ set_target_properties(hashcat_core PROPERTIES IMPORTED_LOCATION "${HASHCAT_CORE}
 set(HASHCAT_FRONTEND "${HASHCAT_SOURCE}/src/main.c")
 set_source_files_properties("${HASHCAT_FRONTEND}" PROPERTIES COMPILE_DEFINITIONS "main=hashcat_frontend_main")
 set_source_files_properties("${HASHCAT_EMBED}/resources.S" PROPERTIES GENERATED TRUE)
+set(WPAPSK_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/wpapsk")
+set(WPAPSK_SOURCES
+    "${WPAPSK_SOURCE}/wpapsk_crypto.c"
+    "${WPAPSK_SOURCE}/wpapsk_sha1.c"
+    "${WPAPSK_SOURCE}/wpapsk_sha1_hw.c"
+    "${WPAPSK_SOURCE}/wpapsk_main.c")
+set_source_files_properties("${WPAPSK_SOURCE}/wpapsk_sha1_hw.c"
+    PROPERTIES COMPILE_OPTIONS "-march=armv8-a+crypto")
 add_library(hashcat SHARED
-    hashcat_android.c hashcat_entry.c hashcat_resources.c
+    hashcat_android.c hashcat_entry.c hashcat_resources.c ${WPAPSK_SOURCES}
     "${HASHCAT_FRONTEND}" "${HASHCAT_EMBED}/resources.S")
 add_dependencies(hashcat hashcat_core_build)
 target_compile_definitions(hashcat PRIVATE _GNU_SOURCE WLANTOOL_ANDROID_HASHCAT
     WITH_CUBIN COMPTIME=0 VERSION_TAG="${HASHCAT_VERSION}")
 target_compile_options(hashcat PRIVATE -O2 -ffunction-sections -fdata-sections)
 target_include_directories(hashcat PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}" "${HASHCAT_EMBED}"
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${HASHCAT_EMBED}" "${WPAPSK_SOURCE}"
     "${HASHCAT_SOURCE}/include" "${HASHCAT_SOURCE}/OpenCL" "${HASHCAT_SOURCE}/deps/OpenCL-Headers"
     "${HASHCAT_SOURCE}/deps/sse2neon")
 target_link_libraries(hashcat PRIVATE

@@ -1,18 +1,14 @@
 package io.github.bszapp.wifitoolbox.service.hashcat
 
-import android.os.Build
 import android.os.ParcelFileDescriptor
-import android.util.AtomicFile
 import io.github.bszapp.wifitoolbox.contract.hashcat.*
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
-import org.json.JSONArray
-import org.json.JSONObject
 
-/** 独立准备过程，不创建字典评估任务；完成记录与可复用的内核缓存一起由服务持有。 */
+/** GPU OpenCL 内核的独立准备过程，不创建字典评估任务；编译状态直接向原生库查询。 */
 internal class HashcatKernelCompiler(
     private val onChanged: () -> Unit,
     private val onError: (String, Throwable) -> Unit,
@@ -22,14 +18,39 @@ internal class HashcatKernelCompiler(
     private var current = HashcatKernelSnapshot()
     private var programHash = ""
     private var completion = CompletableFuture.completedFuture(Unit)
-    private val cache get() = HashcatController.kernelCacheDirectory()
-    private val marker get() = AtomicFile(File(cache, "compiled-kernels.json"))
+    private var activeController: HashcatController? = null
+    private var cancelRequested = false
+    private val cache get() = File(HashcatController.kernelCacheDirectory(), "gpu")
+    private val program get() = File(cache, "libhashcat.so")
 
-    fun snapshot(hash: String): HashcatKernelSnapshot = synchronized(lock) {
-        if (hash == programHash && current.state in listOf(HashcatKernelState.COMPILING, HashcatKernelState.FAILED)) return current
-        if (valid(hash)) return if (programHash == hash && current.state == HashcatKernelState.READY) current
-            else HashcatKernelSnapshot(HashcatKernelState.READY, "内核编译完成", revision = current.revision)
-        HashcatKernelSnapshot()
+    fun snapshot(hash: String): HashcatKernelSnapshot {
+        val (active, wasCompiling, seenRevision) = synchronized(lock) {
+            if (hash == programHash && current.state in listOf(HashcatKernelState.COMPILING, HashcatKernelState.FAILED)) {
+                return current
+            }
+            Triple(
+                current.takeIf { hash == programHash && it.state == HashcatKernelState.READY },
+                !completion.isDone,
+                current.revision,
+            )
+        }
+        val ready = nativeCheck(hash)
+        return synchronized(lock) {
+            if (!completion.isDone || current.revision != seenRevision || wasCompiling) {
+                if (hash == programHash) current else HashcatKernelSnapshot(revision = current.revision)
+            } else if (ready) {
+                active ?: HashcatKernelSnapshot(HashcatKernelState.READY, "内核编译完成", revision = current.revision + 1).also {
+                    programHash = hash
+                    current = it
+                }
+            } else {
+                if (current.state == HashcatKernelState.READY) {
+                    programHash = ""
+                    current = HashcatKernelSnapshot(revision = current.revision + 1)
+                }
+                HashcatKernelSnapshot(revision = current.revision)
+            }
+        }
     }
 
     fun start(hash: String, input: ParcelFileDescriptor) {
@@ -39,8 +60,24 @@ internal class HashcatKernelCompiler(
                 require(programHash == hash) { "另一版本的内核正在编译" }
                 return
             }
-            if (valid(hash)) return
+        }
+        if (nativeCheck(hash)) {
+            synchronized(lock) {
+                if (completion.isDone) {
+                    programHash = hash
+                    current = HashcatKernelSnapshot(HashcatKernelState.READY, "内核编译完成", revision = current.revision + 1)
+                }
+            }
+            onChanged()
+            return
+        }
+        synchronized(lock) {
+            if (!completion.isDone) {
+                require(programHash == hash) { "另一版本的内核正在编译" }
+                return
+            }
             val owned = ParcelFileDescriptor.dup(input.fileDescriptor)
+            cancelRequested = false
             programHash = hash
             current = HashcatKernelSnapshot(HashcatKernelState.COMPILING, "接收 Hashcat 程序", revision = current.revision + 1)
             completion = CompletableFuture()
@@ -49,7 +86,50 @@ internal class HashcatKernelCompiler(
         onChanged()
     }
 
+    /** 若正在编译则立即强杀进程并在线程退出后清除半成品；否则直接清除缓存目录，不检查运行中的 GPU 任务。 */
+    fun clear() {
+        val (pending, controller) = synchronized(lock) {
+            if (!completion.isDone) {
+                cancelRequested = true
+                completion to activeController
+            } else {
+                null to null
+            }
+        }
+        if (pending != null) {
+            controller?.stopForcibly()
+            pending.get()
+            return
+        }
+        deleteCacheDirectory()
+        synchronized(lock) {
+            if (completion.isDone) {
+                cancelRequested = false
+                programHash = ""
+                current = HashcatKernelSnapshot(revision = current.revision + 1)
+            }
+        }
+        onChanged()
+    }
+
+    /** 原生库报告内核缺失时调用，重置内存镜像态。 */
+    fun invalidate() {
+        val changed = synchronized(lock) {
+            if (!completion.isDone) return@synchronized false
+            if (current.state == HashcatKernelState.NOT_COMPILED && programHash.isEmpty()) return@synchronized false
+            programHash = ""
+            current = HashcatKernelSnapshot(revision = current.revision + 1)
+            true
+        }
+        if (changed) onChanged()
+    }
+
     fun awaitCompletion() { synchronized(lock) { completion }.get() }
+
+    private fun nativeCheck(hash: String): Boolean = runCatching {
+        if (!program.isFile || digest(program) != hash) return false
+        HashcatController().use { it.checkGpuKernels(program, cache) }
+    }.getOrDefault(false)
 
     private fun compile(hash: String, input: ParcelFileDescriptor) {
         val runtime = File(HashcatController.runtimeBaseDirectory(), "hashcat-compile-${UUID.randomUUID()}")
@@ -68,8 +148,13 @@ internal class HashcatKernelCompiler(
             val handshake = File(runtime, "handshake.hc22000").apply { writeText(SELF_TEST_HASH + "\n") }
             val dictionary = File(runtime, "dictionary.txt").apply { writeText("hashcat!\n") }
             val log = File(runtime, "run.log")
-            val result = HashcatController().use { controller ->
-                controller.run(HashcatRequest(executable, handshake, dictionary,
+            val controller = HashcatController()
+            val cancelledBeforeRun = synchronized(lock) {
+                if (cancelRequested) true else { activeController = controller; false }
+            }
+            if (cancelledBeforeRun) return
+            val result = controller.use { active ->
+                active.run(HashcatRequest(executable, handshake, dictionary,
                     deviceMemoryLimitMiB = 1024, runtimeDirectory = runtime, precompile = true)) { event ->
                     when (event) {
                         is HashcatEvent.Output -> log.appendText(event.text)
@@ -136,32 +221,64 @@ internal class HashcatKernelCompiler(
                     }
                 }
             }
+            check(!synchronized(lock) { cancelRequested }) { "内核编译已停止" }
             check(ready && result.exitCode in 0..1 && caches.size >= 3) {
                 "内核编译未完成（退出码 ${result.exitCode}）\n${log.takeIf { it.isFile }?.readText()?.takeLast(8192).orEmpty()}"
             }
-            check(current.steps.all { it.isFinished }) { "存在未完成的内核编译步骤" }
-            val record = JSONObject().put("programHash", hash).put("environment", environment())
-                .put("files", JSONArray().apply { caches.forEach { file ->
-                    check(file.isFile && file.length() > 0) { "编译缓存未保存" }
-                    put(JSONObject().put("name", file.name).put("sha256", digest(file)))
-                } })
-            val out = marker.startWrite()
-            try { out.write(record.toString().toByteArray()); marker.finishWrite(out) }
-            catch (error: Throwable) { marker.failWrite(out); throw error }
+            check(synchronized(lock) { current.steps.all { it.isFinished } }) { "存在未完成的内核编译步骤" }
+            caches.forEach { file -> check(file.isFile && file.length() > 0) { "编译缓存未保存" } }
+            val staged = File(cache, ".libhashcat.so.tmp")
+            try {
+                executable.inputStream().use { input -> staged.outputStream().use { input.copyTo(it, 64 * 1024) } }
+                check(staged.setExecutable(true, false)) { "无法设置 Hashcat 执行权限：$staged" }
+                check(staged.renameTo(program)) { "无法保存 Hashcat 程序" }
+            } finally {
+                runCatching { staged.delete() }
+            }
+            check(nativeCheck(hash)) { "原生库未确认内核编译完成" }
         } catch (error: Throwable) {
-            change { copy(state = HashcatKernelState.FAILED, stage = "内核编译失败", error = error.message) }
-            onError("编译 Hashcat 内核", error)
+            if (!synchronized(lock) { cancelRequested }) {
+                change { copy(state = HashcatKernelState.FAILED, stage = "内核编译失败", error = error.message) }
+                onError("编译 Hashcat 内核", error)
+            }
         } finally {
+            val wasCancelled = synchronized(lock) {
+                activeController = null
+                cancelRequested
+            }
             runCatching { input.close() }
             val cleanup = runCatching {
                 if (runtime.exists()) runtime.walkBottomUp().forEach { check(it.delete()) { "无法清理编译临时文件：$it" } }
             }
-            cleanup.onFailure { error ->
-                change { copy(state = HashcatKernelState.FAILED, stage = "清理编译临时文件失败", error = error.message) }
-                onError("清理 Hashcat 编译文件", error)
+            if (wasCancelled) {
+                runCatching { deleteCacheDirectory() }.onFailure { onError("清理 Hashcat 内核缓存", it) }
+                synchronized(lock) {
+                    cancelRequested = false
+                    programHash = ""
+                    current = HashcatKernelSnapshot(revision = current.revision + 1)
+                }
+                onChanged()
+            } else {
+                cleanup.onFailure { error ->
+                    onError("清理 Hashcat 编译文件", error)
+                }
+                val becameReady = synchronized(lock) {
+                    if (current.state == HashcatKernelState.COMPILING) {
+                        current = current.copy(state = HashcatKernelState.READY, stage = "内核编译完成", revision = current.revision + 1)
+                        true
+                    } else false
+                }
+                if (becameReady) onChanged()
             }
-            if (current.state == HashcatKernelState.COMPILING) change { copy(state = HashcatKernelState.READY, stage = "内核编译完成") }
             synchronized(lock) { completion }.complete(Unit)
+        }
+    }
+
+    private fun deleteCacheDirectory() {
+        val dir = cache
+        if (!dir.exists()) return
+        dir.walkBottomUp().forEach { file ->
+            check(file.delete()) { "无法删除 Hashcat 内核缓存：$file" }
         }
     }
 
@@ -182,23 +299,6 @@ internal class HashcatKernelCompiler(
         synchronized(lock) { current = current.update().copy(revision = current.revision + 1) }
         onChanged()
     }
-
-    private fun valid(hash: String): Boolean = runCatching {
-        val record = marker.openRead().bufferedReader().use { JSONObject(it.readText()) }
-        if (record.getString("programHash") != hash || record.getString("environment") != environment()) return false
-        val files = record.getJSONArray("files")
-        files.length() >= 3 && (0 until files.length()).all { index ->
-            val entry = files.getJSONObject(index)
-            val file = File(File(cache, "kernels"), entry.getString("name"))
-            file.parentFile?.canonicalFile == File(cache, "kernels").canonicalFile &&
-                file.isFile && file.length() > 0 && digest(file) == entry.getString("sha256")
-        }
-    }.getOrDefault(false)
-
-    private fun environment(): String = Build.FINGERPRINT + ":" +
-        listOf("/vendor/lib64/libOpenCL.so", "/vendor/lib/libOpenCL.so").joinToString { path ->
-            File(path).let { "$path:${it.length()}:${it.lastModified()}" }
-        }
 
     private fun digest(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")

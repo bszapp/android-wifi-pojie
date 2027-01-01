@@ -3,6 +3,7 @@ package io.github.bszapp.wifitoolbox.contract.hashcat
 import java.io.File
 import android.os.Parcelable
 import kotlinx.parcelize.Parcelize
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
@@ -15,13 +16,36 @@ import org.json.JSONObject
  */
 enum class HashcatTaskState { RUNNING, PAUSING, PAUSED, SUCCEEDED, EXHAUSTED, FAILED }
 
+/** 计算后端模式；GPU 走 OpenCL 内核编译，CPU 直接运行。 */
+enum class HashcatMode { GPU, CPU }
+
+/** 速度测试合成的握手协议，对应 WPA1 的 TKIP 与 WPA2 的 CCMP 四次握手 MIC 校验。 */
+enum class HashcatSpeedTestProtocol { WPA1, WPA2 }
+
 data class HashcatFinding(val password: String, val dictionaryPosition: Long)
 
 data class HashcatNetwork(val ssid: String, val mac: String) {
     companion object {
-        fun fromHandshake(text: String): List<HashcatNetwork> = text.lineSequence().mapNotNull { line ->
+        /** 与hashcat模块22000的hc22000分词规则一致，避免残缺握手进入原生解析。 */
+        fun isValidHandshake(line: String): Boolean {
             val fields = line.trim().split('*')
-            if (fields.size != 9 || fields[0] != "WPA" || fields[1] !in setOf("01", "02")) return@mapNotNull null
+            if (fields.size != 9 || fields[0] != "WPA" || fields[1] !in setOf("01", "02")) return false
+            if (fields[2].length != 32 || fields[3].length != 12 || fields[4].length != 12) return false
+            for (index in 5..8) {
+                val length = fields[index].length
+                val max = when (index) {
+                    5, 6 -> 64
+                    7 -> 512
+                    else -> 2
+                }
+                if (length > max || length % 2 != 0) return false
+            }
+            return fields.drop(1).all { field -> field.all { it.digitToIntOrNull(16) != null } }
+        }
+
+        fun fromHandshake(text: String): List<HashcatNetwork> = text.lineSequence().mapNotNull { line ->
+            if (!isValidHandshake(line)) return@mapNotNull null
+            val fields = line.trim().split('*')
             val mac = fields[3]
             val ssid = fields[5]
             if (mac.length != 12 || mac.any { it.digitToIntOrNull(16) == null } ||
@@ -39,7 +63,12 @@ data class HashcatNetwork(val ssid: String, val mac: String) {
 
 /** 启动元数据尺寸固定；字典、握手及恢复文件均由 FD 提供。 */
 @Parcelize
-data class HashcatLaunch(val id: String, val createdAt: Long, val revision: Long) : Parcelable
+data class HashcatLaunch(
+    val id: String,
+    val createdAt: Long,
+    val revision: Long,
+    val mode: HashcatMode = HashcatMode.GPU,
+) : Parcelable
 
 data class HashcatTaskSnapshot(
     val id: String,
@@ -65,6 +94,7 @@ data class HashcatTaskSnapshot(
     val computeDurationMillis: Long = 0,
     val averageSpeed: Long = 0,
     val networks: List<HashcatNetwork> = emptyList(),
+    val mode: HashcatMode = HashcatMode.GPU,
 ) {
     val active get() = state == HashcatTaskState.RUNNING || state == HashcatTaskState.PAUSING
 
@@ -84,6 +114,7 @@ data class HashcatTaskSnapshot(
         put("networks", JSONArray().apply {
             networks.forEach { put(JSONObject().put("ssid", it.ssid).put("mac", it.mac)) }
         })
+        put("mode", mode.name)
     }
 
     companion object {
@@ -105,6 +136,7 @@ data class HashcatTaskSnapshot(
             networks = json.optJSONArray("networks")?.let { array -> List(array.length()) { index ->
                 array.getJSONObject(index).let { HashcatNetwork(it.getString("ssid"), it.getString("mac")) }
             } }.orEmpty(),
+            mode = runCatching { HashcatMode.valueOf(json.optString("mode", HashcatMode.GPU.name)) }.getOrDefault(HashcatMode.GPU),
         )
     }
 }
@@ -114,12 +146,16 @@ interface IHashcatController {
     val connected: StateFlow<Boolean>
     val memory: StateFlow<HashcatMemorySnapshot?>
     val kernels: StateFlow<HashcatKernelSnapshot?>
+    val kernelMissingEvents: SharedFlow<HashcatKernelMissingEvent>
     suspend fun refreshKernels()
     suspend fun compileKernels()
-    suspend fun start(handshake: String, dictionary: File, dictionaryNames: List<String>): String
+    suspend fun clearKernels()
+    suspend fun start(handshake: String, dictionary: File, dictionaryNames: List<String>, mode: HashcatMode): String
     /** 服务端原地合成随机 SpeedTest 任务（握手与字典均由服务生成），返回任务 ID。 */
-    suspend fun startSpeedTest(): String
-    suspend fun rerun(taskId: String, dictionary: File, dictionaryNames: List<String>): String
+    suspend fun startSpeedTest(mode: HashcatMode, protocol: HashcatSpeedTestProtocol): String
+    /** 按任务原有握手、字典和计算模式直接重试，不要求重选字典。 */
+    suspend fun retry(taskId: String): String
+    suspend fun rerun(taskId: String, dictionary: File, dictionaryNames: List<String>, mode: HashcatMode): String
     suspend fun delete(taskId: String)
     suspend fun pause(taskId: String)
     suspend fun resume(taskId: String)

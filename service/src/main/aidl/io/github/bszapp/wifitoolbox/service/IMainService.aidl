@@ -62,7 +62,7 @@ interface IMainService {
     void unregisterTaskLogCallback(ITaskLogCallback cb);
 
     void startHashcat(in HashcatLaunch request, in ParcelFileDescriptor inputs);
-    String startHashcatSpeedTest(in ParcelFileDescriptor program);
+    String startHashcatSpeedTest(in ParcelFileDescriptor program, String mode, String protocol);
     boolean pauseHashcat(String taskId);
     void resumeHashcat(in HashcatLaunch request, in ParcelFileDescriptor inputs);
     ParcelFileDescriptor getHashcatTask(String taskId);
@@ -74,6 +74,7 @@ interface IMainService {
     boolean prepareHashcatShutdown();
     ParcelFileDescriptor getHashcatKernelStatus(String programHash);
     void compileHashcatKernels(String programHash, in ParcelFileDescriptor program);
+    void clearHashcatKernels();
     long deleteHashcat(String taskId);
 
     void shutdown();

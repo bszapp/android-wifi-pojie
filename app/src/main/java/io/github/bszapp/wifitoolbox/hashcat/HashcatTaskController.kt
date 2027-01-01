@@ -13,7 +13,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -44,6 +46,8 @@ class HashcatTaskController(
     override val memory = _memory.asStateFlow()
     private val _kernels = MutableStateFlow<HashcatKernelSnapshot?>(null)
     override val kernels = _kernels.asStateFlow()
+    private val _kernelMissingEvents = MutableSharedFlow<HashcatKernelMissingEvent>(extraBufferCapacity = 8)
+    override val kernelMissingEvents = _kernelMissingEvents.asSharedFlow()
     private val program by lazy { File(context.applicationInfo.nativeLibraryDir, "libhashcat.so") }
     private val programHash by lazy {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
@@ -80,6 +84,9 @@ class HashcatTaskController(
                 scope.launch(Dispatchers.IO) {
                     if (isCurrent(next)) runCatching { fetchKernels(next) }.onFailure { report("读取 Hashcat 内核编译进度", it) }
                 }
+            }
+            override fun onHashcatKernelMissing(taskId: String, reason: String) {
+                if (isCurrent(next)) _kernelMissingEvents.tryEmit(HashcatKernelMissingEvent(taskId, reason))
             }
             override fun onHashcatMemoryChanged() {
                 scope.launch(Dispatchers.IO) {
@@ -129,7 +136,6 @@ class HashcatTaskController(
                 next.ready.complete(Unit)
                 _connected.value = true
                 fetchMemory(next)
-                fetchKernels(next)
                 var offset = 0
                 while (isCurrent(next)) {
                     val ids = service.getHashcatTaskIds(offset)
@@ -151,14 +157,14 @@ class HashcatTaskController(
         // 历史属于 App；正常退出服务的任务已经由服务备份为 PAUSED 或结束态。
     }
 
-    override suspend fun start(handshake: String, dictionary: File, dictionaryNames: List<String>): String = withContext(Dispatchers.IO) {
+    override suspend fun start(handshake: String, dictionary: File, dictionaryNames: List<String>, mode: HashcatMode): String = withContext(Dispatchers.IO) {
         val active = requireBinding()
         val lines = handshake.lineSequence().filter { it.isNotBlank() }.toList()
-        require(lines.isNotEmpty() && lines.all { it.startsWith("WPA*01*") || it.startsWith("WPA*02*") }) { "请输入有效的 hc22000 文本" }
+        require(lines.isNotEmpty() && lines.all(HashcatNetwork::isValidHandshake)) { "请输入有效的握手文本" }
         require(dictionary.isFile && dictionary.length() > 0) { "字典为空" }
         val id = UUID.randomUUID().toString()
         val snapshot = HashcatTaskSnapshot(id, System.currentTimeMillis(), dictionaryNames = dictionaryNames,
-            networks = HashcatNetwork.fromHandshake(handshake))
+            networks = HashcatNetwork.fromHandshake(handshake), mode = mode)
         synchronized(storeLock) {
             val dir = taskDirectory(id)
             AtomicFile(File(dir, "handshake.hc22000")).let { atomic ->
@@ -179,7 +185,56 @@ class HashcatTaskController(
         id
     }
 
-    override suspend fun rerun(taskId: String, dictionary: File, dictionaryNames: List<String>): String = withContext(Dispatchers.IO) {
+    override suspend fun retry(taskId: String): String = withContext(Dispatchers.IO) {
+        val active = requireBinding()
+        synchronized(lock) {
+            check(taskId in snapshots && taskId !in deletedTasks) { "任务不存在" }
+            check(changingTasks.add(taskId)) { "任务正在修改" }
+        }
+        try {
+            val (handshake, before) = synchronized(storeLock) {
+                val dir = taskDirectory(taskId)
+                val handshakeFile = File(dir, "handshake.hc22000")
+                val dictionaryFile = File(dir, "dictionary.txt")
+                check(handshakeFile.isFile) { "任务未保留握手文件，无法重试" }
+                check(dictionaryFile.isFile && dictionaryFile.length() > 0) { "任务未保留字典文件，无法重试" }
+                val existing = synchronized(lock) { snapshots[taskId] } ?: error("任务不存在")
+                handshakeFile.readText() to existing
+            }
+            val stoppedRevision = active.service.deleteHashcat(taskId)
+            val restarted = HashcatTaskSnapshot(
+                id = taskId,
+                createdAt = before.createdAt,
+                revision = maxOf(before.revision, stoppedRevision) + 1,
+                dictionaryNames = before.dictionaryNames,
+                networks = before.networks.ifEmpty { HashcatNetwork.fromHandshake(handshake) },
+                mode = before.mode,
+            )
+            try {
+                synchronized(storeLock) {
+                    val dir = taskDirectory(taskId)
+                    listOf("session.restore", "result.txt", "run.log").forEach { name ->
+                        val file = File(dir, name)
+                        check(!file.exists() || file.delete()) { "无法清理旧任务数据：$name" }
+                    }
+                    save(restarted)
+                }
+                upload(active, taskId, resume = false)
+            } catch (error: Throwable) {
+                synchronized(storeLock) {
+                    save(restarted.copy(state = HashcatTaskState.FAILED, step = "重试失败",
+                        error = error.message, revision = restarted.revision + 1))
+                }
+                throw error
+            }
+        } finally {
+            synchronized(lock) { changingTasks.remove(taskId) }
+        }
+        fetch(active, taskId)
+        taskId
+    }
+
+    override suspend fun rerun(taskId: String, dictionary: File, dictionaryNames: List<String>, mode: HashcatMode): String = withContext(Dispatchers.IO) {
         val active = requireBinding()
         require(dictionary.isFile && dictionary.length() > 0) { "字典为空" }
         synchronized(lock) {
@@ -198,6 +253,7 @@ class HashcatTaskController(
                 id = taskId, createdAt = before.createdAt, revision = maxOf(before.revision, stoppedRevision) + 1,
                 dictionaryNames = dictionaryNames,
                 networks = HashcatNetwork.fromHandshake(handshake),
+                mode = mode,
             )
             try {
                 synchronized(storeLock) {
@@ -256,26 +312,33 @@ class HashcatTaskController(
         }
     }
 
-    override suspend fun startSpeedTest(): String = withContext(Dispatchers.IO) {
+    override suspend fun startSpeedTest(mode: HashcatMode, protocol: HashcatSpeedTestProtocol): String = withContext(Dispatchers.IO) {
         val active = requireBinding()
         val id = ParcelFileDescriptor.open(program, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
-            active.service.startHashcatSpeedTest(fd)
+            active.service.startHashcatSpeedTest(fd, mode.name, protocol.name)
         }
         // 本地只落一条元数据占位；握手与字典由服务合成，完成后会经备份通道归档到 App。
         synchronized(storeLock) {
             save(HashcatTaskSnapshot(id, System.currentTimeMillis(), revision = 1,
-                state = HashcatTaskState.RUNNING, step = "接收运行文件", dictionaryNames = listOf("SpeedTest")))
+                state = HashcatTaskState.RUNNING, step = "接收运行文件", dictionaryNames = listOf("SpeedTest"), mode = mode))
         }
         fetch(active, id)
         id
     }
 
-    override suspend fun refreshKernels() = withContext(Dispatchers.IO) { fetchKernels(requireBinding()) }
+    override suspend fun refreshKernels() = withContext(Dispatchers.IO) {
+        fetchKernels(requireBinding())
+    }
     override suspend fun compileKernels() = withContext(Dispatchers.IO) {
         val active = requireBinding()
         ParcelFileDescriptor.open(program, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
             active.service.compileHashcatKernels(programHash, fd)
         }
+        fetchKernels(active)
+    }
+    override suspend fun clearKernels() = withContext(Dispatchers.IO) {
+        val active = requireBinding()
+        active.service.clearHashcatKernels()
         fetchKernels(active)
     }
 
@@ -311,7 +374,7 @@ class HashcatTaskController(
             .associateWith { File(dir, it) } + ("libhashcat.so" to File(context.applicationInfo.nativeLibraryDir, "libhashcat.so"))
         HashcatFiles.pipe { out -> HashcatFiles.pack(out, files) }.use { fd ->
             val snapshot = synchronized(storeLock) { readSnapshot(File(dir, "snapshot.json")) }
-            val request = HashcatLaunch(id, snapshot.createdAt, snapshot.revision)
+            val request = HashcatLaunch(id, snapshot.createdAt, snapshot.revision, snapshot.mode)
             if (resume) active.service.resumeHashcat(request, fd) else active.service.startHashcat(request, fd)
         }
     }
@@ -346,7 +409,7 @@ class HashcatTaskController(
             ParcelFileDescriptor.AutoCloseInputStream(fd).bufferedReader().use { HashcatKernelSnapshot.fromJson(JSONObject(it.readText())) }
         }
         synchronized(lock) {
-            if (binding === active && snapshot.revision >= (_kernels.value?.revision ?: -1)) _kernels.value = snapshot
+            if (binding === active) _kernels.value = snapshot
         }
     }
     private fun save(snapshot: HashcatTaskSnapshot) {

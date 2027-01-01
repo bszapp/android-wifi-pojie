@@ -38,6 +38,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Key
@@ -72,7 +73,9 @@ import androidx.compose.ui.unit.dp
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatKernelSnapshot
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatKernelState
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatKernelStep
+import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatMode
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatNetwork
+import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskSnapshot
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskState
 import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
@@ -105,19 +108,30 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-enum class HashcatSheetPage { PREPARATION, INPUT, DICTIONARIES, DETAIL }
+enum class HashcatSheetPage { INPUT, DICTIONARIES, SPEED_TEST, DETAIL }
 
 data class HashcatSheetState(
     val show: Boolean = false,
     val page: HashcatSheetPage = HashcatSheetPage.INPUT,
     val input: String = "",
     val selectedDictionaryIds: Set<String> = emptySet(),
+    val speedTestProtocol: HashcatSpeedTestProtocol? = null,
     val taskId: String? = null,
+    val busy: Boolean = false,
+    val message: String? = null,
+    val mode: HashcatMode = HashcatMode.GPU,
+)
+
+/** 独立的预编译管理弹层状态，与任务管理完全解耦。 */
+data class HashcatPrecompileState(
+    val show: Boolean = false,
+    val triggerReason: String? = null,
     val busy: Boolean = false,
     val message: String? = null,
 )
@@ -127,18 +141,25 @@ interface HashcatScreenActions {
     fun open()
     fun dismiss()
     fun input(value: String)
+    fun setMode(mode: HashcatMode)
     fun next()
     fun previous()
     fun select(id: String)
     fun run()
-    fun compileKernels()
     fun inspect(id: String)
+    fun retryTask(id: String)
     fun reselectDictionaries(id: String)
     fun deleteTask(id: String)
     fun toggleTask(id: String)
     fun pickFile()
+    fun openSpeedTest()
+    fun selectSpeedTest(protocol: HashcatSpeedTestProtocol)
     /** 创建服务端合成的速度测试任务并直接运行。 */
     fun speedTest()
+    fun openPrecompile()
+    fun dismissPrecompile()
+    fun compileKernels()
+    fun clearKernels()
 }
 
 @Composable
@@ -146,6 +167,7 @@ fun HashcatScreenContent(
     tasks: List<HashcatTaskSnapshot>,
     connected: Boolean,
     sheet: HashcatSheetState,
+    precompile: HashcatPrecompileState = HashcatPrecompileState(),
     dictionaries: List<DictionaryResource>,
     kernels: HashcatKernelSnapshot?,
     snackbarHostState: SnackbarHostState,
@@ -176,6 +198,15 @@ fun HashcatScreenContent(
                                 },
                                 imageVector = MiuixIcons.Back,
                                 contentDescription = "返回",
+                                tint = MiuixTheme.colorScheme.onBackground,
+                            )
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = actions::openPrecompile) {
+                            Icon(
+                                imageVector = Icons.Rounded.Build,
+                                contentDescription = "预编译管理",
                                 tint = MiuixTheme.colorScheme.onBackground,
                             )
                         }
@@ -226,6 +257,7 @@ fun HashcatScreenContent(
                             busy = sheet.busy,
                             onInspect = actions::inspect,
                             onToggle = actions::toggleTask,
+                            onRetry = actions::retryTask,
                             onReselect = actions::reselectDictionaries,
                         )
                     }
@@ -245,6 +277,7 @@ fun HashcatScreenContent(
                             busy = sheet.busy,
                             onInspect = actions::inspect,
                             onToggle = actions::toggleTask,
+                            onRetry = actions::retryTask,
                             onReselect = actions::reselectDictionaries,
                         )
                     }
@@ -266,12 +299,12 @@ fun HashcatScreenContent(
     }
 
     SingleOverlayBottomSheet(
-        show = sheet.show,
+        show = sheet.show && !precompile.show,
         title = when {
-            sheet.page == HashcatSheetPage.PREPARATION -> "编译内核"
             sheet.page == HashcatSheetPage.DETAIL -> "任务详情"
             sheet.page == HashcatSheetPage.DICTIONARIES && sheet.taskId != null -> "重选字典"
             sheet.page == HashcatSheetPage.DICTIONARIES -> "选择字典"
+            sheet.page == HashcatSheetPage.SPEED_TEST -> "速度测试"
             else -> "新建任务"
         },
         onDismissRequest = actions::dismiss,
@@ -304,18 +337,51 @@ fun HashcatScreenContent(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     when (page) {
-                        HashcatSheetPage.PREPARATION -> itemsPreparation(kernels)
                         HashcatSheetPage.INPUT -> itemsInput(sheet, actions)
                         HashcatSheetPage.DICTIONARIES -> itemsDictionaries(sheet, dictionaries, actions)
+                        HashcatSheetPage.SPEED_TEST -> itemsSpeedTest(sheet, actions)
                         HashcatSheetPage.DETAIL -> itemsDetail(sheet, tasks, connected, actions)
                     }
                     sheet.message?.let { message ->
                         item(key = "sheet-message") { SheetMessage(message) }
                     }
                 }
-                SheetBottomActions(page, sheet, tasks, connected, kernels, actions)
+                SheetBottomActions(page, sheet, tasks, connected, actions)
                 Spacer(Modifier.height(safeBottom))
             }
+        }
+    }
+
+    SingleOverlayBottomSheet(
+        show = precompile.show,
+        title = "预编译管理",
+        onDismissRequest = actions::dismissPrecompile,
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = sheetHeight),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
+                contentPadding = PaddingValues(bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                precompile.triggerReason?.let { reason ->
+                    item(key = "precompile-trigger-reason") {
+                        SheetMessage(reason)
+                    }
+                }
+                itemsPrecompile(kernels, checking = precompile.busy && kernels == null)
+                precompile.message?.let { message ->
+                    item(key = "precompile-message") { SheetMessage(message) }
+                }
+            }
+            PrecompileBottomActions(precompile, connected, kernels, actions)
+            Spacer(Modifier.height(safeBottom))
         }
     }
 }
@@ -412,6 +478,7 @@ private fun TaskGroupCard(
     busy: Boolean,
     onInspect: (String) -> Unit,
     onToggle: (String) -> Unit,
+    onRetry: (String) -> Unit,
     onReselect: (String) -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
@@ -422,6 +489,7 @@ private fun TaskGroupCard(
                 busy = busy,
                 onInspect = { onInspect(task.id) },
                 onToggle = { onToggle(task.id) },
+                onRetry = { onRetry(task.id) },
                 onReselect = { onReselect(task.id) },
             )
             if (index < tasks.lastIndex) {
@@ -438,6 +506,7 @@ private fun HashcatTaskRow(
     busy: Boolean,
     onInspect: () -> Unit,
     onToggle: () -> Unit,
+    onRetry: () -> Unit,
     onReselect: () -> Unit,
 ) {
     val isActiveOrPaused = task.active || task.state == HashcatTaskState.PAUSED
@@ -505,6 +574,7 @@ private fun HashcatTaskRow(
             busy = busy,
             onInspect = onInspect,
             onToggle = onToggle,
+            onRetry = onRetry,
             onReselect = onReselect,
         )
     }
@@ -557,6 +627,7 @@ private fun TaskRowActionButton(
     busy: Boolean,
     onInspect: () -> Unit,
     onToggle: () -> Unit,
+    onRetry: () -> Unit,
     onReselect: () -> Unit,
 ) {
     when (task.state) {
@@ -594,7 +665,7 @@ private fun TaskRowActionButton(
             text = "重试",
             style = PillStyle.PRIMARY,
             enabled = connected && !busy,
-            onClick = onReselect,
+            onClick = onRetry,
         )
     }
 }
@@ -602,24 +673,58 @@ private fun TaskRowActionButton(
 // ── 弹层底部操作栏 ────────────────────────────────────────────────────────────
 
 @Composable
+private fun PrecompileBottomActions(
+    precompile: HashcatPrecompileState,
+    connected: Boolean,
+    kernels: HashcatKernelSnapshot?,
+    actions: HashcatScreenActions,
+) {
+    if (kernels?.state == HashcatKernelState.COMPILING) {
+        TextButton(
+            text = "停止",
+            onClick = actions::clearKernels,
+            enabled = connected && !precompile.busy,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.textButtonColors(
+                color = MiuixTheme.colorScheme.errorContainer,
+                textColor = MiuixTheme.colorScheme.error,
+            ),
+        )
+    } else {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            TextButton(
+                text = "清除编译结果",
+                onClick = actions::clearKernels,
+                enabled = connected && !precompile.busy,
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.textButtonColors(
+                    color = MiuixTheme.colorScheme.errorContainer,
+                    textColor = MiuixTheme.colorScheme.error,
+                ),
+            )
+            TextButton(
+                text = if (kernels?.state == HashcatKernelState.FAILED) "重试编译" else "编译内核",
+                onClick = actions::compileKernels,
+                enabled = connected && !precompile.busy,
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.textButtonColorsPrimary(),
+            )
+        }
+    }
+}
+
+@Composable
 private fun SheetBottomActions(
     page: HashcatSheetPage,
     sheet: HashcatSheetState,
     tasks: List<HashcatTaskSnapshot>,
     connected: Boolean,
-    kernels: HashcatKernelSnapshot?,
     actions: HashcatScreenActions,
 ) {
     when (page) {
-        HashcatSheetPage.PREPARATION -> if (kernels?.state != HashcatKernelState.COMPILING) {
-            TextButton(
-                text = if (kernels?.state == HashcatKernelState.FAILED) "重试编译" else "编译内核",
-                onClick = actions::compileKernels,
-                enabled = connected && !sheet.busy,
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.textButtonColorsPrimary(),
-            )
-        }
         HashcatSheetPage.INPUT -> TextButton(
             text = "下一步",
             onClick = actions::next,
@@ -639,7 +744,7 @@ private fun SheetBottomActions(
             )
             TextButton(
                 text = when {
-                    sheet.busy -> "合并中"
+                    sheet.busy -> "处理中"
                     sheet.taskId == null -> "运行"
                     else -> "重新运行"
                 },
@@ -649,18 +754,42 @@ private fun SheetBottomActions(
                 colors = ButtonDefaults.textButtonColorsPrimary(),
             )
         }
+        HashcatSheetPage.SPEED_TEST -> Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            TextButton(
+                text = "上一步",
+                onClick = actions::previous,
+                modifier = Modifier.weight(1f),
+                enabled = !sheet.busy,
+            )
+            TextButton(
+                text = if (sheet.busy) "准备中" else "开始测试",
+                onClick = actions::speedTest,
+                enabled = connected && !sheet.busy && sheet.speedTestProtocol != null,
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.textButtonColorsPrimary(),
+            )
+        }
         HashcatSheetPage.DETAIL -> tasks.firstOrNull { it.id == sheet.taskId }?.let { task ->
-            if (task.active || task.state == HashcatTaskState.PAUSED) {
-                TextButton(
+            when {
+                task.active || task.state == HashcatTaskState.PAUSED -> TextButton(
                     text = pauseResumeLabel(task.state),
                     onClick = { actions.toggleTask(task.id) },
                     enabled = connected && !sheet.busy && task.state != HashcatTaskState.PAUSING,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.textButtonColorsPrimary(),
                 )
-            } else {
-                TextButton(
-                    text = if (task.state == HashcatTaskState.FAILED) "重试" else "重选字典",
+                task.state == HashcatTaskState.FAILED -> TextButton(
+                    text = "重试",
+                    onClick = { actions.retryTask(task.id) },
+                    enabled = connected && !sheet.busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                )
+                else -> TextButton(
+                    text = "重选字典",
                     onClick = { actions.reselectDictionaries(task.id) },
                     enabled = connected && !sheet.busy,
                     modifier = Modifier.fillMaxWidth(),
@@ -671,9 +800,9 @@ private fun SheetBottomActions(
     }
 }
 
-// ── 弹层：内核准备页 ─────────────────────────────────────────────────────────
+// ── 弹层：预编译管理页 ───────────────────────────────────────────────────────
 
-private fun LazyListScope.itemsPreparation(kernels: HashcatKernelSnapshot?) {
+private fun LazyListScope.itemsPrecompile(kernels: HashcatKernelSnapshot?, checking: Boolean) {
     when {
         kernels != null && kernels.state == HashcatKernelState.COMPILING -> {
             item(key = "prep-summary") {
@@ -759,6 +888,36 @@ private fun LazyListScope.itemsPreparation(kernels: HashcatKernelSnapshot?) {
                 }
             }
         }
+        kernels != null && kernels.state == HashcatKernelState.READY -> {
+            item(key = "prep-ready") {
+                SheetPanel {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        IconBadge(
+                            icon = Icons.Rounded.Check,
+                            tint = MiuixTheme.colorScheme.primary,
+                            background = MiuixTheme.colorScheme.primary.copy(alpha = 0.12f),
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "内核已就绪",
+                                style = MiuixTheme.textStyles.headline2.copy(fontWeight = FontWeight.Medium),
+                            )
+                            Text(
+                                "GPU内核缓存可用，可直接运行GPU任务",
+                                style = MiuixTheme.textStyles.footnote1,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
         else -> {
             item(key = "prep-idle") {
                 SheetPanel {
@@ -776,7 +935,7 @@ private fun LazyListScope.itemsPreparation(kernels: HashcatKernelSnapshot?) {
                         )
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                if (kernels == null) "检查内核状态" else "内核未编译",
+                                if (checking) "检查内核状态" else "内核未编译",
                                 style = MiuixTheme.textStyles.headline2.copy(fontWeight = FontWeight.Medium),
                             )
                             Text(
@@ -884,6 +1043,23 @@ private fun KernelStepRow(step: HashcatKernelStep, nowMillis: Long) {
 // ── 弹层：输入页 ─────────────────────────────────────────────────────────────
 
 private fun LazyListScope.itemsInput(sheet: HashcatSheetState, actions: HashcatScreenActions) {
+    item(key = "input-mode") {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            TabRowWithContour(
+                tabs = listOf("GPU", "CPU"),
+                selectedTabIndex = if (sheet.mode == HashcatMode.GPU) 0 else 1,
+                onTabSelected = { index -> actions.setMode(if (index == 0) HashcatMode.GPU else HashcatMode.CPU) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                text = if (sheet.mode == HashcatMode.GPU) "GPU模式使用OpenCL加速"
+                else "CPU模式直接运行",
+                modifier = Modifier.padding(horizontal = 4.dp),
+                style = MiuixTheme.textStyles.footnote1,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            )
+        }
+    }
     item(key = "input-field") {
         TextField(
             value = sheet.input,
@@ -911,7 +1087,7 @@ private fun LazyListScope.itemsInput(sheet: HashcatSheetState, actions: HashcatS
                 label = "速度测试",
                 enabled = !sheet.busy,
                 primary = false,
-                onClick = actions::speedTest,
+                onClick = actions::openSpeedTest,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -1009,6 +1185,16 @@ private fun LazyListScope.itemsDictionaries(
     dictionaries: List<DictionaryResource>,
     actions: HashcatScreenActions,
 ) {
+    if (sheet.taskId != null) {
+        item(key = "dict-mode") {
+            TabRowWithContour(
+                tabs = listOf("GPU", "CPU"),
+                selectedTabIndex = if (sheet.mode == HashcatMode.GPU) 0 else 1,
+                onTabSelected = { index -> actions.setMode(if (index == 0) HashcatMode.GPU else HashcatMode.CPU) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
     if (dictionaries.isEmpty()) {
         item(key = "dict-empty") {
             SheetPanel {
@@ -1052,6 +1238,45 @@ private fun LazyListScope.itemsDictionaries(
             style = MiuixTheme.textStyles.footnote1,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )
+    }
+}
+
+// ── 弹层：速度测试协议选择页 ───────────────────────────────────────────────────
+
+private fun LazyListScope.itemsSpeedTest(sheet: HashcatSheetState, actions: HashcatScreenActions) {
+    item(key = "speedtest-hint") {
+        Text(
+            "选择速度测试使用的握手协议，随机密码位于字典第100000行",
+            modifier = Modifier.padding(horizontal = 4.dp),
+            style = MiuixTheme.textStyles.footnote1,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
+    }
+    item(key = "speedtest-options") {
+        SheetPanel {
+            Column(Modifier.fillMaxWidth()) {
+                listOf(
+                    HashcatSpeedTestProtocol.WPA1 to "WPA1-TKIP四次握手",
+                    HashcatSpeedTestProtocol.WPA2 to "WPA2-CCMP四次握手",
+                ).forEachIndexed { index, (protocol, summary) ->
+                    val checked = sheet.speedTestProtocol == protocol
+                    BasicComponent(
+                        title = protocol.name,
+                        summary = summary,
+                        onClick = { actions.selectSpeedTest(protocol) },
+                        endActions = {
+                            Checkbox(
+                                state = if (checked) ToggleableState.On else ToggleableState.Off,
+                                onClick = { actions.selectSpeedTest(protocol) },
+                            )
+                        },
+                    )
+                    if (index < 1) {
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1193,7 +1418,7 @@ private fun LazyListScope.itemsDetail(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (task.active || task.state == HashcatTaskState.PAUSED) {
+            if (task.active || task.state == HashcatTaskState.PAUSED || task.state == HashcatTaskState.FAILED) {
                 TextButton(
                     text = "重选字典",
                     onClick = { actions.reselectDictionaries(task.id) },
@@ -1249,6 +1474,7 @@ private fun FindingRow(key: String, position: Long, password: String) {
 @Composable
 private fun DetailRows(task: HashcatTaskSnapshot) {
     val rows = buildList {
+        add("计算模式" to if (task.mode == HashcatMode.GPU) "GPU" else "CPU")
         if (task.total > 0) {
             add("进度" to "${task.completed}/${task.total}${if (task.progressUnit == "BYTES") "B" else ""}")
         }

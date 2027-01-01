@@ -7,6 +7,8 @@ import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatNetwork
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskSnapshot
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatTaskState
 import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatMemorySnapshot
+import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatMode
+import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol
 import io.github.bszapp.wifitoolbox.contract.hashcat.HASHCAT_MIB
 import io.github.bszapp.wifitoolbox.service.IHashcatCallback
 import java.io.File
@@ -37,7 +39,7 @@ internal class HashcatManager(
     private val workers = Executors.newCachedThreadPool { Thread(it, "hashcat-task").apply { isDaemon = true } }
     private val callbacks = Executors.newSingleThreadScheduledExecutor { Thread(it, "hashcat-callback").apply { isDaemon = true } }
     @Volatile private var callback: IHashcatCallback? = null
-    private val kernelCompiler = HashcatKernelCompiler(
+    private val gpuKernelCompiler = HashcatKernelCompiler(
         onChanged = { callbacks.execute { runCatching { callback?.onHashcatKernelChanged() } } },
         onError = onError,
     )
@@ -69,9 +71,13 @@ internal class HashcatManager(
     }
 
     fun activeCount(): Int = synchronized(lock) { records.values.count { it.snapshot.active } }
-    fun kernelStatus(hash: String) = kernelCompiler.snapshot(hash)
+    fun kernelStatus(hash: String) = gpuKernelCompiler.snapshot(hash)
     fun compileKernels(hash: String, program: ParcelFileDescriptor) {
-        synchronized(lock) { check(!exiting) { "服务正在退出" }; kernelCompiler.start(hash, program) }
+        synchronized(lock) { check(!exiting) { "服务正在退出" }; gpuKernelCompiler.start(hash, program) }
+    }
+    fun clearKernels() {
+        synchronized(lock) { check(!exiting) { "服务正在退出" } }
+        gpuKernelCompiler.clear()
     }
     fun ids(offset: Int): Array<String> = synchronized(lock) {
         require(offset >= 0)
@@ -94,16 +100,24 @@ internal class HashcatManager(
     }
     fun unregister(cb: IHashcatCallback) { if (callback?.asBinder() == cb.asBinder()) callback = null }
 
-    fun start(id: String, input: ParcelFileDescriptor, resume: Boolean, initialRevision: Long = 0, createdAt: Long = System.currentTimeMillis()) {
+    fun start(
+        id: String,
+        input: ParcelFileDescriptor,
+        resume: Boolean,
+        initialRevision: Long = 0,
+        createdAt: Long = System.currentTimeMillis(),
+        mode: HashcatMode? = null,
+    ) {
         require(UUID.fromString(id).toString() == id) { "Hashcat 任务 ID 无效" }
         synchronized(lock) { check(!exiting && id !in deletingIds) { "服务正在退出或任务正在删除" } }
         val existing = synchronized(lock) { records[id] }
         check(existing == null || (resume && !existing.discarding && existing.snapshot.state == HashcatTaskState.PAUSED && existing.completion.isDone && existing.backedUp)) { "Hashcat 任务尚未完成暂停" }
         val directory = File(HashcatController.runtimeBaseDirectory(), "hashcat-$id")
-        val record = Record((existing?.snapshot ?: HashcatTaskSnapshot(id, createdAt)).copy(
+        val record = Record((existing?.snapshot ?: HashcatTaskSnapshot(id, createdAt, mode = mode ?: HashcatMode.GPU)).copy(
             state = HashcatTaskState.RUNNING, step = "接收运行文件", error = null,
             revision = maxOf(existing?.snapshot?.revision ?: 0, initialRevision) + 1,
             memoryLimitMiB = null,
+            mode = mode ?: existing?.snapshot?.mode ?: HashcatMode.GPU,
         ), directory)
         val ownedInput = ParcelFileDescriptor.dup(input.fileDescriptor)
         try { synchronized(lock) {
@@ -111,13 +125,13 @@ internal class HashcatManager(
             records[id] = record
         } } catch (error: Throwable) { ownedInput.close(); throw error }
         notify(record, true)
-        workers.execute { execute(record, resume, ownedInput) }
+        workers.execute { execute(record, resume, ownedInput, mode) }
     }
 
     /** App 提供程序，服务端生成速度测试素材并按普通任务启动。 */
-    fun startSpeedTest(program: ParcelFileDescriptor): String {
+    fun startSpeedTest(program: ParcelFileDescriptor, mode: HashcatMode, protocol: HashcatSpeedTestProtocol): String {
         synchronized(lock) { check(!exiting) { "服务正在退出" } }
-        val fixture = HashcatSpeedTest.generate()
+        val fixture = HashcatSpeedTest.generate(protocol)
         val staging = File(HashcatController.runtimeBaseDirectory(), "speedtest-${fixture.id}")
         var packingStarted = false
         fun cleanupStaging() {
@@ -133,7 +147,7 @@ internal class HashcatManager(
             File(staging, "dictionary.txt").writeText(fixture.dictionary)
             File(staging, "snapshot.json").writeText(
                 HashcatTaskSnapshot(fixture.id, fixture.createdAt, revision = 1,
-                    dictionaryNames = listOf("SpeedTest")).toJson().toString())
+                    dictionaryNames = listOf("SpeedTest"), mode = mode).toJson().toString())
             val inputs = HashcatFiles.pipe { out ->
                 try {
                     HashcatFiles.pack(out, mapOf(
@@ -205,7 +219,7 @@ internal class HashcatManager(
         val all = synchronized(lock) { exiting = true; records.values.toList() }
         all.forEach(::requestPause)
         return try {
-            kernelCompiler.awaitCompletion()
+            gpuKernelCompiler.awaitCompletion()
             all.map { pause(it.snapshot.id) }.all { it }.also { if (!it) synchronized(lock) { exiting = false } }
         } catch (error: Throwable) {
             synchronized(lock) { exiting = false }
@@ -224,8 +238,9 @@ internal class HashcatManager(
         notify(record, true)
     }
 
-    private fun execute(record: Record, resume: Boolean, input: ParcelFileDescriptor) {
+    private fun execute(record: Record, resume: Boolean, input: ParcelFileDescriptor, launchMode: HashcatMode?) {
         val dir = record.directory
+        var notifyKernelMissing = false
         try {
             val incoming = dir
             input.use { fd ->
@@ -235,21 +250,27 @@ internal class HashcatManager(
             }
             val saved = HashcatTaskSnapshot.fromJson(JSONObject(File(incoming, "snapshot.json").readText()))
             require(saved.id == record.snapshot.id)
+            require(launchMode == null || saved.mode == launchMode) { "任务计算模式不一致" }
             change(record) { copy(createdAt = saved.createdAt, dictionaryNames = saved.dictionaryNames, findings = saved.findings,
                 networks = HashcatNetwork.fromHandshake(File(incoming, "handshake.hc22000").readText()),
                 computeDurationMillis = saved.computeDurationMillis, averageSpeed = saved.averageSpeed,
-                revision = maxOf(revision, saved.revision)) }
+                revision = maxOf(revision, saved.revision), mode = saved.mode) }
+            val executable = File(incoming, "libhashcat.so")
             val previousDuration = saved.computeDurationMillis
-            val measured = HashcatMemoryReader.read(emptyList())
-            check(measured.error == null) { measured.error ?: "无法读取设备剩余内存" }
-            val maximumMemoryMiB = (measured.availableBytes / HASHCAT_MIB).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            check(maximumMemoryMiB > 0) { "设备剩余内存不足1MiB" }
+            val maximumMemoryMiB = if (saved.mode == HashcatMode.GPU) {
+                val measured = HashcatMemoryReader.read(emptyList())
+                check(measured.error == null) { measured.error ?: "无法读取设备剩余内存" }
+                (measured.availableBytes / HASHCAT_MIB).coerceAtMost(Int.MAX_VALUE.toLong()).toInt().also {
+                    check(it > 0) { "设备剩余内存不足1MiB" }
+                }
+            } else null
             change(record) { copy(memoryLimitMiB = maximumMemoryMiB) }
             val result = record.controller.run(HashcatRequest(
-                executable = File(incoming, "libhashcat.so"), handshakeFile = File(incoming, "handshake.hc22000"),
+                executable = executable, handshakeFile = File(incoming, "handshake.hc22000"),
                 dictionaryFile = File(incoming, "dictionary.txt"), runtimeDirectory = dir,
                 restore = resume && File(dir, "session.restore").isFile,
                 deviceMemoryLimitMiB = maximumMemoryMiB,
+                mode = saved.mode,
             )) { event ->
                 when (event) {
                     is HashcatEvent.Output -> File(dir, "run.log").appendText(event.text)
@@ -268,7 +289,7 @@ internal class HashcatManager(
                         HashcatPhase.LOADING_DEVICES -> "识别计算设备"
                         HashcatPhase.LOADING_BRIDGES -> "加载计算桥接"
                         HashcatPhase.READING_HANDSHAKES -> "读取握手记录"
-                        HashcatPhase.BUILDING_KERNELS -> "编译计算内核"
+                        HashcatPhase.BUILDING_KERNELS -> "初始化设备内核"
                         HashcatPhase.BUILDING_DICTIONARY_INDEX -> "建立字典索引"
                         HashcatPhase.DICTIONARY_INDEX_READY -> "字典索引完成"
                         HashcatPhase.SELF_TEST -> "计算设备自检"
@@ -291,10 +312,13 @@ internal class HashcatManager(
                                 (previousDuration + event.snapshot.runningMillis)).toLong() else 0,
                     ) }
                     is HashcatEvent.ParseError -> File(dir, "run.log").appendText("\n解析错误：${event.message}\n")
-                    is HashcatEvent.KernelPlan, is HashcatEvent.KernelDetail, is HashcatEvent.KernelStep, HashcatEvent.KernelReady -> Unit
+                    is HashcatEvent.KernelPlan, is HashcatEvent.KernelDetail, is HashcatEvent.KernelStep, HashcatEvent.KernelReady, is HashcatEvent.KernelMissing -> Unit
                 }
             }
+            val kernelMissing = result.kernelMissing && saved.mode == HashcatMode.GPU
+            if (kernelMissing) notifyKernelMissing = true
             val state = when {
+                kernelMissing -> HashcatTaskState.PAUSED
                 result.exitCode == 10 && snapshot(record.snapshot.id).state == HashcatTaskState.PAUSING -> HashcatTaskState.PAUSED
                 result.passwords.isNotEmpty() -> HashcatTaskState.SUCCEEDED
                 result.exitCode == 1 -> HashcatTaskState.EXHAUSTED
@@ -304,17 +328,23 @@ internal class HashcatManager(
             record.endState = state
             change(record) { copy(
                 state = if (state == HashcatTaskState.PAUSED) HashcatTaskState.PAUSING else state,
-                step = when (state) {
-                    HashcatTaskState.SUCCEEDED -> "已成功发现密码"
-                    HashcatTaskState.EXHAUSTED -> "给定字典未发现密码"
-                    HashcatTaskState.PAUSED -> "已暂停"
+                step = when {
+                    kernelMissing -> "等待编译内核"
+                    state == HashcatTaskState.SUCCEEDED -> "已成功发现密码"
+                    state == HashcatTaskState.EXHAUSTED -> "给定字典未发现密码"
+                    state == HashcatTaskState.PAUSED -> "已暂停"
                     else -> "运行失败（退出码 ${result.exitCode}）"
                 },
                 findings = if (result.passwords.isEmpty() && state == HashcatTaskState.PAUSED) findings else result.passwords.distinct().map {
                     HashcatFinding(it, requireNotNull(result.dictionaryPositions[it]) { "发现的密码未能定位到字典位置" })
                 },
-                error = if (state == HashcatTaskState.FAILED) File(dir, "run.log").takeIf { it.isFile }?.let { tail(it) } else null,
+                error = when {
+                    kernelMissing -> KERNEL_MISSING_REASON
+                    state == HashcatTaskState.FAILED -> File(dir, "run.log").takeIf { it.isFile }?.let { tail(it) }
+                    else -> null
+                },
             ) }
+            if (kernelMissing) gpuKernelCompiler.invalidate()
             if (state == HashcatTaskState.FAILED && !record.discarding) onError("WPA Hashcat 运行", IllegalStateException(record.snapshot.error ?: record.snapshot.step))
         } catch (error: Throwable) {
             record.endState = HashcatTaskState.FAILED
@@ -324,7 +354,14 @@ internal class HashcatManager(
             runCatching { input.close() }
             try { if (!record.discarding) backup(record) }
             catch (error: Throwable) { if (!record.discarding) onError("保存 Hashcat 任务", error) }
-            finally { record.completion.complete(Unit); notify(record, true) }
+            finally {
+                record.completion.complete(Unit)
+                notify(record, true)
+                if (notifyKernelMissing && !record.discarding) {
+                    val taskId = record.snapshot.id
+                    callbacks.execute { runCatching { callback?.onHashcatKernelMissing(taskId, KERNEL_MISSING_REASON) } }
+                }
+            }
         }
     }
 
@@ -348,7 +385,7 @@ internal class HashcatManager(
         }
         change(record) { copy(state = saved.state) }
         change(record) { copy(stepCompleted = 0, stepTotal = 0, stepUnit = "", step = when (state) {
-            HashcatTaskState.PAUSED -> "已暂停"
+            HashcatTaskState.PAUSED -> if (error == KERNEL_MISSING_REASON) "等待编译内核" else "已暂停"
             HashcatTaskState.SUCCEEDED -> "已成功发现密码"
             HashcatTaskState.EXHAUSTED -> "给定字典未发现密码"
             else -> "运行失败"
@@ -384,5 +421,9 @@ internal class HashcatManager(
     private fun tail(file: File): String = java.io.RandomAccessFile(file, "r").use {
         it.seek((it.length() - 8192).coerceAtLeast(0))
         ByteArray((it.length() - it.filePointer).toInt()).also(it::readFully).toString(Charsets.UTF_8)
+    }
+
+    companion object {
+        const val KERNEL_MISSING_REASON = "请先编译内核再执行任务"
     }
 }

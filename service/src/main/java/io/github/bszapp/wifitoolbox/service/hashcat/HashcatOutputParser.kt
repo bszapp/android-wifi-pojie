@@ -84,6 +84,10 @@ class HashcatOutputParser(
             onEvent(HashcatEvent.KernelReady)
             return
         }
+        kernelMissing.find(line)?.let { match ->
+            onEvent(HashcatEvent.KernelMissing(match.groupValues[1].trim()))
+            return
+        }
         // The upstream may concatenate a final non-newline diagnostic and the JSON record.
         val start = line.indexOf('{')
         if (start < 0) return
@@ -144,6 +148,7 @@ class HashcatOutputParser(
         val kernelPlan = Regex("Hashcat kernel plan: ([0-9]+)\\|([A-Z]+)\\|([^|\\r\\n]+)")
         val kernelDetail = Regex("Hashcat kernel detail: ([0-9]+)\\|([A-Z]+)\\|([^|\\r\\n]+)\\|([^\\r\\n]+)")
         val kernelStep = Regex("Hashcat kernel step: ([0-9]+)\\|([A-Z]+)\\|([^|\\r\\n]+)\\|(START|DONE)(?:\\|([^\\r\\n]+))?")
+        val kernelMissing = Regex("Hashcat kernel missing: ([^\\r\\n]+)")
         val indexPercent = Regex("\\(([0-9.]+)%\\)")
         val phasePattern = Regex(
             "Initializing backend runtimes\\. Please be patient\\.\\.\\.|" +

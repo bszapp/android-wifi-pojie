@@ -5,6 +5,11 @@ import org.json.JSONObject
 
 enum class HashcatKernelState { NOT_COMPILED, COMPILING, READY, FAILED }
 
+data class HashcatKernelMissingEvent(
+    val taskId: String,
+    val reason: String,
+)
+
 data class HashcatKernelStep(
     val id: String,
     val label: String,

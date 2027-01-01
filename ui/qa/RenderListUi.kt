@@ -20,6 +20,7 @@ import io.github.bszapp.wifitoolbox.ui.widget.wifilist.MonitorModeSheetPreview
 import io.github.bszapp.wifitoolbox.ui.world.modules.securityAudit.PskSecurityAuditHistoryContent
 import io.github.bszapp.wifitoolbox.ui.world.modules.securityAudit.PskSecurityAuditTaskSheet
 import io.github.bszapp.wifitoolbox.ui.world.modules.securityAudit.WpsSecurityAuditTaskSheet
+import io.github.bszapp.wifitoolbox.ui.hashcat.HashcatPrecompileState
 import io.github.bszapp.wifitoolbox.ui.hashcat.HashcatScreenActions
 import io.github.bszapp.wifitoolbox.ui.hashcat.HashcatScreenContent
 import io.github.bszapp.wifitoolbox.ui.hashcat.HashcatSheetPage
@@ -197,10 +198,18 @@ private fun qaSceneContent(name: String) {
         "page-hashcat" -> QaHashcatScreen(page = null)
         "page-hashcat-empty" -> QaHashcatScreen(page = null, empty = true)
         "sheet-hashcat-preparation-compiling" -> PreviewSheetHost {
-            QaHashcatScreen(page = HashcatSheetPage.PREPARATION, kernels = qaHashcatKernelsCompiling())
+            QaHashcatScreen(
+                page = null,
+                precompile = HashcatPrecompileState(show = true, triggerReason = "请先编译内核再执行任务"),
+                kernels = qaHashcatKernelsCompiling(),
+            )
         }
         "sheet-hashcat-preparation-failed" -> PreviewSheetHost {
-            QaHashcatScreen(page = HashcatSheetPage.PREPARATION, kernels = qaHashcatKernelsFailed())
+            QaHashcatScreen(
+                page = null,
+                precompile = HashcatPrecompileState(show = true),
+                kernels = qaHashcatKernelsFailed(),
+            )
         }
         "sheet-hashcat-input" -> PreviewSheetHost {
             QaHashcatScreen(
@@ -257,6 +266,7 @@ private fun QaHashcatScreen(
     empty: Boolean = false,
     tasks: List<HashcatTaskSnapshot>? = null,
     kernels: HashcatKernelSnapshot? = null,
+    precompile: HashcatPrecompileState = HashcatPrecompileState(),
     input: String = "",
     selectedDictionaryIds: Set<String> = emptySet(),
     taskId: String? = null,
@@ -267,6 +277,7 @@ private fun QaHashcatScreen(
         connected = true,
         sheet = qaHashcatSheet(page ?: HashcatSheetPage.INPUT, input, selectedDictionaryIds, taskId, busy)
             .copy(show = page != null),
+        precompile = precompile,
         dictionaries = qaHashcatDictionaries(),
         kernels = kernels,
         snackbarHostState = remember { SnackbarHostState() },
@@ -278,17 +289,24 @@ private object QaHashcatScreenActions : HashcatScreenActions {
     override fun open() = Unit
     override fun dismiss() = Unit
     override fun input(value: String) = Unit
+    override fun setMode(mode: io.github.bszapp.wifitoolbox.contract.hashcat.HashcatMode) = Unit
     override fun next() = Unit
     override fun previous() = Unit
     override fun select(id: String) = Unit
     override fun run() = Unit
-    override fun compileKernels() = Unit
     override fun inspect(id: String) = Unit
+    override fun retryTask(id: String) = Unit
     override fun reselectDictionaries(id: String) = Unit
     override fun deleteTask(id: String) = Unit
     override fun toggleTask(id: String) = Unit
     override fun pickFile() = Unit
+    override fun openSpeedTest() = Unit
+    override fun selectSpeedTest(protocol: io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol) = Unit
     override fun speedTest() = Unit
+    override fun openPrecompile() = Unit
+    override fun dismissPrecompile() = Unit
+    override fun compileKernels() = Unit
+    override fun clearKernels() = Unit
 }
 
 fun main(args: Array<String>) = renderQa(args, qaScenes) { name -> qaSceneContent(name) }

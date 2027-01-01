@@ -1634,6 +1634,19 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
 
   if (backend_session_begin (hashcat_ctx) == -1)
   {
+    #if defined (WLANTOOL_ANDROID_HASHCAT)
+    if (getenv ("HASHCAT_CHECK_KERNELS") != NULL)
+    {
+      event_log_info (hashcat_ctx, "Hashcat kernel check: MISSING");
+
+      backend_session_destroy (hashcat_ctx);
+
+      outer_loop_destroy (hashcat_ctx);
+
+      return 0;
+    }
+    #endif
+
     if (user_options->benchmark == true)
     {
       if (user_options->hash_mode_chgd == false)
@@ -1660,6 +1673,17 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
   EVENT (EVENT_BACKEND_SESSION_POST);
 
   #if defined (WLANTOOL_ANDROID_HASHCAT)
+  if (getenv ("HASHCAT_CHECK_KERNELS") != NULL)
+  {
+    event_log_info (hashcat_ctx, "Hashcat kernel check: OK");
+
+    backend_session_destroy (hashcat_ctx);
+
+    outer_loop_destroy (hashcat_ctx);
+
+    return 0;
+  }
+
   if (getenv ("HASHCAT_PRECOMPILE") != NULL) event_log_info (hashcat_ctx, "Hashcat kernel step: 0|SELFTEST|GPU self-test|START");
   #endif
 
@@ -2820,6 +2844,10 @@ int hashcat_session_execute (hashcat_ctx_t *hashcat_ctx)
   }
 
   EVENT (EVENT_OUTERLOOP_FINISHED);
+
+  #if defined (WLANTOOL_ANDROID_HASHCAT)
+  if (getenv ("HASHCAT_CHECK_KERNELS") != NULL) return 0;
+  #endif
 
   // if exhausted or cracked, unlink the restore file
 

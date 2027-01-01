@@ -495,13 +495,14 @@ open class MainService(
         }
 
     override fun startHashcat(request: io.github.bszapp.wifitoolbox.contract.hashcat.HashcatLaunch, inputs: ParcelFileDescriptor) = communication.callFromApp {
-        inputs.use { hashcatManager.start(request.id, it, false, request.revision, request.createdAt) }
+        inputs.use { hashcatManager.start(request.id, it, false, request.revision, request.createdAt, request.mode) }
     }
-    override fun startHashcatSpeedTest(program: ParcelFileDescriptor): String = communication.callFromApp {
-        program.use { hashcatManager.startSpeedTest(it) }
+    override fun startHashcatSpeedTest(program: ParcelFileDescriptor, mode: String, protocol: String): String = communication.callFromApp {
+        program.use { hashcatManager.startSpeedTest(it, io.github.bszapp.wifitoolbox.contract.hashcat.HashcatMode.valueOf(mode),
+            io.github.bszapp.wifitoolbox.contract.hashcat.HashcatSpeedTestProtocol.valueOf(protocol)) }
     }
     override fun resumeHashcat(request: io.github.bszapp.wifitoolbox.contract.hashcat.HashcatLaunch, inputs: ParcelFileDescriptor) = communication.callFromApp {
-        inputs.use { hashcatManager.start(request.id, it, true, request.revision, request.createdAt) }
+        inputs.use { hashcatManager.start(request.id, it, true, request.revision, request.createdAt, request.mode) }
     }
     override fun pauseHashcat(taskId: String): Boolean = communication.callFromApp { hashcatManager.pause(taskId) }
     override fun deleteHashcat(taskId: String): Long = communication.callFromApp { hashcatManager.delete(taskId) }
@@ -515,6 +516,7 @@ open class MainService(
     override fun compileHashcatKernels(programHash: String, program: ParcelFileDescriptor) = communication.callFromApp {
         program.use { hashcatManager.compileKernels(programHash, it) }
     }
+    override fun clearHashcatKernels() = communication.callFromApp { hashcatManager.clearKernels() }
     override fun getHashcatTask(taskId: String): ParcelFileDescriptor = communication.callFromApp {
         val snapshot = hashcatManager.snapshot(taskId)
         io.github.bszapp.wifitoolbox.contract.hashcat.HashcatFiles.pipe { out ->

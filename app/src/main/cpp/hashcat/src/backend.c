@@ -12711,7 +12711,13 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
 
       // workaround opencl issue with Apple Silicon
 
-      if (strncmp (device_param->device_name, "Apple M", 7) == 0)
+      #if defined (WLANTOOL_ANDROID_HASHCAT)
+      const bool use_build_program = true;
+      #else
+      const bool use_build_program = (strncmp (device_param->device_name, "Apple M", 7) == 0);
+      #endif
+
+      if (use_build_program)
       {
         if (hc_clCreateProgramWithSource (hashcat_ctx, device_param->opencl_context, 1, (const char **) kernel_sources, NULL, &device_param->opencl_program[program]) == -1) return false;
 
@@ -12746,7 +12752,7 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
 
         int rc_clGetProgramBuildInfo;
 
-        if (strncmp (device_param->device_name, "Apple M", 7) == 0)
+        if (use_build_program)
         {
           rc_clGetProgramBuildInfo = hc_clGetProgramBuildInfo (hashcat_ctx, device_param->opencl_program[program], device_param->opencl_device, CL_PROGRAM_BUILD_LOG, build_log_size, build_log, NULL);
         }
@@ -12780,7 +12786,7 @@ static bool load_kernel_program (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *
 
       // workaround opencl issue with Apple Silicon
 
-      if (strncmp (device_param->device_name, "Apple M", 7) != 0)
+      if (use_build_program == false)
       {
         cl_program t2[1];
 
@@ -13028,6 +13034,28 @@ static bool android_final_kernel_filename (hashcat_ctx_t *hashcat_ctx, const cha
   return true;
 }
 
+static void android_resolve_cached_kernel (hashcat_ctx_t *hashcat_ctx, const hc_device_param_t *device_param, const char *cached_file, const bool cache_disable, const hc_dev_program_t program, char *resolved_file)
+{
+  snprintf (resolved_file, 256, "%s", cached_file);
+
+  if ((device_param->is_opencl == false) || (hashcat_ctx->hashconfig->kern_type != 22000) || (cache_disable == true)) return;
+
+  char final_file[256] = { 0 };
+
+  if (android_final_kernel_filename (hashcat_ctx, cached_file, program, final_file) == false) return;
+
+  if (program == HC_DEV_PROGRAM_MAIN)
+  {
+    char full_file[256] = { 0 };
+
+    snprintf (full_file, sizeof (full_file), "%s.android-final-1f", cached_file);
+
+    if (kernel_is_cached (full_file, false) == true) snprintf (final_file, sizeof (final_file), "%s", full_file);
+  }
+
+  if (kernel_is_cached (final_file, false) == true) snprintf (resolved_file, 256, "%s", final_file);
+}
+
 static void android_finalize_kernel_cache (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const hc_dev_program_t program, const char *cached_file, const char *step_name)
 {
   char final_file[256] = { 0 };
@@ -13185,26 +13213,13 @@ static bool load_kernel_build (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *de
 
   hc_timer_set (&android_load_timer);
 
-  char final_file[256] = { 0 };
+  char resolved_file[256] = { 0 };
 
   if (getenv ("HASHCAT_PRECOMPILE") != NULL) event_log_info (hashcat_ctx, "Hashcat kernel step: %u|PROGRAM|%s|START", device_param->device_id + 1, kernel_name);
 
-  if ((device_param->is_opencl == true) && (hashcat_ctx->hashconfig->kern_type == 22000) && (cache_disable == false))
-  {
-    if (android_final_kernel_filename (hashcat_ctx, cached_file, program, final_file) == true)
-    {
-      if (program == HC_DEV_PROGRAM_MAIN)
-      {
-        char full_file[256] = { 0 };
+  android_resolve_cached_kernel (hashcat_ctx, device_param, cached_file, cache_disable, program, resolved_file);
 
-        snprintf (full_file, sizeof (full_file), "%s.android-final-1f", cached_file);
-
-        if (kernel_is_cached (full_file, false) == true) snprintf (final_file, sizeof (final_file), "%s", full_file);
-      }
-
-      if (kernel_is_cached (final_file, false) == true) cached_file = final_file;
-    }
-  }
+  if (strcmp (resolved_file, cached_file) != 0) cached_file = resolved_file;
   #endif
 
   const bool rc = load_kernel_program (hashcat_ctx, device_param, kernel_name, source_file, cached_file, build_options_buf, cache_disable, program, kernel_lengths, kernel_sources);
@@ -13224,6 +13239,24 @@ static bool load_kernel_build (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *de
 
 static bool load_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const char *kernel_name, char *source_file, char *cached_file, const char *build_options_buf, const bool cache_disable, const hc_dev_program_t program)
 {
+  #if defined (WLANTOOL_ANDROID_HASHCAT)
+  if (getenv ("HASHCAT_PRECOMPILE") == NULL)
+  {
+    char resolved_file[256] = { 0 };
+
+    android_resolve_cached_kernel (hashcat_ctx, device_param, cached_file, cache_disable, program, resolved_file);
+
+    if (kernel_is_cached (resolved_file, cache_disable) == false)
+    {
+      event_log_info (hashcat_ctx, "Hashcat kernel missing: %s", kernel_name);
+
+      return false;
+    }
+
+    return load_kernel_build (hashcat_ctx, device_param, kernel_name, source_file, cached_file, build_options_buf, cache_disable, program);
+  }
+  #endif
+
   // A cache hit writes nothing, so those devices cannot collide with each other and are not made to
   // queue behind one another.
 
@@ -16148,7 +16181,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     if (rc == -1) return -1;
 
     #if defined (WLANTOOL_ANDROID_HASHCAT)
-    if ((kern_type == 22000) && (device_param->is_opencl == true))
+    if ((getenv ("HASHCAT_PRECOMPILE") != NULL) && (kern_type == 22000) && (device_param->is_opencl == true))
     {
       char cached_file[256] = { 0 };
 

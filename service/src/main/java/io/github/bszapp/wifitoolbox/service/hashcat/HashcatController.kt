@@ -8,6 +8,7 @@ import java.io.IOException
 import java.util.UUID
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
 
 /** 服务持有的原生进程控制器。运行同步阻塞，调用者使用自己的任务线程管理生命周期。 */
 class HashcatController : AutoCloseable {
@@ -51,15 +52,19 @@ class HashcatController : AutoCloseable {
             val output = File(runtime, "result.txt")
             val restoreFile = File(runtime, "session.restore")
             if (request.restore) relocateRestore(restoreFile, runtime)
-            // Only rebuildable compute kernels are shared. Task inputs/results remain in the UUID directory.
-            val cache = kernelCacheDirectory()
-            check(cache.isDirectory || cache.mkdirs()) { "无法创建 Hashcat 内核缓存：$cache" }
-            val command = mutableListOf(
+            val gpuMode = request.mode == io.github.bszapp.wifitoolbox.contract.hashcat.HashcatMode.GPU
+            // Only GPU rebuildable compute kernels are shared. Task inputs/results remain in the UUID directory.
+            val cache = if (gpuMode) File(kernelCacheDirectory(), request.mode.name.lowercase()) else null
+            if (cache != null) check(cache.isDirectory || cache.mkdirs()) { "无法创建 Hashcat 内核缓存：$cache" }
+            val command = if (gpuMode) mutableListOf(
                 executable.path, "-m", "22000", "-a", "0", "-D", "2",
                 "--status", "--status-json", "--status-timer=1",
-                "--cache-path=${cache.path}",
+                "--cache-path=${cache!!.path}",
                 "--potfile-disable", "--session=$session",
                 "--outfile=${output.path}", "--outfile-format=3",
+            ) else mutableListOf(
+                executable.path, "--wpapsk", "--status", "--status-json", "--status-timer=1",
+                "--potfile-disable", "--session=$session", "--outfile=${output.path}",
             )
             if (request.runtimeDirectory == null) command.add("--restore-disable") else {
                 command.add("--restore-file-path=${restoreFile.path}")
@@ -73,7 +78,9 @@ class HashcatController : AutoCloseable {
                 Log.i(TAG, message)
                 onEvent(HashcatEvent.Output("$message\n"))
             }
+            var kernelMissing = false
             val parser = HashcatOutputParser(onEvent = { event ->
+                if (event is HashcatEvent.KernelMissing) kernelMissing = true
                 if ((event is HashcatEvent.Phase && event.phase == HashcatPhase.RUNNING) ||
                     (event is HashcatEvent.Status && event.snapshot.status == HashcatStatus.RUNNING)) {
                     synchronized(lock) {
@@ -95,17 +102,19 @@ class HashcatController : AutoCloseable {
             val process = synchronized(lock) {
                 if (run.stopRequested) return HashcatResult(-1, emptyList(), null, true)
                 if (request.runtimeDirectory != null && checkpointRequested) return HashcatResult(10, emptyList(), null, false)
-                Log.i(TAG, "启动 Hashcat：session=$session runtime=$runtime uid=${AndroidProcess.myUid()} GPU-only=true deviceMemoryLimitMiB=${request.deviceMemoryLimitMiB} driver=$driver")
+                Log.i(TAG, "启动 Hashcat：session=$session runtime=$runtime uid=${AndroidProcess.myUid()} mode=${request.mode} deviceMemoryLimitMiB=${request.deviceMemoryLimitMiB} driver=$driver")
                 ProcessBuilder(command).directory(runtime).redirectErrorStream(true).apply {
                     environment()["HASHCAT_HOME"] = runtime.path
-                    environment()["HASHCAT_RESOURCE_HOME"] = cache.path
                     environment()["HASHCAT_STATUS_INTERVAL_MS"] = "100"
-                    environment()["HASHCAT_FAST_CHECKPOINT"] = "1"
-                    if (request.precompile) environment()["HASHCAT_PRECOMPILE"] = "1"
-                    request.deviceMemoryLimitMiB?.let {
-                        environment()["HASHCAT_DEVICE_MEM_LIMIT"] = it.toString()
-                    }
-                    driver?.let { environment()["HASHCAT_OPENCL_LIBRARY"] = it.path }
+                    if (gpuMode) {
+                        environment()["HASHCAT_RESOURCE_HOME"] = cache!!.path
+                        environment()["HASHCAT_FAST_CHECKPOINT"] = "1"
+                        if (request.precompile) environment()["HASHCAT_PRECOMPILE"] = "1"
+                        request.deviceMemoryLimitMiB?.let {
+                            environment()["HASHCAT_DEVICE_MEM_LIMIT"] = it.toString()
+                        }
+                        driver?.let { environment()["HASHCAT_OPENCL_LIBRARY"] = it.path }
+                    } else environment()["HASHCAT_WPAPSK"] = "1"
                 }.start().also { run.process = it }
             }
             try {
@@ -144,8 +153,8 @@ class HashcatController : AutoCloseable {
             }
             val stopped = synchronized(lock) { run.stopRequested }
             val exitCode = if (nativeExitCode != 0 && nativeExitCode != 1 && synchronized(lock) { run.preparationCheckpoint }) 10 else nativeExitCode
-            Log.i(TAG, "Hashcat 已退出：session=$session exitCode=$exitCode nativeExitCode=$nativeExitCode recovered=${passwords.size} stopRequested=$stopped")
-            return HashcatResult(exitCode, passwords, parser.lastStatus, stopped, firstLines)
+            Log.i(TAG, "Hashcat 已退出：session=$session exitCode=$exitCode nativeExitCode=$nativeExitCode recovered=${passwords.size} stopRequested=$stopped kernelMissing=$kernelMissing")
+            return HashcatResult(exitCode, passwords, parser.lastStatus, stopped, firstLines, kernelMissing)
         } finally {
             try {
                 val process = synchronized(lock) { run.process }
@@ -180,6 +189,45 @@ class HashcatController : AutoCloseable {
         }
     }
 
+    /** 向原生库询问 GPU 内核缓存是否已编译；只检查，不触发编译。 */
+    @WorkerThread
+    fun checkGpuKernels(executable: File, cacheDirectory: File): Boolean {
+        val sourceExecutable = executable.canonicalFile
+        require(sourceExecutable.isFile && sourceExecutable.canRead()) { "Hashcat 库不可读：$sourceExecutable" }
+        require(cacheDirectory.isDirectory) { "Hashcat 内核缓存目录不存在" }
+        val runtime = File(runtimeBaseDirectory(), "hashcat-check-${UUID.randomUUID()}")
+        check(runtime.isDirectory || runtime.mkdir()) { "无法创建 Hashcat 检查目录：$runtime，uid=${AndroidProcess.myUid()}" }
+        try {
+            val handshake = File(runtime, "handshake.hc22000").apply { writeText(KERNEL_CHECK_HASH + "\n") }
+            val dictionary = File(runtime, "dictionary.txt").apply { writeText("hashcat!\n") }
+            val command = listOf(
+                sourceExecutable.path, "-m", "22000", "-a", "0", "-D", "2",
+                "--cache-path=${cacheDirectory.path}", "--potfile-disable", "--restore-disable",
+                handshake.path, dictionary.path,
+            )
+            val process = ProcessBuilder(command).directory(runtime).redirectErrorStream(true).apply {
+                environment()["HASHCAT_HOME"] = runtime.path
+                environment()["HASHCAT_RESOURCE_HOME"] = cacheDirectory.path
+                environment()["HASHCAT_FAST_CHECKPOINT"] = "1"
+                environment()["HASHCAT_CHECK_KERNELS"] = "1"
+            }.start()
+            var verdict: Boolean? = null
+            process.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                lines.forEach { line ->
+                    if (verdict == null) {
+                        if (line.contains("Hashcat kernel check: OK")) verdict = true
+                        else if (line.contains("Hashcat kernel check: MISSING")) verdict = false
+                    }
+                }
+            }
+            if (!process.waitFor(120, TimeUnit.SECONDS)) process.destroy()
+            Log.i(TAG, "Hashcat 内核检查：verdict=$verdict exitCode=${process.exitValue()} cache=$cacheDirectory")
+            return verdict == true && process.exitValue() == 0
+        } finally {
+            runtime.walkBottomUp().forEach { runCatching { it.delete() } }
+        }
+    }
+
     /** 单字符控制直接写入 hashcat 的 stdin，无 shell、PTY 或容器转发。 */
     fun requestStatus(): Boolean = sendKey('s')
     fun pause(): Boolean = sendKey('p')
@@ -202,6 +250,15 @@ class HashcatController : AutoCloseable {
         current?.let { run ->
             run.stopRequested = true
             run.process?.destroy()
+        }
+        Unit
+    }
+
+    /** 立即强制结束子进程（用于中止内核编译并清理半成品）。 */
+    fun stopForcibly() = synchronized(lock) {
+        current?.let { run ->
+            run.stopRequested = true
+            run.process?.destroyForcibly()
         }
         Unit
     }
@@ -285,6 +342,7 @@ class HashcatController : AutoCloseable {
 
     companion object {
         private const val TAG = "HashcatController"
+        private const val KERNEL_CHECK_HASH = "WPA*01*4d4fe7aac3a2cecab195321ceb99a7d0*fc690c158264*f4747f87f9f4*686173686361742d6573736964***"
 
         internal fun kernelCacheDirectory() = File(runtimeBaseDirectory(), "hashcat-cache-${AndroidProcess.myUid()}")
 

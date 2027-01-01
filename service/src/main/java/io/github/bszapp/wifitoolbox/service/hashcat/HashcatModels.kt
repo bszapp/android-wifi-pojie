@@ -1,5 +1,6 @@
 package io.github.bszapp.wifitoolbox.service.hashcat
 
+import io.github.bszapp.wifitoolbox.contract.hashcat.HashcatMode
 import java.io.File
 
 /** 服务调用方提供文件，控制器直接使用同一 libhashcat.so 的独立执行入口。 */
@@ -15,6 +16,7 @@ data class HashcatRequest(
     val runtimeDirectory: File? = null,
     val restore: Boolean = false,
     val precompile: Boolean = false,
+    val mode: HashcatMode = HashcatMode.GPU,
 )
 
 enum class HashcatPhase {
@@ -90,6 +92,7 @@ sealed interface HashcatEvent {
         val path: String? = null,
     ) : HashcatEvent
     data object KernelReady : HashcatEvent
+    data class KernelMissing(val name: String) : HashcatEvent
     data class StepProgress(
         val step: HashcatStep,
         val completed: Long,
@@ -116,4 +119,5 @@ data class HashcatResult(
     val lastStatus: HashcatStatusSnapshot?,
     val stopRequested: Boolean,
     val dictionaryPositions: Map<String, Long> = emptyMap(),
+    val kernelMissing: Boolean = false,
 )

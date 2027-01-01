@@ -36,9 +36,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+int wpapsk_run_main(int argc, char **argv);
+
 static int hashcat_command_main(int argc, char **argv, char **envp)
 {
     (void)envp;
+    if (getenv("HASHCAT_WPAPSK") != NULL) return wpapsk_run_main(argc, argv);
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--wpapsk") == 0) return wpapsk_run_main(argc, argv);
+    }
     const char *runtime = getenv("HASHCAT_HOME");
     char default_runtime[PATH_MAX];
     if (runtime == NULL || *runtime == '\0') {
