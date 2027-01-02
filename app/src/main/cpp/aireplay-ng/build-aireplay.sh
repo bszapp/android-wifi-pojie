@@ -23,7 +23,7 @@ PREFIX=$WORK/prefix
 OUTPUT=${AIREPLAY_OUTPUT:-$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libaireplay.so}
 
 AIRCRACK_VERSION=1.7
-AIRCRACK_SHA1=bd43a35281c9c81d958b95aa76b4404c29f904ff
+AIRCRACK_SHA256=05a704e3c8f7792a17315080a21214a4448fd2452c1b0dd5226a3a55f90b58c3
 OPENSSL_VERSION=3.5.1
 OPENSSL_SHA256=529043b15cffa5f36077a4d0af83f3de399807181d607441d734196d889b641f
 LIBNL_VERSION=3.12.0
@@ -52,7 +52,7 @@ fetch() {
 }
 
 fetch "https://codeload.github.com/aircrack-ng/aircrack-ng/tar.gz/refs/tags/$AIRCRACK_VERSION" "aircrack-ng-$AIRCRACK_VERSION.tar.gz"
-[ "$(sha1sum "aircrack-ng-$AIRCRACK_VERSION.tar.gz" | awk '{print $1}')" = "$AIRCRACK_SHA1" ] || die "aircrack-ng source checksum mismatch"
+[ "$(sha256sum "aircrack-ng-$AIRCRACK_VERSION.tar.gz" | awk '{print $1}')" = "$AIRCRACK_SHA256" ] || die "aircrack-ng source checksum mismatch"
 fetch "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" "openssl-$OPENSSL_VERSION.tar.gz"
 [ "$(sha256sum "openssl-$OPENSSL_VERSION.tar.gz" | awk '{print $1}')" = "$OPENSSL_SHA256" ] || die "OpenSSL source checksum mismatch"
 fetch "https://github.com/thom311/libnl/releases/download/libnl3_12_0/libnl-$LIBNL_VERSION.tar.gz" "libnl-$LIBNL_VERSION.tar.gz"

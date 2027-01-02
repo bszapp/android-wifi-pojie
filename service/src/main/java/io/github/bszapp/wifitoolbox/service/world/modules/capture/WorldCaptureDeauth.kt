@@ -75,26 +75,42 @@ internal class WorldCaptureDeauth(
         check(binary.isFile && binary.canExecute()) {
             "内置aireplay-ng不可用：${binary.absolutePath}，请重新安装应用"
         }
+        val name = prepareMonitorInterface(request)
+        val operation = activateOperation(request, name)
+        onChanged()
+        try {
+            launchProcess(binary, operation, name)
+        } catch (error: Throwable) {
+            recordStartFailure(operation, error)
+            throw error
+        }
+        true
+    }
+
+    private fun prepareMonitorInterface(request: CaptureDeauthRequest): String {
         val source = monitorSources().firstOrNull { it.id == request.monitorInputId }
             ?: error("所选监听输入已不可用")
         onPrepareChannel(source.id)
         val flow = flows.monitorFlow(portId, source.id)
         val input = flow.open()
-        var name: String
         try {
             val result = runBlocking {
                 input.setChannel(MonitorChannelSetting(request.frequencyMhz, 0, request.frequencyMhz, 0))
             }
             check(result.success) { result.message ?: "无法把监听网卡切换到目标频率" }
             val current = input.state.value
-            name = current.interfaceName.orEmpty()
+            val name = current.interfaceName.orEmpty()
             require(AireplayArguments.SafeInterface.matches(name)) { "无法读取所选监听网卡的合法名称" }
             check(current.channel?.primaryMhz == request.frequencyMhz) {
                 "监听网卡未切换到目标频率，当前为${current.channel?.primaryMhz ?: 0}兆赫"
             }
+            return name
         } finally {
             runCatching { input.close() }
         }
+    }
+
+    private fun activateOperation(request: CaptureDeauthRequest, interfaceName: String): Operation {
         val now = System.currentTimeMillis()
         val operation = Operation(request, now)
         synchronized(lock) {
@@ -108,7 +124,7 @@ internal class WorldCaptureDeauth(
                 bssid = request.bssid,
                 clientMac = request.clientMac,
                 frequencyMhz = request.frequencyMhz,
-                interfaceName = name,
+                interfaceName = interfaceName,
                 count = request.count,
                 reasonCode = request.reasonCode,
                 message = if (request.mode == CaptureDeauthMode.DEAUTH) "正在准备解除认证" else "正在准备注入测试",
@@ -116,39 +132,39 @@ internal class WorldCaptureDeauth(
                 updatedAt = now,
             )
         }
-        onChanged()
-        try {
-            val process = ProcessBuilder(command(binary, request, name))
-                .redirectErrorStream(true)
-                .start()
-            val stopBeforeRead = synchronized(lock) {
-                if (active === operation) operation.process = process
-                operation.stopping || operation.exited
-            }
-            if (stopBeforeRead) {
-                runCatching { process.destroyForciblyCompat() }
-            } else {
-                Thread({ readOutput(operation, process) }, "capture-deauth-output")
-                    .apply { isDaemon = true; start() }
-            }
-        } catch (error: Throwable) {
-            val known = synchronized(lock) {
-                if (active === operation) {
-                    active = null
-                    state = state.copy(
-                        running = false,
-                        message = "启动失败：${error.message ?: error.javaClass.name}",
-                        output = operation.output.toList(),
-                        updatedAt = System.currentTimeMillis(),
-                    )
-                    operation.process
-                } else null
-            }
-            known?.let { runCatching { it.destroyForciblyCompat() } }
-            onChanged()
-            throw error
+        return operation
+    }
+
+    private fun launchProcess(binary: File, operation: Operation, interfaceName: String) {
+        val process = ProcessBuilder(command(binary, operation.request, interfaceName))
+            .redirectErrorStream(true)
+            .start()
+        val stopBeforeRead = synchronized(lock) {
+            if (active === operation) operation.process = process
+            operation.stopping || operation.exited
         }
-        true
+        if (stopBeforeRead) {
+            runCatching { process.destroyForciblyCompat() }
+            return
+        }
+        Thread({ readOutput(operation, process) }, "capture-deauth-output")
+            .apply { isDaemon = true; start() }
+    }
+
+    private fun recordStartFailure(operation: Operation, error: Throwable) {
+        val known = synchronized(lock) {
+            if (active !== operation) return@synchronized null
+            active = null
+            state = state.copy(
+                running = false,
+                message = "启动失败：${error.message ?: error.javaClass.name}",
+                output = operation.output.toList(),
+                updatedAt = System.currentTimeMillis(),
+            )
+            operation.process
+        }
+        known?.let { runCatching { it.destroyForciblyCompat() } }
+        onChanged()
     }
 
     private fun readOutput(operation: Operation, process: Process) {

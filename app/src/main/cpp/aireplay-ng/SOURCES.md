@@ -7,7 +7,7 @@ as an executable file.
 
 | Component | Version | Official source archive | Checksum |
 | --- | --- | --- | --- |
-| aircrack-ng | 1.7 | https://codeload.github.com/aircrack-ng/aircrack-ng/tar.gz/refs/tags/1.7 | SHA-1 `bd43a35281c9c81d958b95aa76b4404c29f904ff` |
+| aircrack-ng | 1.7 | https://codeload.github.com/aircrack-ng/aircrack-ng/tar.gz/refs/tags/1.7 | SHA-256 `05a704e3c8f7792a17315080a21214a4448fd2452c1b0dd5226a3a55f90b58c3` |
 | OpenSSL | 3.5.1 | https://github.com/openssl/openssl/releases/download/openssl-3.5.1/openssl-3.5.1.tar.gz | SHA-256 `529043b15cffa5f36077a4d0af83f3de399807181d607441d734196d889b641f` |
 | libnl | 3.12.0 | https://github.com/thom311/libnl/releases/download/libnl3_12_0/libnl-3.12.0.tar.gz | SHA-256 `fc51ca7196f1a3f5fdf6ffd3864b50f4f9c02333be28be4eeca057e103c0dd18` |
 
