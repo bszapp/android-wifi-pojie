@@ -79,12 +79,16 @@ internal class NetworkInterfaceModeCommands(
     }
 
     private companion object {
-        const val MONITOR_EXIT_COMMAND = """if [ -w /sys/module/wlan/parameters/con_mode ] && { [ "${'$'}(cat /sys/module/wlan/parameters/con_mode)" = "4" ] || [ ! -e /sys/class/net/wlan0 ]; }; then
+        const val MONITOR_EXIT_COMMAND = """con_mode=""
+for candidate in /sys/module/qca_cld3_qca6750/parameters/con_mode /sys/module/wlan/parameters/con_mode /sys/module/*/parameters/con_mode; do
+    if [ -w "${'$'}candidate" ]; then con_mode="${'$'}candidate"; break; fi
+done
+if [ -n "${'$'}con_mode" ] && { [ "${'$'}(cat "${'$'}con_mode" 2>/dev/null)" = "4" ] || [ ! -e /sys/class/net/wlan0 ]; }; then
     stop wpa_supplicant
     stop vendor.wifi_hal_legacy
     stop wificond
-    monitor_phy=${'$'}(basename "${'$'}(readlink /sys/class/net/wlan0/phy80211)")
-    if [ ! -d "/sys/class/ieee80211/${'$'}monitor_phy" ]; then
+    monitor_phy=${'$'}(basename "${'$'}(readlink /sys/class/net/wlan0/phy80211)" 2>/dev/null)
+    if [ -z "${'$'}monitor_phy" ] || [ ! -d "/sys/class/ieee80211/${'$'}monitor_phy" ]; then
         set -- /sys/class/ieee80211/*
         if [ "${'$'}#" -eq 1 ] && [ -d "${'$'}1" ]; then monitor_phy=${'$'}(basename "${'$'}1"); fi
     fi
@@ -94,8 +98,13 @@ internal class NetworkInterfaceModeCommands(
         fi
     done
     reset_result=0
-    printf '0\n' > /sys/module/wlan/parameters/con_mode || reset_result=${'$'}?
-    if [ ! -e /sys/class/net/wlan0 ] && [ -d "/sys/class/ieee80211/${'$'}monitor_phy" ]; then
+    printf '0\n' > "${'$'}con_mode" || reset_result=${'$'}?
+    i=0
+    while [ ! -e /sys/class/net/wlan0 ] && [ ${'$'}i -lt 40 ]; do
+        sleep 0.25
+        i=${'$'}((i + 1))
+    done
+    if [ ! -e /sys/class/net/wlan0 ] && [ -n "${'$'}monitor_phy" ] && [ -d "/sys/class/ieee80211/${'$'}monitor_phy" ]; then
         echo "Driver reset result=${'$'}reset_result; rebuilding wlan0 on ${'$'}monitor_phy"
         iw phy "${'$'}monitor_phy" interface add wlan0 type managed || echo "Warning: failed to rebuild wlan0; continuing Wi-Fi recovery" >&2
     fi

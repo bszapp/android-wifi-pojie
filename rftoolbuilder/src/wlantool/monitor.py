@@ -18,7 +18,7 @@ import scan as managed
 PCAP_GLOBAL_HEADER_SIZE = 24
 PCAP_PACKET_HEADER_SIZE = 16
 MAX_CAPTURED_PACKET_SIZE = 16 * 1024 * 1024
-WIDE_CHANNEL_VERIFY_SECONDS = 0.5
+WIDE_CHANNEL_VERIFY_SECONDS = 2.0
 
 
 def diagnostic(event, **fields):
@@ -58,6 +58,24 @@ def supported_channels(interface):
         raise RuntimeError("没有可接收的信道")
     current = re.search(r"channel \d+ \((\d+(?:\.\d+)?) MHz\)", info)
     return channels, int(float(current[1])) if current else None
+
+
+def read_current_channel(interface):
+    """读取当前监听信道与频宽，设备不报告时返回 None。"""
+    try:
+        info = subprocess.check_output(["iw", "dev", interface, "info"], text=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    current = re.search(r"channel \d+ \((\d+(?:\.\d+)?) MHz\)", info)
+    if current is None:
+        return None
+    width_match = re.search(r"width: (\d+) MHz", info)
+    center_match = re.search(r"center1: (\d+) MHz", info)
+    width_mhz = int(width_match[1]) if width_match else 20
+    width = {20: 0, 40: 1, 80: 2, 160: 3, 320: 5}.get(width_mhz, 0)
+    frequency = int(float(current[1]))
+    center = int(center_match[1]) if center_match else frequency
+    return (frequency, width, center, 0)
 
 
 class EventWriter:
@@ -239,6 +257,7 @@ class MonitorController:
         self.interface = interface
         self.channels, self.frequency = supported_channels(interface)
         self.channel_by_frequency = {item["frequencyMhz"]: item["channel"] for item in self.channels}
+        self.applied_channel = read_current_channel(interface)
         self.events = events
         self.capture = CaptureSession(interface, pcap, events)
         self.running = True
@@ -252,10 +271,39 @@ class MonitorController:
             raise ValueError("监听频宽缺少中心频率")
         if width == 4 and (not center0 or not center1):
             raise ValueError("80+80MHz频宽缺少中心频率")
+        target_center0 = center0 or frequency
+        # 本机 WCN6750 驱动对同一信道的重复下发会进入 monitor vdev up 完成事件
+        # 等待并最终返回 -ETIMEDOUT，命令等价时直接沿用已应用的布局。
+        if self.applied_channel == (frequency, width, target_center0, center1):
+            self.frequency = frequency
+            diagnostic(
+                "frequencyUnchanged",
+                frequencyMhz=frequency,
+                channelWidth=width,
+                centerFreq0=target_center0,
+                centerFreq1=center1,
+            )
+            return width, target_center0, center1
         previous_size = self.capture.file_size() if width != 0 and self.capture.active() else None
-        self._set_frequency_nl80211(frequency, width, center0, center1)
+        try:
+            self._set_frequency_nl80211(frequency, width, center0, center1)
+        except Exception as error:
+            applied = read_current_channel(self.interface)
+            if applied is not None and applied[0] == frequency:
+                self.applied_channel = applied
+                self.frequency = frequency
+                diagnostic(
+                    "frequencySetReportedErrorButApplied",
+                    frequencyMhz=frequency,
+                    requestedChannelWidth=width,
+                    appliedChannelWidth=applied[1],
+                    centerFreq0=applied[2],
+                    error=str(error),
+                )
+                return applied[1], applied[2], applied[3]
+            raise
         applied_width = width
-        applied_center0 = center0 or frequency
+        applied_center0 = target_center0
         applied_center1 = center1
         if previous_size is not None and not self.capture.wait_for_growth(
                 previous_size, WIDE_CHANNEL_VERIFY_SECONDS):
@@ -271,6 +319,7 @@ class MonitorController:
             applied_width = 0
             applied_center0 = frequency
             applied_center1 = 0
+        self.applied_channel = (frequency, applied_width, applied_center0, applied_center1)
         self.frequency = frequency
         diagnostic(
             "frequencyChanged",
