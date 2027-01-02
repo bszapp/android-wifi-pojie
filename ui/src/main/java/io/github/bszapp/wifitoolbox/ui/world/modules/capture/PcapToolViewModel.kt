@@ -3,6 +3,7 @@ package io.github.bszapp.wifitoolbox.ui.world.modules.capture
 import android.app.Application
 import android.content.ContentResolver
 import android.net.Uri
+import android.net.wifi.WifiConfiguration
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.compose.runtime.getValue
@@ -10,6 +11,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.bszapp.wifitoolbox.contract.AppControllerProvider
+import io.github.bszapp.wifitoolbox.contract.startup.StartupStatus
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.*
 import java.io.File
 import kotlinx.coroutines.*
@@ -19,6 +22,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
@@ -33,6 +38,13 @@ internal data class PcapOverview(
     val packets: Long = 0,
     val records: Int = 0,
     val deferredBytes: Long = 0L,
+    val pointsVersion: Long = 0,
+    val devicesVersion: Long = 0,
+    val handshakesVersion: Long = 0,
+    val recordsVersion: Long = 0,
+    val disconnectionsVersion: Long = 0,
+    val frameBytes: Map<String, Long> = emptyMap(),
+    val skippedBytes: Long = 0L,
 )
 
 internal data class PcapFrame(val overview: PcapOverview, val busy: Boolean, val errors: List<String>)
@@ -100,13 +112,10 @@ private class PcapToolSource(app: Application) : CaptureRecordSource {
         val first = read()
         if (request.cursor != 0L || first.complete || first.channel !in decodedChannels) return first
         // 压缩正文由首次读取触发解码。等待已有工作结束，再冻结通道长度，截断的流也能返回。
-        while (true) {
-            val health = queries.health()
-            val error = health.optString("contentError")
-            check(error.isEmpty()) { error }
-            if (!health.optBoolean("contentPending")) return read()
-            delay(40)
-        }
+        val result = JSONObject(parser.queryJson("""{"op":"awaitContent"}"""))
+        val error = result.optString("contentError")
+        check(error.isEmpty()) { error }
+        return read()
     }
 
     fun close() {
@@ -132,9 +141,14 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
     private val lifetime = viewModelScope.coroutineContext.job
     private val mutableOverview = MutableStateFlow(PcapOverview())
     private val mutableBusy = MutableStateFlow(false)
-    private val updates = Channel<Unit>(Channel.CONFLATED)
+    private val updates = Channel<String>(Channel.CONFLATED)
     private val passwordLock = Mutex()
-    @Volatile private var unreadBytes = 0L
+    private val controller = AppControllerProvider.get()
+    private val mutableSavedNetworks = MutableStateFlow<List<WifiConfiguration>>(emptyList())
+    val savedNetworks = mutableSavedNetworks.asStateFlow()
+    private fun unread(bytes: Long) {
+        source.parser.queryJson(JSONObject().put("op", "inputState").put("unread", bytes).toString())
+    }
     private val mutableErrors = MutableStateFlow<List<String>>(emptyList())
     val overview = mutableOverview.asStateFlow()
     val busy = mutableBusy.asStateFlow()
@@ -142,14 +156,18 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
     private var displayedFrame: PcapFrame? = null
     var closingFrame by mutableStateOf<PcapFrame?>(null)
         private set
-    @Volatile private var appliedPasswords: Map<String, String> = emptyMap()
+    private val appliedCredentials = mutableMapOf<String, Pair<ByteArray, Pair<String, Boolean>>>()
     @Volatile private var opened = false
     private var nextSource = System.currentTimeMillis()
 
     val reader: CaptureReader = object : CaptureReader(repository, 0L, app) {
-        override val changes = overview.map { Unit }
+        override val changes = overview.map { it.session to it.recordsVersion }.distinctUntilChanged().map { Unit }
         override suspend fun state(): WorldCaptureState? = null
         override suspend fun accessPoints(session: Long) = overview.value.points
+        override suspend fun savedNetworks(): List<WifiConfiguration> = withContext(Dispatchers.IO) {
+            PcapToolSession.awaitStartup()
+            syncPasswords()
+        }
 
         override suspend fun exportRecord(record: MonitorCommunicationRecord, destination: Uri) = withContext(Dispatchers.IO) {
             // 文件详情只导出选中的记录，缺少编号时不能退化成导出整个设备。
@@ -164,46 +182,31 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
-            PcapToolSession.passwords.collect {
-                if (appliedPasswords != PcapToolSession.passwords.value) background {
-                    syncPasswords()
+            controller.startup.state
+                .filter { it.status == StartupStatus.RUNNING }
+                .map { it.connectionId }
+                .distinctUntilChanged()
+                .collect {
+                    background { syncPasswords() }
                 }
-            }
         }
         viewModelScope.launch(Dispatchers.IO) {
+            background {
+                source.parser.subscribe({ updates.trySend(it) }, { report(it.message ?: "解析事件接收失败") })
+            }
             for (signal in updates) background {
-                do {
-                    val working = mutableBusy.value || source.packets.replaying
-                    val state = source.queries.health()
-                    val pending = working || state.optBoolean("historyPending") ||
-                        state.optBoolean("metadataPending") || state.optBoolean("contentPending")
-                    publishBacklog(state)
-                    val errors = listOf("historyError", "metadataError", "contentError")
-                        .map { state.optString(it) }.filter { it.isNotBlank() } + listOfNotNull(source.packets.error)
-                    if (errors.isNotEmpty()) mutableErrors.update { (it + errors).distinct() }
-                    val previous = overview.value
-                    if (!pending || previous.session != state.optLong("sessionGeneration") ||
-                        previous.revision != state.optLong("revision") || previous.records != state.optInt("visibleRecordCount") ||
-                        previous.deferredBytes == 0L && source.packets.pendingBytes > 0L || forceRefresh) {
-                        forceRefresh = false
-                        reload(state)
-                    }
-                    if (pending) delay(150)
-                } while (pending && isActive)
+                val state = JSONObject(signal)
+                mutableReplayBytes.value = state.optLong("backlogBytes")
+                for (key in listOf("historyError", "metadataError", "contentError", "inputError")) {
+                    state.optString(key).takeIf { it.isNotBlank() }?.let(::report)
+                }
+                reload(state)
             }
         }
     }
 
-    @Volatile private var forceRefresh = false
     private fun notifyChange() {
-        forceRefresh = true
-        updates.trySend(Unit)
-    }
-
-    private fun publishBacklog(state: JSONObject) {
-        if (parserOptions.frameTypes != appliedOptions.frameTypes) return
-        mutableReplayBytes.value = appliedOptions.backlogBytes(
-            source.packets.activeBytes, state.optLong("historyBytes"), unreadBytes)
+        source.parser.queryJson("""{"op":"requestEvent"}""")
     }
 
     private suspend fun background(block: suspend () -> Unit) {
@@ -257,7 +260,6 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
                     source.packets.configure(options, source.queries)
                     appliedOptions = options
                 }
-                notifyChange()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -274,7 +276,12 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refresh() {
         opened = true
-        notifyChange()
+        viewModelScope.launch(Dispatchers.IO) {
+            background {
+                syncPasswords()
+                notifyChange()
+            }
+        }
     }
 
     fun clear(handshakesOnly: Boolean) = editInput {
@@ -289,19 +296,27 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 background { operation() }
             } finally {
-                unreadBytes = 0L
                 mutableBusy.value = false
-                notifyChange()
+                if (lifetime.isActive) background { unread(0L); notifyChange() }
             }
         }
     }
 
     suspend fun exportFrames(
-        session: Long, bssid: String, mac: String, subtypes: List<String>, destination: Uri,
+        session: Long,
+        bssid: String,
+        mac: String,
+        subtypes: List<String>,
+        destination: Uri,
+        handshake: String = "",
     ) = withContext(Dispatchers.IO) {
-        require(bssid.isNotBlank() && mac.isNotBlank() && subtypes.isNotEmpty()) { "请选择要导出的帧类型" }
+        require(bssid.isNotBlank() && mac.isNotBlank()) { "缺少设备信息" }
+        require(handshake.isNotBlank() || subtypes.isNotEmpty()) { "请选择要导出的帧类型" }
         check(session == source.queries.health().getLong("sessionGeneration")) { "解析会话已更新，请重新选择设备" }
-        val filter = JSONObject().put("bssid", bssid).put("mac", mac).put("subtypes", JSONArray(subtypes))
+        val filter = JSONObject().put("bssid", bssid).put("mac", mac).apply {
+            if (handshake.isNotBlank()) put("handshake", handshake)
+            else put("subtypes", JSONArray(subtypes))
+        }
         requireNotNull(resolver.openFileDescriptor(destination, "wt")) { "无法打开保存位置" }.use { descriptor ->
             source.parser.writePcap(descriptor.fd, filter.toString())
         }
@@ -312,8 +327,7 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
         editInput {
             val documents = uris.map { resolver.describe(it) }
             var remaining = documents.sumOf { it.size ?: 0L }
-            unreadBytes = remaining
-            notifyChange()
+            unread(remaining)
             syncPasswords()
             for ((i, uri) in uris.withIndex()) {
                 currentCoroutineContext().ensureActive()
@@ -329,7 +343,7 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
                         val job = currentCoroutineContext().job
                         while (input.submitNext(parser, id)) {
                             job.ensureActive()
-                            unreadBytes = remaining + ((document.size ?: 0L) - input.bytes).coerceAtLeast(0L)
+                            if (input.packets % 256L == 0L) unread(remaining + ((document.size ?: 0L) - input.bytes).coerceAtLeast(0L))
                         }
                     }
                 } catch (cancelled: CancellationException) {
@@ -339,28 +353,52 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
                     val partial = if (count > 0) "，已提交前" + count + "个完整包" else ""
                     report(document.name + "，" + (error.message ?: "无法读取PCAP") + partial)
                 }
-                unreadBytes = remaining
+                unread(remaining)
             }
         }
     }
 
-    private suspend fun syncPasswords() = passwordLock.withLock {
-        val target = PcapToolSession.passwords.value
-        if (appliedPasswords == target) return@withLock
-        val current = appliedPasswords.toMutableMap()
-        val changes = (current.keys + target.keys).filter { current[it] != target[it] }
-        try {
-            for (ssid in changes) {
-                currentCoroutineContext().ensureActive()
-                val password = target[ssid]
-                // 空密码仅撤销该网络的输入。已解析记录保留，原生历史队列只读取未解码的包。
-                source.parser.updateCredential(ssid.toByteArray(), password.orEmpty(), password?.length == 64)
-                if (password == null) current.remove(ssid) else current[ssid] = password
-            }
-        } finally {
-            appliedPasswords = current
-            notifyChange()
+    @Suppress("DEPRECATION")
+    private suspend fun syncPasswords(): List<WifiConfiguration> = passwordLock.withLock {
+        val networks = controller.savedWifiConfigurations()
+        mutableSavedNetworks.value = networks
+        val target = linkedMapOf<String, Pair<ByteArray, Pair<String, Boolean>>>()
+        for (configuration in networks) {
+            val credential = extractWpaPskCredential(configuration) ?: continue
+            val key = credential.first.joinToString("") { "%02x".format(it) }
+            target.putIfAbsent(key, credential)
         }
+        val removed = appliedCredentials.keys.filter { it !in target }
+        for (key in removed) {
+            currentCoroutineContext().ensureActive()
+            val entry = appliedCredentials[key] ?: continue
+            source.parser.updateCredential(entry.first, "", false)
+            appliedCredentials.remove(key)
+        }
+        for ((key, entry) in target) {
+            currentCoroutineContext().ensureActive()
+            val existing = appliedCredentials[key]
+            if (existing?.second == entry.second) continue
+            source.parser.updateCredential(entry.first, entry.second.first, entry.second.second)
+            appliedCredentials[key] = entry
+        }
+        networks
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractWpaPskCredential(configuration: WifiConfiguration): Pair<ByteArray, Pair<String, Boolean>>? {
+        if (!configuration.allowedKeyManagement.get(WifiConfiguration.KeyMgmt.WPA_PSK) &&
+            !configuration.allowedKeyManagement.get(WifiConfiguration.KeyMgmt.WPA2_PSK)
+        ) return null
+        val stored = configuration.preSharedKey ?: return null
+        if (stored.isBlank() || stored == "*" || stored == "\"*\"") return null
+        val ssid = decodeWifiConfigSsidBytes(configuration.SSID)
+        if (ssid.size !in 1..32) return null
+        val rawPsk = !stored.startsWith('"') && stored.length == 64 &&
+            stored.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        val password = stored.removeSurrounding("\"")
+        if (password.isEmpty() || '\u0000' in password) return null
+        return ssid to (password to rawPsk)
     }
 
     private suspend fun reload(state: JSONObject) {
@@ -371,22 +409,29 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
             report("存储空间不足，累计丢弃" + dropped + "个包，淘汰" + evicted + "个包，跳过" + skipped + "次解析")
         }
         val session = state.getLong("sessionGeneration")
-        val points = pages { after ->
+        val previous = mutableOverview.value
+        val pointsVersion = state.optLong("pointsVersion")
+        val points = if (previous.session == session && previous.pointsVersion == pointsVersion)
+            previous.points else pages { after ->
             val page = source.queries.accessPoints(session, after)
             if (page.reset) { notifyChange(); return@pages emptyList<MonitorAccessPointSummary>() to null }
             page.values to page.nextAfter
         }
         mutableOverview.value = PcapOverview(session, state.getLong("revision"), points,
-            state.optInt("disconnectionCount"), state.optLong("retainedCaptureBytes"),
-            state.optLong("nonHandshakeBytes"), state.optLong("retainedPackets"),
-            state.optLong("visibleRecordCount").coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), source.packets.pendingBytes)
+            state.optInt("disconnectionCount"), state.getLong("totalCaptureBytes"),
+            state.optLong("nonHandshakeBytes"), state.getLong("totalPackets"),
+            state.optLong("visibleRecordCount").coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), state.optLong("pendingBytes"),
+            pointsVersion, state.optLong("devicesVersion"), state.optLong("handshakesVersion"),
+            state.optLong("recordsVersion"), state.optLong("disconnectionsVersion"),
+            state.getJSONObject("frameBytes").let { sizes -> sizes.keys().asSequence().associateWith { sizes.getLong(it) } },
+            state.getLong("skippedBytes"))
     }
 
     suspend fun devices(session: Long, bssid: String) = pages { after ->
         val page = source.queries.devices(session, bssid, after)
         check(!page.reset) { "解析会话已更新" }
         page.values.map { device ->
-            // 工具不向服务查询已保存网络，避免将无密码的离线数据一直显示为加载中。
+            // 未在系统已保存网络中找到密码时，避免离线数据一直显示为加载中。
             if (device.decryptionStatus == MonitorDecryptionStatus.LOADING)
                 device.copy(decryptionStatus = MonitorDecryptionStatus.NO_PASSWORD)
             else device
@@ -423,7 +468,7 @@ internal class PcapToolViewModel(app: Application) : AndroidViewModel(app) {
         // 取消读取后再释放索引和JNI句柄，避免在主线程等待原生事务结束。
         CoroutineScope(Dispatchers.IO).launch {
             lifetime.join()
-            appliedPasswords = emptyMap()
+            appliedCredentials.clear()
             try {
                 try { repository.close() } finally { source.close() }
             } catch (failure: Exception) {

@@ -24,4 +24,6 @@ interface IAppController {
     val wifiQrCamera: io.github.bszapp.wifitoolbox.contract.camera.IWifiQrCameraController
     val errors: SharedFlow<AppError>
     val exitRequests: SharedFlow<Unit>//TODO:未免显得有些突兀的分类？
+    @Suppress("DEPRECATION")
+    suspend fun savedWifiConfigurations(): List<android.net.wifi.WifiConfiguration>
 }

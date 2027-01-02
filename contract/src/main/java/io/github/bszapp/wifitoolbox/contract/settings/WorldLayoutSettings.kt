@@ -239,6 +239,9 @@ private fun JSONObject.layout(): WorldLayout {
 
 private fun NetworkSegment.json() = JSONObject().put("ipv4", ipv4).put("ipv6", ipv6).put("enabled", enabled)
 private fun JSONObject.segment() = NetworkSegment(getString("ipv4"), getString("ipv6"), getBoolean("enabled"))
+private fun NetworkAccessConfig.json() = JSONObject().put("interfaceName", interfaceName)
+private fun JSONObject.accessConfig() = NetworkAccessConfig(
+    optString("interfaceName", DEFAULT_NETWORK_ACCESS_INTERFACE))
 private fun NetworkConverterConfig.json() = JSONObject().put("ipv4", ipv4).put("ipv6", ipv6)
     .put("enabled", enabled).put("uid", uid)
 private fun JSONObject.converterConfig() = NetworkConverterConfig(
@@ -246,6 +249,7 @@ private fun JSONObject.converterConfig() = NetworkConverterConfig(
 
 private fun WorldConfiguration.json(): JSONObject = when (this) {
     is NetworkSegment -> json()
+    is NetworkAccessConfig -> json()
     is NetworkConverterConfig -> json()
     is HotspotConfig -> JSONObject().put("outputs", JSONArray().apply { outputs.forEach { put(it.json()) } })
         .put("accessPoints", JSONArray().apply {
@@ -278,6 +282,7 @@ private fun JSONObject.configuration(default: WorldConfiguration?): WorldConfigu
     }
     return when (default) {
         is NetworkSegment -> segment()
+        is NetworkAccessConfig -> accessConfig()
         is NetworkConverterConfig -> converterConfig()
         is HotspotConfig -> HotspotConfig(List(3) { getJSONArray("outputs").getJSONObject(it).segment() },
             getJSONArray("accessPoints").let { aps -> List(aps.length()) { i ->

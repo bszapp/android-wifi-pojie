@@ -118,6 +118,19 @@ internal class WorldRouter {
         val controllers = modules.values.filter { it.kind == AndroidControlModule.kind }
         require(controllers.size <= 1 && controllers.all { it.coreOwned }) { "Android网络控制只能由协议核心提供一次" }
 
+        val accessInterfaces = mutableMapOf<String, Long>()
+        for (change in patch.configureModules) {
+            val access = change.configuration as? io.github.bszapp.wifitoolbox.contract.world.NetworkAccessConfig ?: continue
+            val owner = modules.values.firstOrNull {
+                it.id != change.moduleId &&
+                    (it.configuration as? io.github.bszapp.wifitoolbox.contract.world.NetworkAccessConfig)?.interfaceName == access.interfaceName
+            }
+            require(owner == null) { "接口名已被其他网络接入器使用：${access.interfaceName}" }
+            require(accessInterfaces.put(access.interfaceName, change.moduleId) == null) {
+                "接口名重复：${access.interfaceName}"
+            }
+        }
+
         val corePlacement = patch.corePlacement?.let { it.copy(turns = it.turns and 3) }
             ?: topology.corePlacement
         val candidate = WorldTopology(

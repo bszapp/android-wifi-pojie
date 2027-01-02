@@ -9,14 +9,14 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Key
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -29,7 +29,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorAccessPointSummary
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorDevice
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorDisconnectionType
+import io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorHandshakeTestOutcome
+import java.util.UUID
 import io.github.bszapp.wifitoolbox.ui.component.SingleOverlayBottomSheet
 import io.github.bszapp.wifitoolbox.ui.model.MergedWifiGroup
 import io.github.bszapp.wifitoolbox.ui.model.WifiDeviceRiskCatalog
@@ -49,10 +52,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
 internal fun PcapToolScreen(model: PcapToolViewModel, onBack: () -> Unit) {
@@ -68,12 +68,48 @@ internal fun PcapToolScreen(model: PcapToolViewModel, onBack: () -> Unit) {
     val (state, busy, errors) = frame
     val commands = rememberWorldCommands()
     commands.FailureDialog()
+    val scope = rememberCoroutineScope()
+    val savedNetworks by model.savedNetworks.collectAsStateWithLifecycle()
+    var handshakeTest by remember(model) { mutableStateOf(MonitorHandshakeTestUiState()) }
     var exportTarget by rememberSaveable { mutableStateOf<Array<String>?>(null) }
     val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.tcpdump.pcap")) { uri ->
         val target = exportTarget
         exportTarget = null
         if (uri != null && target != null) commands.run {
-            model.exportFrames(target[0].toLong(), target[1], target[2], target.drop(3), uri)
+            model.exportFrames(target[0].toLong(), target[1], target[2], target.drop(4), uri, target[3])
+        }
+    }
+    var hc22000Target by rememberSaveable { mutableStateOf<Array<String>?>(null) }
+    val hc22000Saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        val target = hc22000Target
+        hc22000Target = null
+        if (uri != null && target != null) commands.run {
+            model.reader.saveHc22000(target[0], uri)
+        }
+    }
+    fun exportFrames(bssid: String, mac: String, handshake: String = "", subtypes: Set<String> = emptySet()) {
+        exportTarget = (listOf(state.session.toString(), bssid, mac, handshake) + subtypes).toTypedArray()
+        exporter.launch("设备-${mac.replace(":", "")}.pcap")
+    }
+    fun testHandshake(device: MonitorDevice, id: String, password: String) {
+        val record = device.handshakes.firstOrNull { it.id == id }
+            ?: return commands.report(IllegalArgumentException("找不到指定的握手记录"))
+        val requestId = UUID.randomUUID().toString()
+        handshakeTest = MonitorHandshakeTestUiState(requestId = requestId)
+        scope.launch {
+            try {
+                val outcome = model.reader.testHandshake(record, password)
+                if (handshakeTest.requestId == requestId) {
+                    handshakeTest = MonitorHandshakeTestUiState(outcome = outcome)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (handshakeTest.requestId == requestId) {
+                    handshakeTest = MonitorHandshakeTestUiState(outcome = MonitorHandshakeTestOutcome.FAILED)
+                }
+                commands.report(failure)
+            }
         }
     }
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), model::importFiles)
@@ -98,6 +134,16 @@ internal fun PcapToolScreen(model: PcapToolViewModel, onBack: () -> Unit) {
     var selected by remember { mutableStateOf<MergedWifiGroup?>(null) }
     var detailOpen by remember { mutableStateOf(false) }
     var eventsOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(detailOpen, model) {
+        if (!detailOpen) return@LaunchedEffect
+        try {
+            model.reader.savedNetworks()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            commands.report(failure)
+        }
+    }
     val openCommunication: (String, String) -> Unit = { bssid, mac ->
         navigator.push(Route.Capture(bssid, mac, module = null))
     }
@@ -105,7 +151,7 @@ internal fun PcapToolScreen(model: PcapToolViewModel, onBack: () -> Unit) {
         WorldToolbarButton(ListToolbarAction.CAPTURE, state.session != 0L) {
             navigator.push(Route.Capture(module = null))
         }
-        CaptureParserMenu(model.parserOptions, backlog,
+        CaptureParserMenu(model.parserOptions, state.frameBytes, backlog, state.skippedBytes,
             ListPageMenuOption("append", "追加数据", enabled = idle, onSelect = openFiles),
             model::configure)
         WorldToolbarMenu(ListToolbarAction.CLEAR.icon, "清理抓取数据", listOf(
@@ -115,12 +161,9 @@ internal fun PcapToolScreen(model: PcapToolViewModel, onBack: () -> Unit) {
                 enabled = canClear) { model.clear(true) },
         ))
         WorldToolbarButton(ListToolbarAction.REFRESH, idle, model::refresh)
-        IconButton(onClick = { if (navigator.current() is Route.PcapParser) navigator.push(Route.PcapPasswords) }) {
-            Icon(Icons.Rounded.Key, "密码管理", tint = MiuixTheme.colorScheme.onSurface)
-        }
     }, refreshing = false, refresh = model::refresh) { modifier, padding ->
         LazyColumn(modifier, contentPadding = padding, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            parserBacklogWarning(model.parserOptions, backlog, model::configure)
+            parserBacklogWarning(model.parserOptions, backlog, state.skippedBytes, model::configure)
             items(errors) { message -> BasicComponent(title = "解析提示", summary = message) }
             if (state.packets > 0) item {
                 BasicComponent(title = "已载入" + state.packets + "个包，" + formatMonitorByteCount(state.bytes),
@@ -153,7 +196,7 @@ internal fun PcapToolScreen(model: PcapToolViewModel, onBack: () -> Unit) {
         val group = groups.firstOrNull { it.ssid == initial.ssid } ?: initial
         val points = remember(group, byBssid) { group.points(byBssid) }
         val probeOnly = model.parserOptions.showProbeOnly
-        val details = loadPcapDetails(state, group.ssid, probeOnly) {
+        val details = loadPcapDetails(state, listOf(group.ssid), probeOnly) {
             points.map { point ->
                 point.asAccessPoint().copy(devices = model.devices(state.session, point.bssid))
             }
@@ -167,15 +210,16 @@ internal fun PcapToolScreen(model: PcapToolViewModel, onBack: () -> Unit) {
                         model.handshakes(state.session, ap.bssid, device.mac)
                     }
                     if (records?.isSuccess == true) {
-                        MonitorDeviceDetailSheet(ap, device.copy(handshakes = records.getOrThrow()),
-                            savedNetworks = emptyList(), handshakeTest = MonitorHandshakeTestUiState(),
-                            onClearHandshakeTestResult = {}, onDismiss = { detailOpen = false },
-                            onExport = { types ->
-                                exportTarget = (listOf(state.session.toString(), ap.bssid, device.mac) + types).toTypedArray()
-                                exporter.launch("设备-${device.mac.replace(":", "")}.pcap")
-                            },
-                            onTestHandshake = null, onExportHandshake = null,
-                            onSaveHc22000 = { _, _ -> }, renderSheet = false, onOpenCommunication = openCommunication)
+                        val liveDevice = device.copy(handshakes = records.getOrThrow())
+                        MonitorDeviceDetailSheet(ap, liveDevice,
+                            savedNetworks = savedNetworks, handshakeTest = handshakeTest,
+                            onClearHandshakeTestResult = { handshakeTest = MonitorHandshakeTestUiState() },
+                            onDismiss = { detailOpen = false },
+                            onExport = { types -> exportFrames(ap.bssid, device.mac, subtypes = types) },
+                            onTestHandshake = { id, password -> testHandshake(liveDevice, id, password) },
+                            onExportHandshake = { exportFrames(ap.bssid, device.mac, handshake = it) },
+                            onSaveHc22000 = { content, name -> hc22000Target = arrayOf(content, name); hc22000Saver.launch(name) },
+                            renderSheet = false, onOpenCommunication = openCommunication)
                     } else PcapDetailStatus(records)
                 })
         } else {
@@ -205,7 +249,11 @@ private fun MergedWifiGroup.points(byBssid: Map<String, MonitorAccessPointSummar
 @Composable
 private fun <T> loadPcapDetails(state: PcapOverview, id: Any, probeOnly: Boolean, read: suspend () -> T): Result<T>? {
     var result by remember(state.session, probeOnly, id) { mutableStateOf<Result<T>?>(null) }
-    val revision by rememberUpdatedState(state.revision)
+    val revision by rememberUpdatedState(when (id) {
+        is Pair<*, *> -> state.handshakesVersion
+        "events" -> state.disconnectionsVersion
+        else -> state.devicesVersion
+    })
     val latestRead by rememberUpdatedState(read)
     LaunchedEffect(state.session, probeOnly, id) {
         snapshotFlow { revision }.conflate().collect {

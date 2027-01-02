@@ -49,6 +49,9 @@ private:
 
 class Store {
 public:
+    // Monotonic topic versions survive coalescing and slow readers.
+    int64_t points_version = 0, devices_version = 0, handshakes_version = 0;
+    int64_t records_version = 0, disconnections_version = 0;
     Store(const std::string &directory, uint64_t disk_limit, uint64_t memory_limit, QuotaVfs::AvailableSpace available = {});
     ~Store();
     Store(const Store &) = delete;

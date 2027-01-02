@@ -34,11 +34,10 @@ internal class NativeWorldCaptureRecorder(
         android.system.Os.chmod(directory.absolutePath, 448) // 0700
         NativePcapParser(directory.absolutePath, 0L, 0L)
     }
-    private val packets = DeferredPcapInput(parser, directory, onChanged)
-    val deferredBytes: Long get() = packets.activeBytes
-    private val session = NativeCaptureSession(parser, savedNetworks, onChanged, reportError) {
-        if (packets.activeBytes > 0L) "backlog" else inputState()
-    }
+    private val packets = DeferredPcapInput(parser, directory)
+    private val session = NativeCaptureSession(parser, savedNetworks, onChanged, reportError, inputState)
+    private var networkEvents: AutoCloseable? = null
+    fun updateInput(state: String, unread: Long) = session.updateInput(state, unread)
     val snapshot get() = session.snapshot
     private val queries = session.queries
     private val reportErrorCallback = reportError
@@ -59,10 +58,11 @@ internal class NativeWorldCaptureRecorder(
     @Volatile private var progress: MonitorCaptureClearProgress? = null
 
     override val analysisError: String?
-        get() = packets.error ?: session.analysisError
+        get() = session.analysisError
 
     init {
         session.start()
+        networkEvents = observeSavedNetworks(session::savedNetworksChanged, reportError)
     }
 
     fun configure(options: CaptureParserOptions) = packets.configure(options, queries)
@@ -218,6 +218,7 @@ internal class NativeWorldCaptureRecorder(
         clearJob?.cancel(false)
         executor.shutdown()
         runCatching { executor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS) }
+        networkEvents?.close()
         try { packets.close() } finally { session.close() }
         directory.deleteRecursively()
     }

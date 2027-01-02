@@ -107,6 +107,13 @@ internal class WorldMonitorCaptureControl(
     }
 
     @Synchronized
+    fun nextDeadline(): Long? = when {
+        scanning -> minOf(scanDeadline, nextChannelAt)
+        hopping && channels.isNotEmpty() -> nextHopAt
+        else -> null
+    }
+
+    @Synchronized
     fun tick(now: Long = SystemClock.elapsedRealtime()) {
         try {
             if (scanning) {

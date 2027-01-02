@@ -32,9 +32,6 @@ sealed interface Route : NavKey, Parcelable {
     data class PcapParser(val pageId: String = UUID.randomUUID().toString()) : Route
 
     @Parcelize
-    data object PcapPasswords : Route
-
-    @Parcelize
     data object WifiQrScanner : Route
 
     @Parcelize

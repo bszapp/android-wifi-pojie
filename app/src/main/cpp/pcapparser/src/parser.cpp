@@ -66,7 +66,11 @@ void write_all(int fd, View bytes) {
     }
 }
 }
-Parser::Parser(const std::string &directory, uint64_t disk, uint64_t memory) : store_(directory, disk, memory), protocols_(store_), known_keys_(store_), handshake_display_(store_), fragments_(store_) {
+Parser::Parser(const std::string &directory, uint64_t disk, uint64_t memory) : input(directory,
+    [this](const Packet &p){ packet(p); }, [this]{ flush(); },
+    [this]{ std::lock_guard<std::mutex> lock(mutex_); signal_event(); }),
+    store_(directory, disk, memory), protocols_(store_), known_keys_(store_), handshake_display_(store_), fragments_(store_) {
+    seed_counts();
     bool keys_pending = known_keys_.pending();
     history_pending_ = store_.meta("historyPending") != 0 || keys_pending;
     history_cursor_ = keys_pending ? 0 : store_.meta("historyCursor");
@@ -75,6 +79,7 @@ Parser::Parser(const std::string &directory, uint64_t disk, uint64_t memory) : s
     history_worker_ = std::thread([this] { history_loop(); });
 }
 Parser::~Parser() {
+    input.stop();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         try { finish_batch(); } catch (const std::exception &error) { std::fprintf(stderr, "pcapparser close: %s\n", error.what()); }
@@ -111,6 +116,8 @@ void Parser::enqueue(const Packet &packet, bool offline) {
         replay_batch();
     } catch (...) { store_.rollback(); known_keys_.reset_cache(); protocols_.reset(); in_batch_ = false; pending_.clear(); pending_weight_ = 0; throw; }
     request_metadata();
+    if (packet.queued) input.accepted();
+    signal_event();
 }
 void Parser::apply(const Packet &packet) {
     Frame frame = parse_frame(packet);
@@ -240,6 +247,7 @@ int64_t Parser::history_bytes() const {
     return bytes;
 }
 void Parser::request_history() {
+    signal_event();
     history_queues_.clear();
     history_pending_ = true; history_cursor_ = 0; history_error_.clear();
     store_.meta("historyPending", 1); store_.meta("historyCursor", 0);
@@ -283,6 +291,8 @@ void Parser::history_loop() {
         } catch (const std::exception &error) {
             store_.rollback(); metadata_error_ = std::string(error.what()).substr(0, 1024); metadata_pending_ = false;
         }
+        signal_event();
+        if (!content_pending_) content_ready_.notify_all();
         if (history_runnable() || content_pending_ || metadata_pending_) history_wakeup_.wait_for(lock, std::chrono::milliseconds(1), [this] { return stopping_; });
     }
 }
@@ -452,7 +462,7 @@ void Parser::update_entities(const Packet &packet, const Frame &f, int64_t id) {
         store_.sql("INSERT INTO devices VALUES(?,?,?) ON CONFLICT(bssid,mac) DO UPDATE SET metadata=excluded.metadata").bind(1, f.bssid).bind(2, f.device).bind(3, metadata.dump()).step();
         store_.changed("device", f.bssid + "/" + f.device);
     }
-    store_.sql("INSERT INTO counters VALUES(?,?,?,1,?) ON CONFLICT(bssid,mac,subtype) DO UPDATE SET packets=packets+1,bytes=bytes+excluded.bytes")
+    if (!packet.queued) store_.sql("INSERT INTO counters VALUES(?,?,?,1,?) ON CONFLICT(bssid,mac,subtype) DO UPDATE SET packets=packets+1,bytes=bytes+excluded.bytes")
         .bind(1, f.bssid).bind(2, f.device).bind(3, f.subtype_id).bind(4, int64_t(f.frame_length)).step();
     if (f.signal || f.direction) {
         auto s = store_.sql("INSERT INTO samples VALUES(?,?,?,?,?,?,?,?)");
@@ -466,6 +476,7 @@ void Parser::import(const std::string &path, uint64_t source) { read_pcap(path, 
 void Parser::flush() {
     std::lock_guard<std::mutex> lock(mutex_);
     finish_batch();
+    signal_event();
     // The live recorder flushes regularly. Retain pages while the working budget is unchanged.
     store_.resize_memory(false);
     last_resize_ = monotonic_millis();
@@ -474,8 +485,15 @@ void Parser::flush() {
     if (dropped_) { store_.add_meta("droppedPackets", int64_t(dropped_)); dropped_ = 0; }
 }
 void Parser::clear(bool handshakes_only) {
+    std::lock_guard<std::mutex> gate(input.submission);
     std::lock_guard<std::mutex> lock(mutex_);
     clear_locked(handshakes_only);
+    input.reset();
+    if (handshakes_only) seed_counts();
+    unread_ = 0;
+    ++store_.points_version; ++store_.devices_version; ++store_.records_version;
+    ++store_.handshakes_version; ++store_.disconnections_version;
+    signal_event(); content_ready_.notify_all();
 }
 void Parser::clear_locked(bool handshakes_only) {
     finish_batch();
@@ -603,16 +621,168 @@ Json Parser::device(const std::string &bssid, const std::string &mac) {
     speed.bind(1, bssid).bind(2, mac).bind(3, store_.meta("latestTimestamp") - 5000000000LL); speed.step();
     value["realtime"] = Json{{"signal", signal(bssid, mac)}, {"uploadBytesPerSecond", speed.integer(0)}, {"downloadBytesPerSecond", speed.integer(1)}}; return value;
 }
+void Parser::seed_counts() {
+    auto rows = store_.sql("SELECT subtype,count(*),sum(frame_bytes) FROM packets GROUP BY subtype");
+    while (rows.step()) input.seed(rows.text(0), rows.integer(1), rows.integer(2));
+}
+
+// Only aggregate metadata reaches SQLite. Unselected packet bodies remain in the
+// original source. Keep the same counters and entity pages for both entry points.
+void Parser::publish_counts() {
+    auto batch = input.take_counts();
+    if (batch.empty()) return;
+    auto address = [](uint64_t raw) {
+        if (!raw) return std::string();
+        uint8_t data[6];
+        for (int i=5; i>=0; --i) { data[i] = uint8_t(raw); raw >>= 8; }
+        return mac(View(data,6));
+    };
+    try {
+        finish_batch();
+        store_.begin();
+        std::set<std::string> points, devices;
+        for (const auto &[key, count] : batch) {
+            const auto &[first, second, type] = key;
+            if (type.compare(0,8,"control.") == 0) continue;
+            points.insert(address(first));
+        }
+        for (const auto &ap : points) {
+            store_.sql("INSERT OR IGNORE INTO aps(bssid,metadata) VALUES(?,json_object('bssid',?,'securityProtocols',json('[]')))")
+                .bind(1,ap).bind(2,ap).step();
+        }
+        for (const auto &[key, count] : batch) {
+            const auto &[first, second, type] = key;
+            auto ap = address(first), device = address(second);
+            if (type.compare(0,8,"control.") == 0) {
+                auto known = [&](const std::string &candidate) {
+                    return !candidate.empty() && (points.count(candidate) ||
+                        store_.sql("SELECT 1 FROM aps WHERE bssid=?").bind(1,candidate).step());
+                };
+                if (!known(ap)) {
+                    if (!known(device)) continue;
+                    ap.swap(device);
+                }
+                points.insert(ap);
+            }
+            if (!device.empty() && devices.insert(ap + "/" + device).second) {
+                store_.sql("INSERT OR IGNORE INTO devices(bssid,mac,metadata) VALUES(?,?,json_object('mac',?,'protocol','unknown','decryptionStatus','protocolUnknown'))")
+                    .bind(1,ap).bind(2,device).bind(3,device).step();
+            }
+            store_.sql("INSERT INTO counters VALUES(?,?,?,?,?) ON CONFLICT(bssid,mac,subtype) DO UPDATE SET "
+                       "packets=packets+excluded.packets,bytes=bytes+excluded.bytes")
+                .bind(1,ap).bind(2,device).bind(3,type).bind(4,count.packets).bind(5,count.bytes).step();
+        }
+        for (const auto &ap : points) store_.changed("accessPoint",ap);
+        for (const auto &device : devices) store_.changed("device",device);
+        store_.add_meta("revision",1);
+        store_.commit();
+    } catch (...) {
+        store_.rollback();
+        input.restore_counts(batch);
+        throw;
+    }
+}
+void Parser::signal_event() {
+    if (!event_dirty_) { event_dirty_ = true; event_wakeup_.notify_one(); }
+}
+Json Parser::snapshot() {
+    Json result = store_.health(); result["droppedPackets"] = result["droppedPackets"].get<uint64_t>() + dropped_;
+    result["historyBytes"] = history_runnable() ? history_bytes() : 0;
+    result["historyPending"] = history_runnable(); result["historyCursor"] = history_cursor_; result["historyError"] = history_error_;
+    result["keyPreparationPending"] = known_keys_.pending();
+    result["contentPending"] = content_pending_; result["contentError"] = content_error_;
+    result["metadataPending"] = metadata_pending_; result["metadataError"] = metadata_error_;
+    input.snapshot(result, true);
+    result["needsNetworks"] = store_.scalar("SELECT EXISTS(SELECT 1 FROM credential_requests)") != 0;
+    result["pointsVersion"] = store_.points_version;
+    result["devicesVersion"] = store_.devices_version;
+    result["recordsVersion"] = store_.records_version;
+    result["handshakesVersion"] = store_.handshakes_version;
+    result["disconnectionsVersion"] = store_.disconnections_version;
+    result["backlogBytes"] = result["activeBytes"].get<int64_t>() + result["historyBytes"].get<int64_t>() +
+        (all_types_ ? unread_ : 0);
+    return result;
+}
+// Absolute wall-clock deadline for the next materialization. Sleeping sessions do no work.
+int64_t Parser::publish_due(int64_t now) {
+    if (!store_.live()) return INT64_MAX;
+    // During catch-up consume() advances time in packet order. Wall time would
+    // expire a historical record between two adjacent frames of the same input.
+    const bool catching_up = input.replaying() || input_state_ == "backlog";
+    const auto next_expiration = [&] { return store_.scalar("SELECT COALESCE(min(deadline),-1) FROM handshake_activity"); };
+    const auto next_group = [&] { return store_.scalar("SELECT COALESCE(min(pending_since),-1) FROM records WHERE pending_since IS NOT NULL"); };
+    auto expiration = catching_up ? int64_t(-1) : next_expiration();
+    auto first = next_group();
+    const auto now_ns = now * 1000000LL;
+    const auto capture = store_.meta("latestTimestamp");
+    const bool current = !catching_up && input_state_ == "current";
+    const int64_t cutoff = !catching_up && input_state_ == "finished" ? INT64_MAX :
+        (current ? std::max<int64_t>(now_ns,capture) : capture) - 5000000000LL;
+    const bool expire = expiration >= 0 && expiration <= now;
+    const bool publish = first >= 0 && first <= cutoff;
+    if (expire || publish) {
+        finish_batch();
+        store_.begin();
+        try {
+            if (expire) { handshake_display_.expire(now); store_.add_meta("revision",1); }
+            if (publish) store_.publish_groups(cutoff);
+            store_.commit();
+        } catch (...) { store_.rollback(); throw; }
+        if (expire) expiration = next_expiration();
+        if (publish) first = next_group();
+    }
+    int64_t due = expiration >= 0 ? expiration : INT64_MAX;
+    if (first >= 0 && first <= cutoff) return now + 60; // another page is ready
+    if (current && first >= 0) due = std::min<int64_t>(due, first/1000000 + 5001);
+    return due;
+}
+void Parser::events(const std::function<bool(const std::string &)> &deliver) {
+    using namespace std::chrono;
+    std::unique_lock<std::mutex> lock(mutex_);
+    int64_t deadline = INT64_MAX;
+    auto next = steady_clock::now();
+    while (!events_closed_ && !stopping_) {
+        if (!event_dirty_) {
+            if (deadline == INT64_MAX) event_wakeup_.wait(lock);
+            else event_wakeup_.wait_until(lock, system_clock::time_point(milliseconds(deadline)));
+            if (events_closed_ || stopping_) break;
+        }
+        event_wakeup_.wait_until(lock, next, [&]{ return events_closed_ || stopping_; });
+        if (events_closed_ || stopping_) break;
+        const auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        if (!event_dirty_ && now < deadline) continue;
+        event_dirty_ = false;
+        finish_batch();
+        publish_counts();
+        deadline = publish_due(now);
+        const auto data = snapshot().dump(-1,' ',true,Json::error_handler_t::replace);
+        next = steady_clock::now() + milliseconds(60);
+        lock.unlock();
+        if (!deliver(data)) return;
+        lock.lock();
+    }
+}
 Json Parser::query(const Json &request) {
+    std::string op = request.value("op", "health");
+    if (op == "awaitContent") {
+        std::unique_lock<std::mutex> lock(mutex_);
+        content_ready_.wait(lock,[&]{ return !content_pending_ || events_closed_; });
+        return Json{{"contentError",content_error_}};
+    }
+    std::unique_lock<std::mutex> gate(input.submission, std::defer_lock);
+    if (op == "parserOptions" || op == "clear") gate.lock();
     WaitingQuery waiting(waiting_queries_, query_wakeup_);
     std::lock_guard<std::mutex> lock(mutex_);
-    std::string op = request.value("op", "health");
     if (op == "parserOptions") {
         const bool parse_data = request.at("parseData").get<bool>();
         const bool probes = request.at("showProbeOnly").get<bool>();
         // Only the query callback filter; never touch the stored cache for this option.
+        if (show_probe_only_ != probes) { ++store_.points_version; ++store_.devices_version; }
         show_probe_only_ = probes;
         const auto types = request.at("frameTypes").get<std::set<std::string>>();
+        input.configure(types);
+        all_types_ = request.value("allTypes", types.size() == 66);
+        signal_event();
         if (parse_data != parse_data_ || !scoped_ || types != selected_types_) {
             finish_batch();
             selected_types_ = types;
@@ -625,7 +795,7 @@ Json Parser::query(const Json &request) {
         return Json{{"ok",true}, {"revision",store_.meta("revision")}};
     }
     if (op == "beginLive") {
-        store_.begin_live();
+        store_.begin_live(); signal_event();
         return Json{{"live",true}};
     }
     if (op == "useSessionCredentials") {
@@ -633,48 +803,33 @@ Json Parser::query(const Json &request) {
         store_.use_session_credentials();
         return Json{{"sessionOnly", true}};
     }
-    if (op == "health") {
-        // Only a live recorder supplies wall time. Imported captures use packet timestamps.
-        if (request.contains("nowUnixMillis")) {
-            const auto now = request.at("nowUnixMillis").get<int64_t>();
-            const auto deadline = store_.scalar("SELECT COALESCE(min(deadline),-1) FROM handshake_activity");
-            const auto expire = deadline >= 0 && deadline <= now;
-            int64_t cutoff = -1;
-            bool publish = false;
-            if (store_.live()) {
-                // Publish mature groups during history replay too. The input clock
-                // still protects the five-second merge window for recent traffic.
-                // While behind, advance by capture time only. An idle live input also
-                // advances by wall time. A frozen and drained input has no future packet.
-                auto state = request.value("inputState","current");
-                auto clock = store_.meta("latestTimestamp");
-                if (state == "current" && now > 0 && now <= INT64_MAX/1000000)
-                    clock = std::max<int64_t>(clock,now*1000000);
-                cutoff = state == "finished" ? INT64_MAX : clock-5000000000LL;
-                auto due = store_.sql("SELECT 1 FROM records WHERE pending_since<=? LIMIT 1");
-                due.bind(1,cutoff);
-                publish = due.step();
-            }
-            if (expire || publish) {
-                finish_batch();
-                store_.begin();
-                try {
-                    if (expire) {
-                        handshake_display_.expire(now);
-                        store_.add_meta("revision", 1);
-                    }
-                    if (publish) store_.publish_groups(cutoff);
-                    store_.commit();
-                } catch (...) { store_.rollback(); throw; }
-            }
-        }
-        Json result = store_.health(); result["droppedPackets"] = result["droppedPackets"].get<uint64_t>() + dropped_;
-        result["historyBytes"] = history_runnable() ? history_bytes() : 0;
-        result["historyPending"] = history_runnable(); result["historyCursor"] = history_cursor_; result["historyError"] = history_error_;
-        result["keyPreparationPending"] = known_keys_.pending();
-        result["contentPending"] = content_pending_; result["contentError"] = content_error_;
-        result["metadataPending"] = metadata_pending_; result["metadataError"] = metadata_error_;
+    if (op == "health" || op == "accessPoints" || op == "devices" || op == "device" ||
+        op == "accessPoint" || op == "changes") publish_counts();
+    if (op == "health") return snapshot();
+    if (op == "requestEvent") {
+        ++store_.points_version; ++store_.devices_version; ++store_.handshakes_version;
+        ++store_.records_version; ++store_.disconnections_version;
+        signal_event();
+        return Json{{"ok",true}};
+    }
+    if (op == "inputStats") {
+        Json result;
+        input.snapshot(result);
         return result;
+    }
+    if (op == "inputState") {
+        const auto state = request.value("state", input_state_);
+        const auto unread = std::max<int64_t>(0, request.value("unread", unread_));
+        if (state != input_state_ || unread != unread_) {
+            input_state_ = state; unread_ = unread;
+            signal_event();
+        }
+        return Json{{"ok",true}};
+    }
+    if (op == "stopEvents") {
+        events_closed_ = true;
+        event_wakeup_.notify_all(); content_ready_.notify_all();
+        return Json{{"ok",true}};
     }
     if (op == "integrity") {
         auto s = store_.sql("PRAGMA integrity_check");
@@ -682,6 +837,9 @@ Json Parser::query(const Json &request) {
     }
     if (op == "clear") {
         clear_locked(request.value("handshakesOnly", false));
+        input.reset();
+        if (request.value("handshakesOnly",false)) seed_counts();
+        signal_event(); content_ready_.notify_all();
         return Json{{"sessionGeneration", store_.meta("session")}, {"revision", store_.meta("revision")}};
     }
     // Publish pending body terms before a keyword lookup. Plain list and status
@@ -701,7 +859,7 @@ Json Parser::query(const Json &request) {
                 (request.contains("mac") && record.value("deviceMac", "") != request.at("mac"))) throw std::invalid_argument("record does not belong to the requested device");
         }
         bool loading = protocols_.prepare_detail(id, channel);
-        if (loading) { content_pending_ = true; content_error_.clear(); history_wakeup_.notify_all(); }
+        if (loading) { signal_event(); content_pending_ = true; content_error_.clear(); history_wakeup_.notify_all(); }
         Json result = store_.detail(id, channel, request.value("cursor", uint64_t(0)), std::clamp(request.value("limit", 65536), 1, 65536));
         result["loading"] = loading;
         if (loading) result["complete"] = false;
@@ -789,13 +947,63 @@ Json Parser::query(const Json &request) {
         bool handshake = op == "handshakes";
         std::string bssid = request.value("bssid", ""), mac = request.value("mac", "");
         std::string filters;
-        if (request.value("publishedOnly", false)) filters += " AND json_extract(metadata,'$.canValidate')=1";
+        const bool published = request.value("publishedOnly", false);
+        if (published) filters += " AND json_extract(metadata,'$.canValidate')=1";
         if (!bssid.empty()) filters += " AND bssid=?";
         if (!mac.empty()) filters += " AND mac=?";
-        auto s = store_.sql(handshake ? "SELECT id,metadata FROM handshakes WHERE id>?" + filters + " ORDER BY id LIMIT ?" : "SELECT id,metadata FROM disconnections WHERE id>? ORDER BY id LIMIT ?");
-        s.bind(1, after_id(request)); int argument = 2;
+        const bool timeline = handshake && !published;
+        std::string sql;
+        if (timeline) {
+            // A range change can deliver the management prefix after the completed
+            // row (or after the prefix timed out). Compare capture order before
+            // applying the page cursor. Keep both stored rows and their IDs intact.
+            sql = R"SQL(
+                WITH timeline AS (
+                    SELECT h.id,p.ts,p.subtype,lead(h.id) OVER capture AS successor,
+                           lag(h.id) OVER capture AS previous
+                    FROM (SELECT id,bssid,mac FROM handshakes WHERE 1)SQL" + filters + R"SQL() h
+                    LEFT JOIN packets p ON p.id=h.id
+                    WINDOW capture AS (PARTITION BY h.bssid,h.mac,p.source
+                        ORDER BY p.ts,p.subtype='data.eapol',h.id)
+                )
+                SELECT a.id,a.metadata FROM timeline t JOIN handshakes a ON a.id=t.id
+                WHERE a.id>? AND NOT (
+                    json_extract(a.metadata,'$.status') IN ('unknown','inProgress')
+                    AND NOT EXISTS (SELECT 1 FROM json_each(a.metadata,'$.capturedSteps')
+                                    WHERE value NOT IN ('authentication','association'))
+                    AND EXISTS (
+                        SELECT 1 FROM handshakes b JOIN packets p ON p.id=b.id
+                        WHERE b.id IN (t.previous,t.successor)
+                          AND (
+                            (b.id=t.successor AND p.ts<t.ts+10000000000
+                             AND json_extract(a.metadata,'$.lastUnixMillis')<=p.ts/1000000
+                             AND (p.subtype='data.eapol'
+                               OR (t.subtype='management.0' AND p.subtype='management.1')
+                               OR (t.subtype='management.2' AND p.subtype='management.3')
+                               OR (t.subtype='management.11' AND p.subtype IN ('management.0','management.2'))))
+                            OR (b.id=t.previous AND a.id>b.id AND
+                                json_extract(a.metadata,'$.lastUnixMillis')<=json_extract(b.metadata,'$.lastUnixMillis'))
+                          )
+                          AND NOT EXISTS (
+                            SELECT 1 FROM json_each(a.metadata,'$.capturedPacketTypes') x
+                            JOIN json_each(b.metadata,'$.capturedPacketTypes') y ON x.value=y.value
+                            WHERE x.value!='SSID_CONTEXT'
+                          )
+                          AND json_extract(b.metadata,'$.status')='success'
+                          AND json_extract(b.metadata,'$.captureQuality')='complete'
+                    )
+                ) ORDER BY a.id LIMIT ?
+            )SQL";
+        } else {
+            sql = handshake ? "SELECT id,metadata FROM handshakes WHERE id>?" + filters + " ORDER BY id LIMIT ?"
+                            : "SELECT id,metadata FROM disconnections WHERE id>? ORDER BY id LIMIT ?";
+        }
+        auto s = store_.sql(sql);
+        int argument = 1;
+        if (!timeline) s.bind(argument++, after_id(request));
         if (handshake && !bssid.empty()) s.bind(argument++, bssid);
         if (handshake && !mac.empty()) s.bind(argument++, mac);
+        if (timeline) s.bind(argument++, after_id(request));
         s.bind(argument, limit + 1);
         while (s.step()) if (!append(decode_json(s.text(1)), "id")) break;
     } else throw std::invalid_argument("unknown parser query operation");

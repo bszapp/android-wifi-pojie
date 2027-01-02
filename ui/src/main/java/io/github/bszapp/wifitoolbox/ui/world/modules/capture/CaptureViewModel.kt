@@ -49,7 +49,9 @@ class CaptureViewModel(app: Application, private val saved: SavedStateHandle) : 
                     catch (error: Exception) { mutable.update { it.copy(error = error.message ?: "读取录制状态失败") } }
                 }
             }
-            val changes = client.changes.onStart { emit(Unit) }.conflate()
+            val changes = if (client is CaptureClient) capture.filterNotNull()
+                .map { it.communicationSession to it.recordsVersion }.distinctUntilChanged().map { Unit }
+            else client.changes.onStart { emit(Unit) }.conflate()
             combine(changes, filters, window, showOptions) { _, filter, visible, options ->
                 Triple(filter, visible, options)
             }.conflate().collect { (filter, visible, options) ->
@@ -243,6 +245,8 @@ class CaptureDetailViewModel(app: Application, private val saved: SavedStateHand
         mutable.value = Display(record = record)
         worker = viewModelScope.launch {
             val updates = client.changes
+                .map { if (client is CaptureClient) client.state().let { it.communicationSession to it.recordsVersion } else null }
+                .let { if (client is CaptureClient) it.distinctUntilChanged() else it }
                 .conflate()
                 .transform {
                     try {

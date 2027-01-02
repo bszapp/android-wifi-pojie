@@ -78,10 +78,15 @@ private class DeviceRuntime(
                 val targetUid = if (contract.converter) {
                     requireExistingUid(requireNotNull(converterConfig).uid)
                 } else app.uid
+                val interfaceName = if (contract.converter) {
+                    DEFAULT_NETWORK_ACCESS_INTERFACE
+                } else {
+                    (config as? NetworkAccessConfig)?.interfaceName ?: DEFAULT_NETWORK_ACCESS_INTERFACE
+                }
                 input?.router?.claimAndroidAccess(input)
                 fun createSession(): AndroidNetworkEdge {
                     lateinit var channel: AndroidNetworkEdge
-                    channel = AndroidNetworkEdge(serviceApk, targetUid, input, router) { message ->
+                    channel = AndroidNetworkEdge(serviceApk, targetUid, input, router, interfaceName) { message ->
                         host.dispatch {
                             if (edge === channel) {
                                 stop()

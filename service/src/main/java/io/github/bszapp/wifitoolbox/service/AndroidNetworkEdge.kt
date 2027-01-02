@@ -130,13 +130,14 @@ internal class AndroidNetworkEdge(
     private val uid: Int,
     private val access: NetworkFlow?,
     private val router: NetworkRouter,
+    private val interfaceName: String = io.github.bszapp.wifitoolbox.contract.world.DEFAULT_NETWORK_ACCESS_INTERFACE,
     private val failure: (String) -> Unit,
 ) : AutoCloseable {
     private var agent: AndroidLanAgent? = null
 
     fun registerNetwork() {
         val flow = access ?: return
-        agent = AndroidLanAgent.connect(flow)
+        agent = AndroidLanAgent.connect(flow, interfaceName)
     }
 
     fun refreshNetwork() {
@@ -160,12 +161,15 @@ internal class AndroidNetworkEdge(
         }
 
     private fun startAccess(flow: NetworkFlow) {
+        val validName = io.github.bszapp.wifitoolbox.contract.world.validateNetworkInterfaceName(interfaceName)
+        val exists = runCatching { java.net.NetworkInterface.getByName(validName) != null }.getOrDefault(false)
+        check(!exists) { "接口名已存在：$validName" }
         val name = "world-tun-" + UUID.randomUUID()
         val descriptor = LocalServerSocket(name).use { server ->
-            val process = launch("access", flow.cidr(false), flow.cidr(true), name, mergeErrors = true)
+            val process = launch("access", validName, flow.cidr(false), flow.cidr(true), name, mergeErrors = true)
             child = process
             check(process.waitFor(6, TimeUnit.SECONDS)) { "创建虚拟网卡超时" }
-            check(process.exitValue() == 0) { process.inputStream.bufferedReader().use { it.readText().take(250) } }
+            check(process.exitValue() == 0) { process.inputStream.bufferedReader().use { it.readText().trim().take(250) } }
             child = null
             server.accept().use { socket ->
                 check(socket.peerCredentials.uid == 0)

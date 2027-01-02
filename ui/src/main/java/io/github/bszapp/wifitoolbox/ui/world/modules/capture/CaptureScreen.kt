@@ -82,6 +82,7 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
     val accessPoints by model.accessPoints.collectAsStateWithLifecycle()
     val busy = local?.busy?.collectAsStateWithLifecycle()?.value == true
     val backlog = local?.replayBytes?.collectAsStateWithLifecycle()?.value ?: worldCapture?.backlogBytes ?: 0L
+    val skipped = local?.overview?.collectAsStateWithLifecycle()?.value?.skippedBytes ?: worldCapture?.skippedBytes ?: 0L
     val parserOptions = local?.parserOptions ?: worldCapture?.parserOptions
     val localError = local?.errors?.collectAsStateWithLifecycle()?.value?.firstOrNull()
     val list = rememberLazyListState()
@@ -120,7 +121,7 @@ private fun CaptureListContent(initialBssid: String, initialDeviceMac: String, m
                     CaptureAction(Icons.Rounded.FilterList, "筛选") { selector = ""; showFilter = true }
                     if (!busy) CaptureAction(Icons.Rounded.DeleteSweep, "仅清空非握手数据（保留DHCP设备名协商）") { model.clearNonHandshakeData() }
                 })
-            if (parserOptions != null) ParserBacklog(parserOptions, backlog, model::configureParser)
+            if (parserOptions != null) ParserBacklog(parserOptions, backlog, skipped, model::configureParser)
             if (search) SearchBar(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                 inputField = {

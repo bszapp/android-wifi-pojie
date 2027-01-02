@@ -15,7 +15,19 @@
 #include <sys/un.h>
 
 namespace {
-constexpr char device[] = "wftlan0";
+bool validInterfaceName(const char* device) {
+    if (!device) return false;
+    const size_t len = strlen(device);
+    if (len == 0 || len >= IFNAMSIZ) return false;
+    if (!strcmp(device, ".") || !strcmp(device, "..")) return false;
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(device[i]);
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
 
 template<class Body> struct Request {
     nlmsghdr header{};
@@ -86,7 +98,7 @@ bool addAddress(int fd, unsigned index, int family, const char* cidr) {
     return req.transact(fd, v6 ? 3 : 2);
 }
 
-bool configure(const char* ipv4, const char* ipv6) {
+bool configure(const char* device, const char* ipv4, const char* ipv6) {
     const unsigned index = if_nametoindex(device);
     Fd route(socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE));
     if (!index || route.get() < 0) return false;
@@ -134,16 +146,28 @@ bool handOff(int tun, const char* name) {
 }
 }
 
-int createTun(const char* ipv4, const char* ipv6, const char* recipient) {
-    Fd tun(open("/dev/tun", O_RDWR | O_CLOEXEC));
-    ifreq req{};
-    memcpy(req.ifr_name, device, sizeof(device));
-    req.ifr_flags = static_cast<short>(IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL);
-    if (tun.get() < 0 || ioctl(tun.get(), TUNSETIFF, &req)) {
-        perror("create TUN");
+int createTun(const char* device, const char* ipv4, const char* ipv6, const char* recipient) {
+    if (!validInterfaceName(device)) {
+        fputs("接口名无效\n", stderr);
         return 1;
     }
-    if (!configure(ipv4, ipv6)) {
+    if (if_nametoindex(device) != 0) {
+        fprintf(stderr, "接口名已存在：%s\n", device);
+        return 1;
+    }
+    Fd tun(open("/dev/tun", O_RDWR | O_CLOEXEC));
+    ifreq req{};
+    memcpy(req.ifr_name, device, strlen(device) + 1);
+    req.ifr_flags = static_cast<short>(IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL);
+    if (tun.get() < 0 || ioctl(tun.get(), TUNSETIFF, &req)) {
+        if (errno == EEXIST) {
+            fprintf(stderr, "接口名已存在：%s\n", device);
+        } else {
+            perror("create TUN");
+        }
+        return 1;
+    }
+    if (!configure(device, ipv4, ipv6)) {
         perror("configure TUN");
         return 1;
     }

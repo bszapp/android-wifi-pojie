@@ -22,6 +22,6 @@ private:
     int fd;
 };
 
-int createTun(const char* ipv4, const char* ipv6, const char* recipient);
+int createTun(const char* device, const char* ipv4, const char* ipv6, const char* recipient);
 int convert();
 int radioEdge(bool hotspot, const char* mountPid, const char* root, const char* dir, const char* hostPath);

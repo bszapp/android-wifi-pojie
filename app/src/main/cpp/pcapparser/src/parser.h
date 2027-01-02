@@ -4,6 +4,7 @@
 #include "known_keys.h"
 #include "handshake_display.h"
 #include "wire.h"
+#include "input_queue.h"
 
 #include <deque>
 #include <map>
@@ -18,6 +19,8 @@ class Parser {
 public:
     Parser(const std::string &directory, uint64_t disk_limit, uint64_t memory_limit);
     ~Parser();
+    InputQueue input;
+    void events(const std::function<bool(const std::string &)> &deliver);
     void packet(const Packet &packet);
     void import(const std::string &path, uint64_t source);
     void flush();
@@ -28,6 +31,16 @@ public:
     void export_pcap(int fd, const Json &filter);
 private:
     std::mutex mutex_;
+    std::condition_variable event_wakeup_, content_ready_;
+    bool event_dirty_ = true, events_closed_ = false;
+    std::string input_state_ = "current";
+    int64_t unread_ = 0;
+    bool all_types_ = true;
+    void signal_event();
+    void publish_counts();
+    void seed_counts();
+    Json snapshot();
+    int64_t publish_due(int64_t now);
     std::atomic<unsigned> waiting_queries_{0};
     std::condition_variable query_wakeup_;
     Store store_;

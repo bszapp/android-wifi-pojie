@@ -593,6 +593,11 @@ uint64_t Store::resize_disk() {
     return limit;
 }
 void Store::changed(const std::string &entity, const std::string &key, bool removed) {
+    if (entity == "accessPoint") ++points_version;
+    else if (entity == "device") ++devices_version;
+    else if (entity == "handshake") ++handshakes_version;
+    else if (entity == "record") ++records_version;
+    else if (entity == "disconnection") ++disconnections_version;
     sql("INSERT INTO changes(entity,key,removed) VALUES(?,?,?)").bind(1, entity).bind(2, key).bind(3, removed ? 1 : 0).step();
 }
 void Store::packet_priority(int64_t packet, Priority priority) {

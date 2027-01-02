@@ -15,6 +15,7 @@ open class NativePcapQueries(private val parser: NativePcapParser) {
         query("parserOptions", JSONObject()
             .put("showProbeOnly", options.showProbeOnly)
             .put("frameTypes", JSONArray(options.frameTypes))
+            .put("allTypes", options.frameTypes == CaptureFrameTypes.all)
             .put("parseData", options.includesData))
     }
 
@@ -136,7 +137,7 @@ open class NativePcapQueries(private val parser: NativePcapParser) {
 
     fun nonHandshakeBytes(): Long = health().optLong("nonHandshakeBytes")
 
-    fun bytes(): Long = health().optLong("retainedCaptureBytes")
+    fun bytes(): Long = health().optLong("totalCaptureBytes")
 
     fun allAccessPoints(): List<MonitorAccessPoint> {
         val generation = health().optLong("sessionGeneration")
@@ -196,7 +197,7 @@ open class NativePcapQueries(private val parser: NativePcapParser) {
         val header = MonitorModeStatistics(
             sessionGeneration = state.optLong("sessionGeneration"),
             revision = state.optLong("revision"),
-            recordedBytes = state.optLong("retainedCaptureBytes"),
+            recordedBytes = state.optLong("totalCaptureBytes"),
             nonHandshakeBytes = state.optLong("nonHandshakeBytes"),
         )
         return MonitorChangesPage(header, page.optLong("nextAfter", after), changes)

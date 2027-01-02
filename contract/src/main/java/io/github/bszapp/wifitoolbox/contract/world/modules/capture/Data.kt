@@ -42,6 +42,13 @@ data class WorldCaptureState(
     val latestCommunicationId: Long,
     val parserOptions: CaptureParserOptions = CaptureParserOptions(),
     val backlogBytes: Long = 0L,
+    val frameBytes: Map<String, Long> = emptyMap(),
+    val skippedBytes: Long = 0L,
+    val pointsVersion: Long = 0,
+    val devicesVersion: Long = 0,
+    val handshakesVersion: Long = 0,
+    val recordsVersion: Long = 0,
+    val disconnectionsVersion: Long = 0,
 ) : Parcelable
 
 @Parcelize

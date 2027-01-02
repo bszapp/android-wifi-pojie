@@ -38,7 +38,9 @@ private const val MB = CaptureParserOptions.WARNING_BYTES
 @Composable
 internal fun CaptureParserMenu(
     options: CaptureParserOptions?,
+    frameBytes: Map<String, Long>,
     backlogBytes: Long,
+    skippedBytes: Long,
     fileAction: ListPageMenuOption,
     onChange: (CaptureParserOptions) -> Unit,
 ) {
@@ -62,7 +64,7 @@ internal fun CaptureParserMenu(
     ))
     SingleOverlayBottomSheet(show = show, title = "解析范围", enableNestedScroll = true,
         renderInRootScaffold = true, onDismissRequest = { show = false }) {
-        CaptureRangeContent(settings, backlogBytes, onChange)
+        CaptureRangeContent(settings, frameBytes, backlogBytes, skippedBytes, onChange)
     }
 }
 
@@ -80,8 +82,19 @@ private val frameNames = mapOf(
 private val frameGroups = CaptureFrameTypes.ids.groupBy { it.substringBefore('.') }
 private val groupNames = mapOf("management" to "管理帧", "control" to "控制帧", "data" to "数据帧", "other" to "其他帧")
 
+private fun rangeSize(bytes: Long): String = when {
+    bytes >= 1024L * MB -> String.format(Locale.ROOT, "%.1fGB", bytes.toDouble() / (1024L * MB))
+    bytes >= MB -> String.format(Locale.ROOT, "%.1fMB", bytes.toDouble() / MB)
+    bytes >= 1024 -> String.format(Locale.ROOT, "%.1fKB", bytes / 1024.0)
+    else -> "${bytes}B"
+}
+
 @Composable
-private fun CaptureRangeContent(options: CaptureParserOptions, backlog: Long, onChange: (CaptureParserOptions) -> Unit) {
+private fun CaptureRangeContent(
+    options: CaptureParserOptions, frameBytes: Map<String, Long>, backlog: Long, skippedBytes: Long,
+    onChange: (CaptureParserOptions) -> Unit,
+) {
+    fun sizeOf(ids: Collection<String>) = rangeSize(ids.sumOf { frameBytes[it] ?: 0L })
     val selected = options.frameTypes
     val colors = MiuixTheme.colorScheme
     var expanded by remember { mutableStateOf<String?>(null) }
@@ -90,15 +103,15 @@ private fun CaptureRangeContent(options: CaptureParserOptions, backlog: Long, on
     }
     Column(Modifier.fillMaxWidth().heightIn(max = LocalWindowInfo.current.containerDpSize.height * 0.72f),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        TextButton(text = "最小ssid探测", modifier = Modifier.fillMaxWidth(),
+        TextButton(text = "最小ssid探测（${sizeOf(CaptureFrameTypes.minimalSsid)}）", modifier = Modifier.fillMaxWidth(),
             onClick = { change(CaptureFrameTypes.minimalSsid) })
-        TextButton(text = "最小WPA握手量", modifier = Modifier.fillMaxWidth(),
+        TextButton(text = "最小WPA握手量（${sizeOf(CaptureFrameTypes.minimalWpa)}）", modifier = Modifier.fillMaxWidth(),
             onClick = { change(CaptureFrameTypes.minimalWpa) })
-        TextButton(text = "扫描+关联事件+WPA握手", modifier = Modifier.fillMaxWidth(),
+        TextButton(text = "扫描+关联事件+WPA握手（${sizeOf(CaptureFrameTypes.scanAssociationWpa)}）", modifier = Modifier.fillMaxWidth(),
             onClick = { change(CaptureFrameTypes.scanAssociationWpa) })
-        TextButton(text = "全部数据", modifier = Modifier.fillMaxWidth(),
+        TextButton(text = "全部数据（${sizeOf(CaptureFrameTypes.all)}）", modifier = Modifier.fillMaxWidth(),
             onClick = { change(CaptureFrameTypes.all) })
-        if (backlog >= MB) ParserBacklog(options, backlog, onChange)
+        if (backlog >= MB) ParserBacklog(options, backlog, skippedBytes, onChange)
         LazyColumn(Modifier.weight(1f, fill = false)) {
             frameGroups.forEach { (group, ids) ->
                 val count = ids.count(selected::contains)
@@ -113,6 +126,7 @@ private fun CaptureRangeContent(options: CaptureParserOptions, backlog: Long, on
                         Row(Modifier.weight(1f).clickable { expanded = if (expanded == group) null else group }
                             .padding(start = 12.dp, top = 16.dp, bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(groupNames.getValue(group), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                            Text(sizeOf(ids), Modifier.padding(end = 12.dp), color = colors.onSurface, style = MiuixTheme.textStyles.body2)
                             Text("$count/${ids.size}", color = colors.onSurfaceVariantSummary, style = MiuixTheme.textStyles.body2)
                             Text(if (expanded == group) "收起" else "展开", Modifier.padding(start = 12.dp),
                                 style = MiuixTheme.textStyles.body2, color = colors.primary)
@@ -130,6 +144,8 @@ private fun CaptureRangeContent(options: CaptureParserOptions, backlog: Long, on
                         .padding(start = 40.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Text(label, Modifier.weight(1f), style = MiuixTheme.textStyles.body2)
+                        Text(rangeSize(frameBytes[id] ?: 0L), Modifier.padding(horizontal = 8.dp),
+                            style = MiuixTheme.textStyles.body2, color = colors.onSurfaceVariantSummary)
                         Checkbox(state = if (checked) ToggleableState.On else ToggleableState.Off, onClick = null)
                     }
                 }
@@ -141,20 +157,19 @@ private fun CaptureRangeContent(options: CaptureParserOptions, backlog: Long, on
 internal fun LazyListScope.parserBacklogWarning(
     options: CaptureParserOptions,
     backlogBytes: Long,
+    skippedBytes: Long,
     onChange: (CaptureParserOptions) -> Unit,
 ) {
     if (backlogBytes < MB) return
-    item { ParserBacklog(options, backlogBytes, onChange) }
+    item { ParserBacklog(options, backlogBytes, skippedBytes, onChange) }
 }
 
 @Composable
-internal fun ParserBacklog(options: CaptureParserOptions, backlogBytes: Long, onChange: (CaptureParserOptions) -> Unit) {
+internal fun ParserBacklog(options: CaptureParserOptions, backlogBytes: Long, skippedBytes: Long, onChange: (CaptureParserOptions) -> Unit) {
     if (backlogBytes < MB) return
     val colors = MiuixTheme.colorScheme
     Card(Modifier.fillMaxWidth(), cornerRadius = 16.dp, colors = wifiDetailColors()) {
-        val mb = backlogBytes.toDouble() / MB
-        val size = if (mb >= 1024) String.format(Locale.ROOT, "%.1fGB", mb / 1024)
-            else String.format(Locale.ROOT, "%.1fMB", mb)
+        val size = rangeSize(backlogBytes)
         val link = TextLinkStyles(SpanStyle(color = colors.primary, fontWeight = FontWeight.SemiBold,
             textDecoration = TextDecoration.Underline))
         Text(buildAnnotatedString {
@@ -165,6 +180,8 @@ internal fun ParserBacklog(options: CaptureParserOptions, backlogBytes: Long, on
                     onChange(options.copy(frameTypes = CaptureFrameTypes.scanAssociationWpa))
                 }) { append("跳过通信数据解析") }
                 append("以节约性能")
+            } else {
+                append("，已跳过${rangeSize(skippedBytes)}")
             }
         }, Modifier.fillMaxWidth().background(colors.error.copy(alpha = 0.09f)).padding(12.dp),
             style = MiuixTheme.textStyles.body2, color = colors.onSurface)

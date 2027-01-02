@@ -72,7 +72,7 @@ import io.github.bszapp.wifitoolbox.contract.world.flow.WorldManagedInputState
 import io.github.bszapp.wifitoolbox.contract.world.WorldSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.conflate
@@ -148,6 +148,8 @@ internal fun WorldCapturePanel(
     }
     LaunchedEffect(module.id, active, controller) {
         if (!active) return@LaunchedEffect
+        var loadedPoints: Pair<Long,Long>? = null
+        var loadedBytes: Pair<Long,Long>? = null
         controller.moduleChanges
             .filter { it.moduleId == module.id }
             .onStart { emit(io.github.bszapp.wifitoolbox.contract.world.WorldModuleChange(module.id, -1L)) }
@@ -155,29 +157,23 @@ internal fun WorldCapturePanel(
             .collect {
             try {
                 val state = refreshState()
-                accessPoints = client.accessPoints(state.communicationSession)
-                nonHandshakeBytes = if (state.communicationSession == 0L) 0L else runCatching {
-                    client.nonHandshakeBytes()
-                }.getOrDefault(0L)
+                val points = state.communicationSession to state.pointsVersion
+                if (loadedPoints != points) {
+                    accessPoints = client.accessPoints(state.communicationSession)
+                    loadedPoints = points
+                }
+                val bytes = state.communicationSession to state.bytes
+                if (loadedBytes != bytes) {
+                    nonHandshakeBytes = if (state.communicationSession == 0L) 0L else runCatching {
+                        client.nonHandshakeBytes()
+                    }.getOrDefault(0L)
+                    loadedBytes = bytes
+                }
                 error = null
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 error = failure.message ?: "读取录制状态失败"
-            }
-        }
-    }
-    // 只在扫描尚未结束时补读状态。即使结束通知与页面切换重叠，也能退出刷新状态。
-    LaunchedEffect(client, active, capture?.scanning) {
-        if (!active) return@LaunchedEffect
-        while (capture?.scanning == true) {
-            delay(850)
-            try {
-                refreshState()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                error = failure.message ?: "读取监听扫描状态失败"
             }
         }
     }
@@ -265,9 +261,7 @@ internal fun WorldCapturePanel(
             detailPoints = emptyList()
             return@LaunchedEffect
         }
-        controller.moduleChanges
-            .filter { it.moduleId == module.id }
-            .onStart { emit(io.github.bszapp.wifitoolbox.contract.world.WorldModuleChange(module.id, -1L)) }
+        snapshotFlow { Triple(latestCapture?.communicationSession, latestCapture?.devicesVersion, latestAccessPoints) }
             .conflate()
             .collect {
                 val state = latestCapture ?: return@collect
@@ -286,9 +280,7 @@ internal fun WorldCapturePanel(
             disconnectionRecords = emptyList()
             return@LaunchedEffect
         }
-        controller.moduleChanges
-            .filter { it.moduleId == module.id }
-            .onStart { emit(io.github.bszapp.wifitoolbox.contract.world.WorldModuleChange(module.id, -1L)) }
+        snapshotFlow { latestCapture?.communicationSession to latestCapture?.disconnectionsVersion }
             .conflate()
             .collect {
                 disconnectionRecords = client.disconnections(latestCapture?.communicationSession ?: 0L)
@@ -322,7 +314,7 @@ internal fun WorldCapturePanel(
         WorldToolbarButton(ListToolbarAction.CAPTURE, current != null) {
             navigator.push(Route.Capture(module = module.id))
         }
-        CaptureParserMenu(parserOptions, parserBacklog,
+        CaptureParserMenu(parserOptions, current?.frameBytes.orEmpty(), parserBacklog, current?.skippedBytes ?: 0L,
             ListPageMenuOption("export", ListToolbarAction.EXPORT.description, enabled = (current?.bytes ?: 0L) > 0L) {
                 export.launch("监听-${module.id}.pcap")
             }, ::configureParser)
@@ -360,7 +352,7 @@ internal fun WorldCapturePanel(
     }) { modifier, padding ->
         LazyColumn(modifier, contentPadding = PaddingValues(start = 12.dp, end = 12.dp,
             top = padding.calculateTopPadding(), bottom = bottom + 160.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (parserOptions != null) parserBacklogWarning(parserOptions, parserBacklog, ::configureParser)
+            if (parserOptions != null) parserBacklogWarning(parserOptions, parserBacklog, current?.skippedBytes ?: 0L, ::configureParser)
             current?.errors?.forEach { (source, reason) -> item { BasicComponent(title = source, summary = reason) } }
             error?.let { item { BasicComponent(title = "读取失败", summary = it) } }
             if (module.status != ModuleStatus.WORKING || current?.recording == true) item {
@@ -394,9 +386,7 @@ internal fun WorldCapturePanel(
             onOpenCommunication = openCommunication, deviceDetailContent = { ap, device ->
                 var liveRecords by remember(ap.bssid, device.mac, current?.communicationSession) { mutableStateOf(device.handshakes) }
                 LaunchedEffect(ap.bssid, device.mac, controller, current?.communicationSession) {
-                    controller.moduleChanges
-                        .filter { it.moduleId == module.id }
-                        .onStart { emit(io.github.bszapp.wifitoolbox.contract.world.WorldModuleChange(module.id, -1L)) }
+                    snapshotFlow { latestCapture?.handshakesVersion }
                         .conflate()
                         .collect {
                             liveRecords = client.handshakes(

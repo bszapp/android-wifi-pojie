@@ -1,5 +1,5 @@
 # Run from the repository root after preparing the UI QA Kotlin compiler classpath.
-param([switch]$Encrypted)
+param([switch]$Encrypted, [string]$Baseline)
 $ErrorActionPreference = "Stop"
 $prefix = 'io/github/bszapp/wifitoolbox'
 $c = "contract/src/main/java/$prefix/contract/world/modules/capture"
@@ -86,6 +86,14 @@ for mode, first in (("file", 1), ("live", 2)):
 PY
     exit
 fi
+if [[ -n "$baseline" ]]; then
+    for version in before after; do
+        lib="$b"
+        if [[ "$version" == before ]]; then lib="$baseline"; fi
+        LD_LIBRARY_PATH="$lib" java -Djava.io.tmpdir=$tmp --add-opens java.base/java.io=ALL-UNNAMED -cp classes:kotlin.jar:json.jar io.github.bszapp.wifitoolbox.ui.world.modules.capture.RangeBenchmarkKt "$lib/libadapter.so" "$version"
+    done
+    exit
+fi
 java -Djava.io.tmpdir=$tmp --add-opens java.base/java.io=ALL-UNNAMED -cp classes:kotlin.jar:json.jar io.github.bszapp.wifitoolbox.ui.world.modules.capture.RangeBenchmarkKt $b/libadapter.so
 python3 - "$tmp" <<'PY'
 import sys, sqlite3, pathlib
@@ -105,6 +113,10 @@ for db in files:
 print("sqlite: all 8 databases verified by subtype and timestamp")
 PY
 '@
+if ($Baseline) {
+    if ($Baseline -notmatch '^/var/tmp/wft-range-before-[a-zA-Z0-9]+$') { throw 'Invalid benchmark directory' }
+    $linux = "baseline=$Baseline`n" + $linux
+}
 if ($Encrypted) { $linux = "test_mode=encrypted`n" + $linux }
 $command = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($linux.Replace([string][char]13,'')))
 & wsl.exe -d Ubuntu-24.04 -- bash -c "echo $command | base64 -d | bash"

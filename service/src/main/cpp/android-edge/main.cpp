@@ -37,8 +37,8 @@ int main(int argc, char** argv) {
     if (argc == 6 && getuid() == 0 && (!strcmp(argv[1], "station") || !strcmp(argv[1], "hotspot"))) {
         return radioEdge(!strcmp(argv[1], "hotspot"), argv[2], argv[3], argv[4], argv[5]);
     }
-    if (argc == 5 && !strcmp(argv[1], "access") && getuid() == 0) {
-        return createTun(argv[2], argv[3], argv[4]);
+    if (argc == 6 && !strcmp(argv[1], "access") && getuid() == 0) {
+        return createTun(argv[2], argv[3], argv[4], argv[5]);
     }
     if (argc == 3 && !strcmp(argv[1], "convert")) {
         if (!assumeAppIdentity(argv[2])) {

@@ -20,6 +20,12 @@ typedef struct pcapparser_session pcapparser_session;
 /* disk_limit_bytes=0 tracks session bytes plus current filesystem available bytes. */
 PCAPPARSER_API pcapparser_session *pcapparser_open(const char *directory,
     uint64_t disk_limit_bytes, uint64_t memory_limit_bytes, char **error);
+typedef int (*pcapparser_event_sink)(void *context, const char *state);
+PCAPPARSER_API int pcapparser_events(pcapparser_session *, pcapparser_event_sink, void *, char **);
+/* File-backed deferred offers may pass just the prefix through the MAC header. */
+PCAPPARSER_API int pcapparser_offer(pcapparser_session *, const char *type, uint64_t source,
+    uint64_t timestamp, uint32_t link, uint32_t original, int fd, int64_t offset,
+    const void *bytes, size_t length, size_t captured, int defer, int *sent, char **error);
 PCAPPARSER_API int pcapparser_packet(pcapparser_session *session, uint64_t source,
     uint64_t timestamp_ns, uint32_t link_type, uint32_t original_length,
     const void *bytes, size_t length, char **error);

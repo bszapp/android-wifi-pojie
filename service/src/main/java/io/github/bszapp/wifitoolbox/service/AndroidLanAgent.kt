@@ -22,6 +22,7 @@ internal fun NetworkFlow.cidr(v6: Boolean): String {
 /** 作为底层网络交给系统选择。上层VPN自行决定代理哪些应用和地址。 */
 internal class AndroidLanAgent private constructor(
     private val flow: NetworkFlow,
+    private val interfaceName: String,
     private val agent: NetworkAgent,
     private val handler: HandlerThread,
     private var dns: List<String>,
@@ -29,7 +30,7 @@ internal class AndroidLanAgent private constructor(
     fun updateDns() {
         val servers = flow.router.dnsServers()
         if (servers == dns) return
-        agent.sendLinkProperties(properties(flow, servers))
+        agent.sendLinkProperties(properties(flow, interfaceName, servers))
         dns = servers
     }
 
@@ -38,12 +39,10 @@ internal class AndroidLanAgent private constructor(
     }
 
     companion object {
-        private const val IFACE = "wftlan0"
-
-        private fun properties(flow: NetworkFlow, dns: List<String>): LinkProperties {
+        private fun properties(flow: NetworkFlow, interfaceName: String, dns: List<String>): LinkProperties {
             val link = LinkProperties()
             val type = LinkProperties::class.java
-            type.getMethod("setInterfaceName", String::class.java).invoke(link, IFACE)
+            type.getMethod("setInterfaceName", String::class.java).invoke(link, interfaceName)
             type.getMethod("setMtu", Integer.TYPE).invoke(link, 1500)
             for (v6 in listOf(false, true)) {
                 val address = LinkAddress::class.java.getConstructor(String::class.java).newInstance(flow.cidr(v6))
@@ -51,7 +50,7 @@ internal class AndroidLanAgent private constructor(
                 val prefix = IpPrefix::class.java.getConstructor(String::class.java)
                     .newInstance(if (v6) "::/0" else "0.0.0.0/0")
                 val route = RouteInfo::class.java.getConstructor(IpPrefix::class.java, InetAddress::class.java,
-                    String::class.java).newInstance(prefix, null, IFACE)
+                    String::class.java).newInstance(prefix, null, interfaceName)
                 type.getMethod("addRoute", RouteInfo::class.java).invoke(link, route)
             }
             for (server in dns) type.getMethod("addDnsServer", InetAddress::class.java)
@@ -89,12 +88,12 @@ internal class AndroidLanAgent private constructor(
             return type.getMethod("getSystemContext").invoke(thread) as Context
         }
 
-        fun connect(flow: NetworkFlow): AndroidLanAgent {
+        fun connect(flow: NetworkFlow, interfaceName: String): AndroidLanAgent {
             val thread = HandlerThread("world-android-lan").apply { start() }
             val dns = flow.router.dnsServers()
             val init = FutureTask {
                 object : NetworkAgent(context(), thread.looper, "WorldLAN", capabilities(),
-                    properties(flow, dns), 75, config(), null) {}
+                    properties(flow, interfaceName, dns), 75, config(), null) {}
             }
             try {
                 Handler(thread.looper).post(init)
@@ -102,7 +101,7 @@ internal class AndroidLanAgent private constructor(
                 agent.register()
                 try {
                     agent.markConnected()
-                    return AndroidLanAgent(flow, agent, thread, dns)
+                    return AndroidLanAgent(flow, interfaceName, agent, thread, dns)
                 } catch (e: Throwable) {
                     agent.unregister()
                     throw e

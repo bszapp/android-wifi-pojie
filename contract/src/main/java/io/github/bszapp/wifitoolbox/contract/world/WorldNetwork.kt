@@ -50,6 +50,26 @@ data class NetworkSegment(val ipv4: String, val ipv6: String, val enabled: Boole
     }
 }
 
+const val DEFAULT_NETWORK_ACCESS_INTERFACE = "tun1"
+
+fun validateNetworkInterfaceName(name: String): String {
+    val trimmed = name.trim()
+    require(trimmed.length in 1..15) { "接口名长度应为1至15个字符" }
+    require(trimmed != "." && trimmed != "..") { "接口名无效" }
+    require(trimmed.matches(Regex("[a-zA-Z0-9._-]+"))) { "接口名仅支持字母、数字、点、下划线和连字符" }
+    return trimmed
+}
+
+/** 网络接入器配置：默认创建tun1，可自定义接口名并在启动和改名时检查重名。 */
+@Parcelize
+data class NetworkAccessConfig(
+    val interfaceName: String = DEFAULT_NETWORK_ACCESS_INTERFACE,
+) : WorldConfiguration {
+    init {
+        require(validateNetworkInterfaceName(interfaceName) == interfaceName) { "接口名无效" }
+    }
+}
+
 /** 网络导出器配置：外连套接字先降权到目标UID，使其受该UID的VPN与网络策略管辖。 */
 @Parcelize
 data class NetworkConverterConfig(

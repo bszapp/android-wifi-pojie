@@ -53,6 +53,7 @@ class ToolboxApp : Application(), IAppController {
         get() = normalStartupStarted
 
     private lateinit var processLauncher: ProcessLauncher
+    @Volatile private var androidApiClient: io.github.bszapp.wifitoolbox.tools.AndroidApiClient? = null
     private var shellStartupScript: ShellStartupScript? = null
     private lateinit var worldController: io.github.bszapp.wifitoolbox.world.WorldController
     override val world: io.github.bszapp.wifitoolbox.contract.world.IWorldController
@@ -66,6 +67,24 @@ class ToolboxApp : Application(), IAppController {
     private lateinit var wifiQrCameraController: io.github.bszapp.wifitoolbox.camera.WifiQrCameraController
     override val wifiQrCamera: io.github.bszapp.wifitoolbox.contract.camera.IWifiQrCameraController
         get() = wifiQrCameraController
+
+    @Suppress("DEPRECATION")
+    override suspend fun savedWifiConfigurations(): List<android.net.wifi.WifiConfiguration> =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val bytes = androidApiClient?.getSavedWifiList() ?: return@withContext emptyList()
+            val parcel = android.os.Parcel.obtain()
+            try {
+                parcel.unmarshall(bytes, 0, bytes.size)
+                parcel.setDataPosition(0)
+                @Suppress("UNCHECKED_CAST")
+                val creator = android.net.wifi.WifiConfiguration::class.java
+                    .getField("CREATOR")
+                    .get(null) as android.os.Parcelable.Creator<android.net.wifi.WifiConfiguration>
+                parcel.createTypedArrayList(creator).orEmpty()
+            } finally {
+                parcel.recycle()
+            }
+        }
     override lateinit var runtimeUpdates: io.github.bszapp.wifitoolbox.contract.startup.IRuntimeUpdateController
         private set
     override lateinit var settings: SettingsManager
@@ -221,6 +240,7 @@ class ToolboxApp : Application(), IAppController {
                 )
             },
             onServiceConnected = { service, client ->
+                androidApiClient = client
                 worldController.connect(service)
                 wifiQrCameraController.connect(service)
                 serviceLogController.connect(service)
@@ -230,6 +250,7 @@ class ToolboxApp : Application(), IAppController {
                 hashcatController.connect(service)
             },
             onServiceDisconnected = {
+                androidApiClient = null
                 worldController.disconnect()
                 wifiQrCameraController.disconnect()
                 serviceLogController.disconnect()

@@ -5,9 +5,8 @@ import android.util.Base64
 import io.github.bszapp.wifitoolbox.contract.world.modules.capture.NativePcapParser
 import org.json.JSONObject
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 /** 原生会话的后台通知与已知凭据桥接，不依赖界面查询或继续收包。 */
 internal class NativeCaptureSession(
@@ -20,21 +19,22 @@ internal class NativeCaptureSession(
     data class Snapshot(
         val session: Long, val latestId: Long, val bytes: Long,
         val accessPoints: Int, val disconnections: Int, val revision: Long, val historyBytes: Long,
+        val frameBytes: Map<String, Long>, val skippedBytes: Long,
+        val backlogBytes: Long, val pointsVersion: Long, val devicesVersion: Long,
+        val handshakesVersion: Long, val recordsVersion: Long, val disconnectionsVersion: Long,
     )
     @Volatile var snapshot: Snapshot? = null
         private set
     val queries = NativeCaptureQueries(parser)
     private val closed = AtomicBoolean()
     private val started = AtomicBoolean()
-    private val resolving = AtomicBoolean()
-    private val credentialVersion = AtomicLong()
-    private var appliedCredentialVersion = 0L
+    // Both flags are confined to notifications, including worker completion.
+    private var resolving = false
+    private var requestedAgain = false
     private var savedNetworkFingerprint: String? = null
-    private var lastFingerprintCheck = 0L
     private var credentialAfter: String? = null
-    private var lastState: String? = null
     private val errors = mutableMapOf<String, String>()
-    private val notifications = Executors.newSingleThreadScheduledExecutor { task ->
+    private val notifications = Executors.newSingleThreadExecutor { task ->
         Thread(task, "native-capture-notify").apply { isDaemon = true }
     }
     private val credentials = Executors.newSingleThreadExecutor { task ->
@@ -47,54 +47,58 @@ internal class NativeCaptureSession(
         check(!closed.get()) { "原生解析会话已关闭" }
         if (started.compareAndSet(false, true)) {
             query("beginLive")
+            updateInput(inputState(), 0L)
             savedNetworkFingerprint = runCatching { fingerprint(savedNetworks()) }.getOrNull()
-            notifications.scheduleWithFixedDelay(::poll, 0, 60, TimeUnit.MILLISECONDS)
+            parser.subscribe({ data ->
+                postNotification { receive(data) }
+            }, { error ->
+                if (!closed.get()) onError("接收解析事件", error)
+            })
         }
     }
 
-    fun savedNetworksChanged() {
-        check(!closed.get()) { "原生解析会话已关闭" }
-        credentialVersion.incrementAndGet()
+    private fun postNotification(action: () -> Unit) {
+        if (closed.get()) return
+        try {
+            notifications.execute { if (!closed.get()) action() }
+        } catch (error: RejectedExecutionException) {
+            if (!closed.get()) throw error
+        }
     }
+
+    fun savedNetworksChanged() = postNotification { refreshCredentialFingerprint() }
 
     private fun query(operation: String, request: JSONObject = JSONObject()): JSONObject =
         JSONObject(parser.queryJson(request.put("op", operation).toString()))
 
-    private fun poll() {
+    fun updateInput(state: String, unread: Long) {
+        if (!closed.get()) query("inputState", JSONObject().put("state", state).put("unread", unread))
+    }
+
+    private fun receive(data: String) {
         if (closed.get()) return
         try {
-            refreshCredentialFingerprint()
-            val version = credentialVersion.get()
-            if (appliedCredentialVersion != version) {
-                parser.invalidateCredentials()
-                appliedCredentialVersion = version
-                credentialAfter = null
-            }
-            val state = query("health", JSONObject().put("inputState", inputState())
-                .put("nowUnixMillis", System.currentTimeMillis()))
+            val state = JSONObject(data)
+            val previous = snapshot
+            val previousError = analysisError
             snapshot = Snapshot(state.getLong("sessionGeneration"), state.getLong("latestCommunicationId"),
-                state.optLong("retainedCaptureBytes"), state.optInt("accessPointCount"),
-                state.optInt("disconnectionCount"), state.optLong("revision"), state.optLong("historyBytes"))
-            val failures = listOf("historyError", "contentError", "metadataError")
+                state.optLong("totalCaptureBytes"), state.optInt("accessPointCount"),
+                state.optInt("disconnectionCount"), state.optLong("revision"), state.optLong("historyBytes"),
+                state.getJSONObject("frameBytes").let { sizes -> sizes.keys().asSequence().associateWith { sizes.getLong(it) } },
+                state.getLong("skippedBytes"), state.optLong("backlogBytes"), state.optLong("pointsVersion"), state.optLong("devicesVersion"),
+                state.optLong("handshakesVersion"), state.optLong("recordsVersion"), state.optLong("disconnectionsVersion"))
+            val failures = listOf("historyError", "contentError", "metadataError", "inputError")
                 .map { state.getString(it) }.filter(String::isNotEmpty)
             analysisError = failures.takeIf { it.isNotEmpty() }?.joinToString("；")
-            val signature = listOf("sessionGeneration", "revision", "historyBytes", "historyPending", "contentPending", "metadataPending")
-                .joinToString(":") { state.get(it).toString() } + ":" + analysisError.orEmpty()
-            if (signature != lastState) {
-                lastState = signature
-                if (!closed.get()) onChanged()
-            }
+            if ((previous != snapshot || previousError != analysisError) && !closed.get()) onChanged()
             synchronized(errors) { errors.remove("读取原生解析状态") }
-            requestCredentials()
+            if (state.optBoolean("needsNetworks")) requestCredentials()
         } catch (error: Exception) {
             report("读取原生解析状态", error)
         }
     }
 
     private fun refreshCredentialFingerprint() {
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastFingerprintCheck < 1000L) return
-        lastFingerprintCheck = now
         val current = try {
             fingerprint(savedNetworks())
         } catch (error: Exception) {
@@ -102,9 +106,11 @@ internal class NativeCaptureSession(
             return
         }
         synchronized(errors) { errors.remove("读取已保存网络变更") }
-        val previous = savedNetworkFingerprint
-        if (previous != null && previous != current) credentialVersion.incrementAndGet()
-        savedNetworkFingerprint = current
+        if (savedNetworkFingerprint != current) {
+            parser.invalidateCredentials()
+            credentialAfter = null
+            savedNetworkFingerprint = current
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -120,7 +126,12 @@ internal class NativeCaptureSession(
         .joinToString("\u0001")
 
     private fun requestCredentials() {
-        if (!resolving.compareAndSet(false, true)) return
+        if (resolving) {
+            requestedAgain = true
+            return
+        }
+        resolving = true
+        requestedAgain = false
         try {
             val request = JSONObject().put("limit", 50)
             credentialAfter?.let { request.put("after", it) }
@@ -128,7 +139,7 @@ internal class NativeCaptureSession(
             credentialAfter = if (page.isNull("nextAfter")) null else page.getString("nextAfter")
             val values = page.getJSONArray("values")
             if (values.length() == 0) {
-                resolving.set(false)
+                resolving = false
                 return
             }
             credentials.execute {
@@ -161,11 +172,17 @@ internal class NativeCaptureSession(
                 } catch (error: Exception) {
                     report("更新原生解析已知凭据", error)
                 } finally {
-                    resolving.set(false)
+                    postNotification {
+                        resolving = false
+                        if (requestedAgain || credentialAfter != null) {
+                            try { requestCredentials() }
+                            catch (error: Exception) { report("读取原生解析状态", error) }
+                        }
+                    }
                 }
             }
         } catch (error: Exception) {
-            resolving.set(false)
+            resolving = false
             throw error
         }
     }

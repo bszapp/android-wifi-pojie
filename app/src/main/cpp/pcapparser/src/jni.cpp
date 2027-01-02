@@ -1,6 +1,7 @@
 #include "pcapparser.h"
 
 #include <jni.h>
+#include <algorithm>
 #include <codecvt>
 #include <locale>
 #include <memory>
@@ -27,7 +28,67 @@ template<typename F> auto guarded(JNIEnv *env, F fn) -> decltype(fn()) {
     try { return fn(); } catch (const std::exception &error) { failure(env, error.what()); return {}; }
 }
 }
+struct EventSink { JNIEnv *env; jobject consumer; jmethodID method; };
+static int dispatch_event(void *context, const char *json) {
+    auto &sink = *static_cast<EventSink *>(context);
+    jstring value = sink.env->NewStringUTF(json);
+    if (!value) return 0;
+    sink.env->CallVoidMethod(sink.consumer,sink.method,value);
+    sink.env->DeleteLocalRef(value);
+    return !sink.env->ExceptionCheck();
+}
 extern "C" {
+JNIEXPORT void JNICALL Java_io_github_bszapp_wifitoolbox_contract_world_modules_capture_NativePcapParser_listen(JNIEnv *env, jclass, jlong handle, jobject consumer) {
+    auto method = env->GetMethodID(env->GetObjectClass(consumer),"accept","(Ljava/lang/Object;)V");
+    if (!method) return;
+    EventSink sink{env,consumer,method};
+    char *error = nullptr;
+    int result = pcapparser_events(session(handle), dispatch_event, &sink, &error);
+    check(env,result,error);
+}
+JNIEXPORT jboolean JNICALL Java_io_github_bszapp_wifitoolbox_contract_world_modules_capture_NativePcapParser_offerFrame(
+    JNIEnv *env, jclass, jlong handle, jstring type, jlong source, jlong timestamp, jint link, jint original,
+    jbyteArray bytes, jint length, jobject descriptor, jlong offset, jboolean defer) {
+    return guarded(env, [&]() -> jboolean {
+        if (!bytes || length < 0 || length > env->GetArrayLength(bytes) || original < length ||
+            timestamp < 0 || length > 16*1024*1024) throw std::invalid_argument("invalid input");
+        int fd = -1;
+        if (descriptor) {
+#ifdef __ANDROID__
+            auto field = env->GetFieldID(env->GetObjectClass(descriptor),"descriptor","I");
+#else
+            auto field = env->GetFieldID(env->GetObjectClass(descriptor),"fd","I");
+#endif
+            if (!field) return JNI_FALSE;
+            fd = env->GetIntField(descriptor,field);
+        }
+        // Seekable files only need a prefix for statistics. Never expose a dummy
+        // pointer with a claimed full-packet length to the native reader.
+        jbyte prefix[96];
+        std::vector<jbyte> payload;
+        jbyte *data = prefix;
+        jsize size = length;
+        if (defer && fd >= 0 && offset >= 0) {
+            size = std::min<jsize>(length, sizeof(prefix));
+            if (size) env->GetByteArrayRegion(bytes, 0, size, prefix);
+            if (env->ExceptionCheck()) return JNI_FALSE;
+            if (link == 127 && size >= 8) {
+                const auto rt = uint8_t(prefix[2]) | (uint8_t(prefix[3]) << 8);
+                size = std::min<jsize>(length, rt + 24);
+            }
+        }
+        if (size > jsize(sizeof(prefix)) || !defer || fd < 0 || offset < 0) {
+            if (size > jsize(sizeof(prefix))) { payload.resize(size); data = payload.data(); }
+            if (size) env->GetByteArrayRegion(bytes, 0, size, data);
+            if (env->ExceptionCheck()) return JNI_FALSE;
+        }
+        int sent = 0; char *error = nullptr;
+        int result = pcapparser_offer(session(handle),text(env,type).c_str(),source,timestamp,link,original,fd,offset,
+            data,size,length,defer,&sent,&error);
+        check(env,result,error);
+        return sent ? JNI_TRUE : JNI_FALSE;
+    });
+}
 JNIEXPORT jlong JNICALL Java_io_github_bszapp_wifitoolbox_contract_world_modules_capture_NativePcapParser_open(JNIEnv *env, jobject, jstring path, jlong disk, jlong memory) {
     return guarded(env, [&]() -> jlong { if (disk < 0 || memory < 0) throw std::invalid_argument("negative quota"); char *error = nullptr; auto *result = pcapparser_open(text(env, path).c_str(), uint64_t(disk), uint64_t(memory), &error); check(env, result ? 0 : -1, error); return reinterpret_cast<jlong>(result); });
 }

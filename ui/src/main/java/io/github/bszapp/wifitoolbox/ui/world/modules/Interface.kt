@@ -83,8 +83,11 @@ private object AndroidAccessDeviceUi : WorldModuleUi {
 
     @Composable
     override fun EditorProperties(module: WorldModule, update: (WorldConfiguration) -> Unit) {
-        if (module.configuration is io.github.bszapp.wifitoolbox.contract.world.NetworkSegment) {
-            io.github.bszapp.wifitoolbox.ui.world.modules.cardManager.DownstreamSettings(module, update)
+        when (val config = module.configuration) {
+            is io.github.bszapp.wifitoolbox.contract.world.NetworkAccessConfig -> AccessSettings(config, update)
+            is io.github.bszapp.wifitoolbox.contract.world.NetworkSegment ->
+                io.github.bszapp.wifitoolbox.ui.world.modules.cardManager.DownstreamSettings(module, update)
+            else -> Unit
         }
     }
 }

@@ -34,6 +34,22 @@ pcapparser_session *pcapparser_open(const char *directory, uint64_t disk, uint64
     catch (const std::exception &e) { error(out, e.what()); return nullptr; }
     catch (...) { error(out, "unknown parser open error"); return nullptr; }
 }
+int pcapparser_events(pcapparser_session *s, pcapparser_event_sink sink, void *context, char **out) {
+    return invoke(s, out, [&](pcap::Parser &parser) {
+        if (!sink) throw std::invalid_argument("missing event consumer");
+        parser.events([&](const std::string &value){ return sink(context,value.c_str()) != 0; });
+    });
+}
+int pcapparser_offer(pcapparser_session *s, const char *type, uint64_t source, uint64_t timestamp,
+    uint32_t link, uint32_t original, int fd, int64_t offset, const void *bytes, size_t length,
+    size_t captured, int defer, int *sent, char **out) {
+    return invoke(s, out, [&](pcap::Parser &parser) {
+        if (!type || !sent || (!bytes && length) || captured > pcap::max_packet_size || original < captured ||
+            length > captured || (length != captured && (!defer || fd < 0 || offset < 0)))
+            throw std::invalid_argument("invalid input frame");
+        *sent = parser.input.offer(type,source,timestamp,link,original,fd,offset,pcap::View(bytes,length),captured,defer);
+    });
+}
 int pcapparser_packet(pcapparser_session *session, uint64_t source, uint64_t timestamp, uint32_t link, uint32_t original, const void *bytes, size_t length, char **out) {
     return invoke(session, out, [&](pcap::Parser &parser) {
         if ((!bytes && length) || length > pcap::max_packet_size) throw std::invalid_argument("invalid packet buffer");

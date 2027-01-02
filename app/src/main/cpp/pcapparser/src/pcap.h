@@ -13,6 +13,7 @@ struct Packet {
     uint32_t link_type = 127;
     uint32_t original_length = 0;
     Bytes bytes;
+    bool queued = false; // input already captured the per-device frame statistics
 };
 void read_pcap(const std::string &path, uint64_t source, const std::function<void(Packet)> &consumer);
 Bytes pcap_header(uint32_t link_type);

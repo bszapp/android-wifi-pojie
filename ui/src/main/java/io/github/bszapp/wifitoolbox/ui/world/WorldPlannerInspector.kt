@@ -212,6 +212,9 @@ private fun BlueprintProperties(device: BeltDevice) {
             Caption(config.ipv4)
             Caption(config.ipv6, lines = 3)
         }
+        is NetworkAccessConfig -> {
+            Caption("接口名${config.interfaceName}", bold = true)
+        }
         is NetworkConverterConfig -> {
             Caption(if (config.enabled) "下游网段" else "下游已关闭", bold = true)
             Caption("目标UID${config.uid}", bold = true)

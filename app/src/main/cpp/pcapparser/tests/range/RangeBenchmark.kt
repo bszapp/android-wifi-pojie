@@ -7,6 +7,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import kotlin.system.measureNanoTime
+import org.json.JSONObject
 
 private const val MB = 1048576L
 private const val COUNT = 20000
@@ -15,11 +16,11 @@ private val all = CaptureFrameTypes.all
 private val management = CaptureFrameTypes.management
 
 /** Classic PCAP. Every 20 packets contain two management, two control and sixteen data frames. */
-private fun generate(file: File) = file.outputStream().buffered().use { stream ->
+private fun generate(file: File, count: Int = COUNT) = file.outputStream().buffered().use { stream ->
     val header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
     header.putInt(0xa1b2c3d4.toInt()).putShort(2).putShort(4).putLong(0).putInt(65535).putInt(105)
     stream.write(header.array())
-    repeat(COUNT) { i ->
+    repeat(count) { i ->
         val kind = i % 20
         val frame = when (kind) {
             0 -> ByteArray(44).also {
@@ -50,7 +51,90 @@ private fun generate(file: File) = file.outputStream().buffered().use { stream -
     }
 }
 
-private fun trial(file: File, label: String, range: Set<String>, resume: Boolean = false): Long {
+private fun verifyTotals(parser: NativePcapParser, count: Int = COUNT) {
+    fun read(request: String) = JSONObject(parser.queryJson(request))
+    val state = read("""{"op":"health"}""")
+    check(state.getLong("totalPackets") == count.toLong())
+    val totals = state.getJSONObject("frameBytes")
+    val packets = state.getJSONObject("framePackets")
+    check(totals.getLong("control.13") == count.toLong())
+    check(packets.getLong("control.13") == count / 10L)
+    check(totals.getLong("data.8") == count * 12L / 20 * DATA)
+    val points = read("""{"op":"accessPoints"}""").getJSONArray("values")
+    check(points.length() == 12)
+    var seen = 0L
+    for (i in 0 until points.length()) {
+        val ap = points.getJSONObject(i)
+        val bssid = ap.getString("bssid")
+        val devices = read("""{"op":"devices","bssid":"$bssid"}""").getJSONArray("values")
+        check(devices.length() == 1 && ap.getInt("deviceCount") == 1)
+        val device = devices.getJSONObject(0)
+        check(device.getString("mac") == "02:00:00:00:02:01")
+        val groups = device.getJSONArray("frameGroups")
+        val cycles = (count / 20 + 11 - i) / 12L
+        val expected = mapOf("management.8" to (cycles to cycles * 44), "management.1" to (cycles to cycles * 30),
+            "data.8" to (cycles*12 to cycles*12*DATA), "data.0" to (cycles*4 to cycles*4*DATA))
+        val actual = mutableMapOf<String,Pair<Long,Long>>()
+        for (g in 0 until groups.length()) {
+            val group = groups.getJSONObject(g)
+            val sub = group.getJSONArray("subtypes")
+            var size = 0L
+            var number = 0L
+            for (j in 0 until sub.length()) {
+                val value = sub.getJSONObject(j)
+                val pair = value.getLong("packetCount") to value.getLong("byteCount")
+                actual[value.getString("id")] = pair
+                number += pair.first
+                size += pair.second
+            }
+            check(group.getLong("packetCount") == number && group.getLong("byteCount") == size)
+            seen += number
+        }
+        check(actual == expected) { "$bssid $actual != $expected" }
+    }
+    check(seen == count * 18L / 20)
+}
+
+private fun emptyRange(file: File, live: Boolean, before: Boolean, count: Int): Double {
+    val dir = Files.createTempDirectory("empty-range").toFile()
+    NativePcapParser(dir.absolutePath, 0, 0).use { parser ->
+        if (live) parser.queryJson("""{"op":"beginLive"}""")
+        DeferredPcapInput(parser, dir).use { input ->
+            val queries = NativePcapQueries(parser)
+            input.configure(CaptureParserOptions(frameTypes = emptySet()), queries)
+            val elapsed = measureNanoTime {
+                file.inputStream().use { fd ->
+                    if (!live) {
+                        val reader = PcapInput(fd)
+                        while (reader.submitNext(input, 1)) { }
+                    } else {
+                        val stream = DataInputStream(fd.buffered(65536))
+                        stream.skipNBytes(24)
+                        var offset = 24L
+                        val header = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                        repeat(count) { i ->
+                            stream.readFully(header.array())
+                            val bytes = ByteArray(header.getInt(8))
+                            stream.readFully(bytes)
+                            check(!input.accept(1, 1700000000000000000L + i*1000000L, 105,
+                                bytes.size, bytes, fd.fd, offset + 16))
+                            offset += 16L + bytes.size
+                        }
+                    }
+                }
+                parser.flushInput()
+                val state = queries.health()
+                check(state.getLong("retainedPackets") == 0L && input.activeBytes == 0L)
+                check(input.pendingBytes == file.length() - 24)
+                if (!before) check(state.getLong("skippedBytes") == file.length() - 24 - 16L * count)
+            }
+            if (!before) verifyTotals(parser, count)
+            return elapsed / 1e6
+        }
+    }
+}
+
+private fun trial(file: File, label: String, range: Set<String>, resume: Boolean = false, before: Boolean = false): Long {
     val dir = Files.createTempDirectory(file.parentFile.toPath(), label).toFile()
     NativePcapParser(dir.absolutePath, 0L, 0L).use { parser ->
         DeferredPcapInput(parser, dir).use { input ->
@@ -82,6 +166,7 @@ private fun trial(file: File, label: String, range: Set<String>, resume: Boolean
             check(health.getInt("accessPointCount") == 12) { health }
             check(health.getLong("retainedCaptureBytes") + input.pendingBytes == file.length() - 24)
             println("$label readMs=${scan/1e6} totalMs=${duration/1e6} partial=$partial rows=$initial retainedBytes=${health.getLong("retainedCaptureBytes")} skippedBytes=${input.pendingBytes}")
+            if (!before) verifyTotals(parser)
             if (resume) {
                 val qos = range + "data.8"
                 select(qos)
@@ -91,6 +176,7 @@ private fun trial(file: File, label: String, range: Set<String>, resume: Boolean
                 while (input.activeBytes > first - 128 * (DATA + 16) && System.nanoTime() < deadline) Thread.sleep(1)
                 val stop = measureNanoTime { select(range) }
                 val checkpoint = count()
+                verifyTotals(parser)
                 val left = input.pendingBytes
                 check(checkpoint in (initial+1) until (initial+COUNT*12/20) && input.activeBytes == 0L)
                 Thread.sleep(200)
@@ -104,6 +190,7 @@ private fun trial(file: File, label: String, range: Set<String>, resume: Boolean
                 select(all)
                 check(input.activeBytes == 0L && input.pendingBytes == 0L && count() == COUNT.toLong())
                 check(queries.health().getLong("retainedCaptureBytes") == file.length()-24)
+                verifyTotals(parser)
                 println("resume enabledBytes=$first stopMs=${stop/1e6} pausedRows=$checkpoint finalRows=${count()} duplicate=0")
             }
             return duration
@@ -140,6 +227,7 @@ private fun liveTrial(file: File) {
             }
             parser.flushInput()
             check(queries.health().getLong("retainedPackets") == COUNT/20L)
+            verifyTotals(parser)
             check(input.activeBytes == 0L && input.pendingBytes > MB)
             input.configure(CaptureParserOptions(frameTypes = emptySet()), queries)
             check(input.activeBytes == 0L)
@@ -154,6 +242,7 @@ private fun liveTrial(file: File) {
             }
             check(input.error == null && input.pendingBytes == 0L && samples > 0)
             check(queries.health().getLong("retainedPackets") == COUNT.toLong())
+            verifyTotals(parser)
             println("live intermediateSamples=$samples selectedRows=${COUNT/20} backlog=$bytes finalRows=$COUNT")
             // All synthetic frames are plaintext. Changing this lab network's configuration
             // must leave the current results visible and must never bill these rows as backlog.
@@ -192,6 +281,22 @@ fun main(args: Array<String>) {
     NativePcapParser.load(args[0])
     val file = Files.createTempDirectory("range-test").resolve("sample.pcap").toFile()
     generate(file)
+    if (args.size > 1) {
+        val before = args[1] == "before"
+        val big = File(file.parentFile, "large.pcap")
+        generate(big, COUNT * 3)
+        println("benchmark ${args[1]} bytes=${big.length()}")
+        for (live in listOf(false,true)) {
+            emptyRange(big, live, before, COUNT * 3)
+            val samples = List(7) { emptyRange(big, live, before, COUNT * 3) }
+            println("empty live=$live times=$samples median=${samples.sorted()[3]}")
+        }
+        for (range in listOf(management, all)) {
+            val times = List(3) { trial(file, "trial", range, before = before)/1e6 }
+            println("types=${range.size} median=${times.sorted()[1]}")
+        }
+        return
+    }
     checkBacklog()
     println("file=$file bytes=${file.length()}")
     trial(file, "warmup", management, resume = true)

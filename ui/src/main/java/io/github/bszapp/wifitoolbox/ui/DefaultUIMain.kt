@@ -42,7 +42,6 @@ import io.github.bszapp.wifitoolbox.ui.world.modules.capture.CaptureDetailScreen
 import io.github.bszapp.wifitoolbox.ui.world.modules.capture.CaptureScreen
 import io.github.bszapp.wifitoolbox.ui.world.modules.capture.PcapToolScreen
 import io.github.bszapp.wifitoolbox.ui.world.modules.capture.PcapToolWindow
-import io.github.bszapp.wifitoolbox.ui.world.modules.capture.PcapPasswordScreen
 import io.github.bszapp.wifitoolbox.ui.world.modules.securityAudit.PskSecurityAuditHistoryScreen
 import io.github.bszapp.wifitoolbox.ui.screen.HomeScreen
 import io.github.bszapp.wifitoolbox.ui.world.LocalBeltFocusAllowed
@@ -179,7 +178,6 @@ fun DefaultUI(
                                 val tool = remember(route, pcapWindow) { pcapWindow.tool() }
                                 PcapToolScreen(tool, onBack = { if (navigator.current() == route) popPage() })
                             }
-                            entry<Route.PcapPasswords> { PcapPasswordScreen() }
                             entry<Route.Capture> { route ->
                                 val local = if (route.module == null) remember(route, pcapWindow) { pcapWindow.tool() } else null
                                 CaptureScreen(route.bssid, route.deviceMac, route.module, local = local)

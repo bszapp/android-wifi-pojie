@@ -298,14 +298,23 @@ internal fun MonitorDeviceDetailSheet(
     }
     val totalPacketCount = device.frameGroups.sumOf(MonitorFrameGroupStatistics::packetCount)
     val totalByteCount = device.frameGroups.sumOf(MonitorFrameGroupStatistics::byteCount)
-    val savedConfiguration = remember(savedNetworks, accessPoint.ssid, accessPoint.securityProtocols, device.handshakes.any { it.canValidate }) {
-        findSavedWpaPskConfiguration(accessPoint, savedNetworks, device.handshakes.any { it.canValidate })
+    val hasPskHandshake = device.handshakes.any { it.canValidate || !it.hc22000.isNullOrBlank() }
+    val savedConfiguration = remember(savedNetworks, accessPoint.ssid, accessPoint.securityProtocols, hasPskHandshake) {
+        findSavedWpaPskConfiguration(accessPoint, savedNetworks, hasPskHandshake)
     }
+    val savedHandshakePassword = savedConfiguration
+        ?.preSharedKey
+        ?.removeSurrounding("\"")
+        ?.takeUnless { it == "*" }
+        .orEmpty()
     var handshakeTestTarget by remember(accessPoint.bssid, device.mac) {
         mutableStateOf<MonitorHandshakeRecord?>(null)
     }
     var handshakeTestPassword by remember(accessPoint.bssid, device.mac) {
         mutableStateOf("")
+    }
+    var handshakeTestPasswordEdited by remember(accessPoint.bssid, device.mac) {
+        mutableStateOf(false)
     }
     var handshakeExportTarget by remember(accessPoint.bssid, device.mac) {
         mutableStateOf<MonitorHandshakeRecord?>(null)
@@ -318,11 +327,8 @@ internal fun MonitorDeviceDetailSheet(
             ?: return@LaunchedEffect
         when (action) {
             MonitorHandshakeAction.TEST -> {
-                handshakeTestPassword = savedConfiguration
-                    ?.preSharedKey
-                    ?.removeSurrounding("\"")
-                    ?.takeUnless { it == "*" }
-                    .orEmpty()
+                handshakeTestPassword = savedHandshakePassword
+                handshakeTestPasswordEdited = false
                 handshakeTestTarget = record
             }
             MonitorHandshakeAction.EXPORT -> {
@@ -381,11 +387,8 @@ internal fun MonitorDeviceDetailSheet(
                             allowExport = onExportHandshake != null,
                             details = { record -> HandshakeDetailsCard(accessPoint, device, record) },
                             onTest = { record ->
-                                handshakeTestPassword = savedConfiguration
-                                    ?.preSharedKey
-                                    ?.removeSurrounding("\"")
-                                    ?.takeUnless { it == "*" }
-                                    .orEmpty()
+                                handshakeTestPassword = savedHandshakePassword
+                                handshakeTestPasswordEdited = false
                                 handshakeTestTarget = record
                             },
                             onExport = { record ->
@@ -470,6 +473,16 @@ internal fun MonitorDeviceDetailSheet(
     val activeHandshakeTestTarget = handshakeTestTarget?.let { selected ->
         device.handshakes.firstOrNull { it.id == selected.id } ?: selected
     }
+    LaunchedEffect(activeHandshakeTestTarget?.id, savedHandshakePassword) {
+        if (
+            activeHandshakeTestTarget != null &&
+            !handshakeTestPasswordEdited &&
+            handshakeTestPassword.isEmpty() &&
+            savedHandshakePassword.isNotEmpty()
+        ) {
+            handshakeTestPassword = savedHandshakePassword
+        }
+    }
     val handshakeTestMaxHeight = minOf(
         520.dp,
         LocalWindowInfo.current.containerDpSize.height * 0.72f,
@@ -481,6 +494,7 @@ internal fun MonitorDeviceDetailSheet(
         onDismissRequest = {
             handshakeTestTarget = null
             handshakeTestPassword = ""
+            handshakeTestPasswordEdited = false
             if (initialHandshakeAction != null) onInitialActionFinished()
         },
         content = {
@@ -514,6 +528,7 @@ internal fun MonitorDeviceDetailSheet(
                                 onRun = {
                                     handshakeTestTarget = null
                                     handshakeTestPassword = ""
+                                    handshakeTestPasswordEdited = false
                                     if (initialHandshakeAction != null) onInitialActionFinished()
                                     onDismiss()
                                     navigator.push(Route.HashcatRun(entry.value))
@@ -532,7 +547,10 @@ internal fun MonitorDeviceDetailSheet(
                         }
                         TextField(
                             value = handshakeTestPassword,
-                            onValueChange = { handshakeTestPassword = it },
+                            onValueChange = {
+                                handshakeTestPasswordEdited = true
+                                handshakeTestPassword = it
+                            },
                             modifier = Modifier.fillMaxWidth(),
                             label = "密码",
                             maxLines = 1,
@@ -542,6 +560,7 @@ internal fun MonitorDeviceDetailSheet(
                             onClick = {
                                 handshakeTestTarget = null
                                 handshakeTestPassword = ""
+                                handshakeTestPasswordEdited = false
                                 if (initialHandshakeAction != null) onInitialActionFinished()
                             },
                             modifier = Modifier.fillMaxWidth(),
@@ -878,6 +897,19 @@ private fun HandshakeRecordsCard(
     }
 }
 
+internal fun decodeWifiConfigSsidBytes(raw: String?): ByteArray {
+    val value = raw.orEmpty()
+    return if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+        value.removeSurrounding("\"").toByteArray(Charsets.UTF_8)
+    } else if (value.isNotEmpty() && value.length % 2 == 0) {
+        runCatching {
+            ByteArray(value.length / 2) { value.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        }.getOrElse { value.toByteArray(Charsets.UTF_8) }
+    } else {
+        value.toByteArray(Charsets.UTF_8)
+    }
+}
+
 private fun findSavedWpaPskConfiguration(
     accessPoint: MonitorAccessPoint,
     savedNetworks: List<WifiConfiguration>,
@@ -890,13 +922,14 @@ private fun findSavedWpaPskConfiguration(
     ) {
         return null
     }
+    val ssidBytes = ssid.toByteArray(Charsets.UTF_8)
     return savedNetworks.firstOrNull { configuration ->
-        val savedSsid = configuration.SSID?.removeSurrounding("\"")
         val password = configuration.preSharedKey?.removeSurrounding("\"")
         val isWpaPsk =
             configuration.allowedKeyManagement.get(WifiConfiguration.KeyMgmt.WPA_PSK) ||
                 configuration.allowedKeyManagement.get(WifiConfiguration.KeyMgmt.WPA2_PSK)
-        savedSsid == ssid && isWpaPsk && !password.isNullOrBlank() && password != "*"
+        isWpaPsk && !password.isNullOrBlank() && password != "*" &&
+            decodeWifiConfigSsidBytes(configuration.SSID).contentEquals(ssidBytes)
     }
 }
 

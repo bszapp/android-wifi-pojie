@@ -80,17 +80,22 @@ jobs:
 
           sha = os.environ["GITHUB_SHA"]
           log = subprocess.check_output(
-              ["git", "log", "--since=3 days ago", "--pretty=format:%H%x00%B%x1e"],
+              ["git", "log", "--since=3 days ago", "-z", "--pretty=format:%H%n%B"],
               text=True,
+              errors="replace",
           )
-          entries = [entry for entry in log.split("\x1e") if entry.strip()]
+          entries = [entry for entry in log.split("\0") if entry.strip()]
 
           lines = [f"Auto build from `{sha}`", "", "## Recent"]
           if entries:
               for entry in entries:
-                  commit_hash, message = entry.split("\x00", 1)
+                  commit_hash, _, message = entry.partition("\n")
+                  commit_hash = commit_hash.strip()
                   message = " ".join(message.replace("\r", " ").replace("\n", " ").split()).strip()
-                  lines.append(f"- `{commit_hash}` {message}")
+                  if message:
+                      lines.append(f"- {commit_hash} {message}")
+                  else:
+                      lines.append(f"- {commit_hash}")
           else:
               lines.append("- (no commits in last 3 days)")
 

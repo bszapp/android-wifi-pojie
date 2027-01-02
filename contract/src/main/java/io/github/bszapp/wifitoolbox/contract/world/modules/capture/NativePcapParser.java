@@ -1,11 +1,40 @@
 package io.github.bszapp.wifitoolbox.contract.world.modules.capture;
 
+import java.util.function.Consumer;
+import java.io.FileDescriptor;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public final class NativePcapParser implements AutoCloseable {
     private static boolean loaded;
     private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock(true);
     private long handle;
+    private boolean subscribed;
+
+    /** The native event loop parks until mutation or deadline. Consumers only enqueue updates. */
+    public synchronized void subscribe(Consumer<String> consumer, Consumer<Throwable> failure) {
+        requireOpen();
+        if (subscribed) throw new IllegalStateException("Already subscribed");
+        subscribed = true;
+        Thread bridge = new Thread(() -> {
+            lifecycle.readLock().lock();
+            try {
+                if (handle != 0) listen(handle, consumer);
+            } catch (Throwable error) {
+                failure.accept(error);
+            } finally {
+                lifecycle.readLock().unlock();
+            }
+        }, "pcap-events");
+        bridge.setDaemon(true);
+        bridge.start();
+    }
+
+    public boolean offer(String type, long source, long timestamp, int link, int original, byte[] bytes,
+                         int size, FileDescriptor file, long offset, boolean defer) {
+        lifecycle.readLock().lock();
+        try { return offerFrame(requireOpen(), type, source, timestamp, link, original, bytes, size, file, offset, defer); }
+        finally { lifecycle.readLock().unlock(); }
+    }
 
     public static synchronized void load(String absolutePath) {
         if (loaded) return;
@@ -102,7 +131,9 @@ public final class NativePcapParser implements AutoCloseable {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
+        if (handle == 0) return;
+        if (subscribed) queryJson("{\"op\":\"stopEvents\"}");
         lifecycle.writeLock().lock();
         try {
             if (handle == 0) return;
@@ -119,6 +150,9 @@ public final class NativePcapParser implements AutoCloseable {
         return handle;
     }
 
+    private static native void listen(long handle, Consumer<String> consumer);
+    private static native boolean offerFrame(long handle, String type, long source, long timestamp, int link,
+        int original, byte[] bytes, int size, FileDescriptor file, long offset, boolean defer);
     private static native long open(String directory, long disk, long memory);
     private static native void packet(long handle, long source, long timestamp, int link, int original, byte[] bytes);
     private static native void importPcap(long handle, long source, String path);
