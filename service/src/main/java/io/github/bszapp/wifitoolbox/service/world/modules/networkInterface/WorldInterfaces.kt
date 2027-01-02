@@ -30,10 +30,11 @@ internal class WorldInterfaces(private val terminals: TerminalManager) {
                 val target = mode(edit.value)
                 if (item.mode == target) return
                 val switch = "iw dev '$name' set type $target"
+                val fallback = deviceLevelSwitch(name, target, item.up)
                 when (item.up) {
-                    true -> execute("ip link set dev '$name' down || exit $?; $switch; result=$?; " +
-                        "ip link set dev '$name' up || exit $?; exit \$result")
-                    false -> execute("exec $switch")
+                    true -> execute(fallback + "ip link set dev '$name' down || exit $?; $switch; result=$?; " +
+                        "ip link set dev '$name' up || exit $?; exit \$result", timeoutSeconds = 90)
+                    false -> execute(fallback + "exec $switch", timeoutSeconds = 90)
                     null -> error("无法读取网卡开关状态")
                 }
             }
@@ -59,21 +60,62 @@ internal class WorldInterfaces(private val terminals: TerminalManager) {
             }
             InterfaceModeAction -> {
                 val mode = mode(value)
-                "exec iw dev '$name' set type $mode"
+                deviceLevelSwitch(name, mode, null) + "exec iw dev '$name' set type $mode"
             }
             else -> error("未知的网卡操作")
         }
         execute(command, onLog)
     }
 
-    private fun execute(command: String, onLog: (String) -> Unit = {}) {
+    /**
+     * qcacld 驱动（如 WCN6750）拒绝接口级 iw dev set type，
+     * 只能通过 con_mode 模块参数整卡切换。存在可写 con_mode 时走设备级流程并 exit 0，
+     * 否则输出空串，调用方继续原来的 iw set type 命令。
+     */
+    private fun deviceLevelSwitch(name: String, target: String, up: Boolean?): String {
+        if (name != "wlan0") return ""
+        val linkState = if (up == false) "down" else "up"
+        val detect = """con_mode=""
+for candidate in /sys/module/qca_cld3_qca6750/parameters/con_mode /sys/module/wlan/parameters/con_mode /sys/module/*/parameters/con_mode; do
+    if [ -w "${'$'}candidate" ]; then con_mode="${'$'}candidate"; break; fi
+done
+"""
+        return if (target == "monitor") detect + """if [ -n "${'$'}con_mode" ]; then
+    svc wifi disable
+    i=0
+    while [ ${'$'}i -lt 20 ]; do
+        if cmd wifi status 2>/dev/null | grep -q "Wifi is disabled"; then break; fi
+        sleep 0.5
+        i=${'$'}((i + 1))
+    done
+    sleep 2
+    printf '4\n' > "${'$'}con_mode" || exit 1
+    i=0
+    while [ ${'$'}i -lt 20 ]; do
+        if iw dev "$name" info 2>/dev/null | grep -q "type monitor"; then break; fi
+        sleep 0.5
+        i=${'$'}((i + 1))
+    done
+    iw dev "$name" info 2>/dev/null | grep -q "type monitor" || { echo "wlan0 did not enter monitor mode" >&2; exit 1; }
+    ip link set "$name" $linkState || exit 1
+    exit 0
+fi
+""" else detect + """if [ -n "${'$'}con_mode" ]; then
+    ${NetworkInterfaceModeCommands.MONITOR_EXIT_COMMAND}
+    ip link set "$name" $linkState || exit 1
+    exit 0
+fi
+"""
+    }
+
+    private fun execute(command: String, onLog: (String) -> Unit = {}, timeoutSeconds: Long = 15) {
         val exited = CompletableFuture<Int>()
         val id = terminals.createChrootTerminal(
             onOutputLines = { _, lines -> lines.forEach(onLog) },
             onExit = { _, code -> exited.complete(code) })
         try {
             terminals.writeInput(id, command)
-            check(exited.get(15, TimeUnit.SECONDS) == 0) { "驱动未接受操作，终端$id" }
+            check(exited.get(timeoutSeconds, TimeUnit.SECONDS) == 0) { "网卡操作未完成（退出码非 0 或超时），终端$id" }
         } finally {
             if (!exited.isDone) terminals.stopTerminalAndAwait(id, "网卡操作结束")
         }

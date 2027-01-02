@@ -78,8 +78,8 @@ internal class NetworkInterfaceModeCommands(
         if (terminal != null) terminals.stopTerminalAndAwait(terminal, "服务结束网卡模式命令")
     }
 
-    private companion object {
-        const val MONITOR_EXIT_COMMAND = """con_mode=""
+    companion object {
+        internal const val MONITOR_EXIT_COMMAND = """con_mode=""
 for candidate in /sys/module/qca_cld3_qca6750/parameters/con_mode /sys/module/wlan/parameters/con_mode /sys/module/*/parameters/con_mode; do
     if [ -w "${'$'}candidate" ]; then con_mode="${'$'}candidate"; break; fi
 done
