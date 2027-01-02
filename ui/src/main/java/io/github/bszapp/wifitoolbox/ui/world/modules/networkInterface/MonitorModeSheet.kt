@@ -49,6 +49,46 @@ import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 /** 精确匹配使用设备代号，处理器条件只用于未经验证设备的推荐。 */
 private val MONITOR_COMMAND_PRESETS = listOf(
     MonitorCommandPreset(
+        id = "qualcomm_qca_cld3",
+        title = "高通 qca_cld3",
+        testedDevices = listOf(MonitorTestedDevice("OP5CFBL1", "一加 Ace 3V")),
+        // OPPO/一加高通机型（sm6225~sm8850）经官方源码确认均使用 qcacld con_mode 模块参数。
+        processorPattern = Regex(
+            "sm6225|sm6375|sm7325|sm7550|sm7635|sm7675|sm7750|sm8150|sm8250|sm8350|" +
+                "sm8450|sm8475|sm8550|sm8650|sm8735|sm8750|sm8850|qca6750|qca_cld3",
+            RegexOption.IGNORE_CASE,
+        ),
+        command = """set -e
+con_mode=""
+for candidate in /sys/module/qca_cld3_qca6750/parameters/con_mode /sys/module/wlan/parameters/con_mode /sys/module/*/parameters/con_mode; do
+    if [ -w "${'$'}candidate" ]; then con_mode="${'$'}candidate"; break; fi
+done
+if [ -z "${'$'}con_mode" ]; then echo "con_mode not found" >&2; exit 1; fi
+echo "con_mode: ${'$'}con_mode"
+svc wifi disable
+i=0
+while [ ${'$'}i -lt 20 ]; do
+    if cmd wifi status 2>/dev/null | grep -q "Wifi is disabled"; then break; fi
+    sleep 1
+    i=${'$'}((i + 1))
+done
+sleep 2
+printf '4\n' > "${'$'}con_mode"
+i=0
+while [ ${'$'}i -lt 20 ]; do
+    if iw dev wlan0 info 2>/dev/null | grep -q "type monitor"; then break; fi
+    sleep 1
+    i=${'$'}((i + 1))
+done
+if ! iw dev wlan0 info 2>/dev/null | grep -q "type monitor"; then
+    echo "wlan0 did not enter monitor mode" >&2
+    exit 1
+fi
+ip link set wlan0 up
+echo "monitor mode ready: ${'$'}con_mode=4"
+""",
+    ),
+    MonitorCommandPreset(
         id = "general",
         title = "一般命令",
         testedDevices = listOf(MonitorTestedDevice("pearl", "Redmi Note 12T Pro")),
@@ -81,7 +121,12 @@ fi
 if ip link show p2p0 >/dev/null 2>&1; then
     ip link set p2p0 down
 fi
-printf '4\n' > /sys/module/wlan/parameters/con_mode
+con_mode=""
+for candidate in /sys/module/wlan/parameters/con_mode /sys/module/*/parameters/con_mode; do
+    if [ -w "${'$'}candidate" ]; then con_mode="${'$'}candidate"; break; fi
+done
+if [ -z "${'$'}con_mode" ]; then echo "con_mode not found" >&2; exit 1; fi
+printf '4\n' > "${'$'}con_mode"
 ip link set wlan0 up""",
     ),
     MonitorCommandPreset(
