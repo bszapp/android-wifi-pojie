@@ -21,6 +21,7 @@ internal class CardManagerController(
     internal data class MonitorState(
         val channels: List<io.github.bszapp.wifitoolbox.contract.world.flow.MonitorChannel>,
         val channel: MonitorChannelSetting?,
+        val interfaceName: String? = null,
     )
 
     private data class ManagedSession(
@@ -343,7 +344,7 @@ internal class CardManagerController(
         val session = requireNotNull(monitorSessions[id]) { "网卡控制器尚未进入monitor配方" }
         try {
             val state = session.source.state()
-            MonitorState(state.channels, state.channel)
+            MonitorState(state.channels, state.channel, state.interfaceName)
         } catch (failure: Throwable) {
             if (!session.source.isRunning() || invalidatesControllerSession(failure)) {
                 disposeMonitor(id)
@@ -396,4 +397,3 @@ internal class CardManagerController(
         }
     }
 }
-

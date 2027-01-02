@@ -27,8 +27,7 @@ internal class CardMonitorBackend(
         managers.setMonitorFrequency(manager(endpoint), frequency, layout)
 
     override fun state(endpoint: Long): MonitorState = managers.monitorState(manager(endpoint)).let {
-        MonitorState(it.channels, it.channel)
+        MonitorState(it.channels, it.channel, it.interfaceName)
     }
 
 }
-

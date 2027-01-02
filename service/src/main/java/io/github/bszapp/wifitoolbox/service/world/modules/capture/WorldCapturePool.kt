@@ -429,6 +429,10 @@ internal class WorldCapturePool(
         scheduleChannels()
     }
 
+    fun disableHopping(inputSourceId: String) = synchronized(lock) {
+        sessions[module to inputSourceId]?.control?.setHopping(false)
+    }
+
     fun setFrequency(label: String, frequency: Int) = synchronized(lock) {
         selectedControl(label).setFixedFrequency(frequency)
         scheduleChannels()

@@ -65,6 +65,7 @@ internal data class MonitorChannelSetting(
 internal data class MonitorState(
     val channels: List<MonitorChannel>,
     val channel: MonitorChannelSetting?,
+    val interfaceName: String? = null,
 )
 
 internal data class PcapRecord(

@@ -238,4 +238,32 @@ internal class CaptureClient(
             }
         }
     }
+
+    suspend fun deauthState(): CaptureDeauthState = withContext(Dispatchers.IO) {
+        PagedDataTransport.decode(
+            controller.transact(module, CaptureReadDeauthState()),
+            CaptureDeauthState::class.java,
+        )
+    }
+
+    suspend fun monitorInputs(): List<CaptureMonitorInputState> = withContext(Dispatchers.IO) {
+        PagedDataTransport.decode(
+            controller.transact(module, CaptureReadMonitorInputs()),
+            CaptureMonitorInputs::class.java,
+        ).values
+    }
+
+    suspend fun startDeauth(request: CaptureDeauthRequest): Boolean = withContext(Dispatchers.IO) {
+        PagedDataTransport.decode(
+            controller.transact(module, CaptureStartDeauth(request)),
+            CaptureBoolean::class.java,
+        ).value
+    }
+
+    suspend fun stopDeauth(): Boolean = withContext(Dispatchers.IO) {
+        PagedDataTransport.decode(
+            controller.transact(module, CaptureStopDeauth()),
+            CaptureBoolean::class.java,
+        ).value
+    }
 }
