@@ -37,6 +37,7 @@ internal class WorldMonitorSource(
         val channels: List<MonitorChannel>,
         val channel: MonitorChannelSetting?,
         val receiving: Boolean,
+        val interfaceName: String? = null,
     )
 
     private data class Session(
@@ -92,7 +93,7 @@ internal class WorldMonitorSource(
         }
     }
 
-    fun state(): State = synchronized(lock) { State(channels, channel, receiving) }
+    fun state(): State = synchronized(lock) { State(channels, channel, receiving, interfaceName) }
 
     fun isRunning(): Boolean = synchronized(lock) {
         val current = session

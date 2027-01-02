@@ -90,3 +90,20 @@ data class CaptureExportRecord(
 
 @Parcelize
 data class CaptureLong(val value: Long) : Parcelable
+
+@Parcelize
+data class CaptureBoolean(val value: Boolean) : Parcelable
+
+@Parcelize
+class CaptureReadDeauthState : Parcelable
+
+@Parcelize
+class CaptureReadMonitorInputs : Parcelable
+
+@Parcelize
+data class CaptureStartDeauth(
+    val request: CaptureDeauthRequest,
+) : Parcelable
+
+@Parcelize
+class CaptureStopDeauth : Parcelable

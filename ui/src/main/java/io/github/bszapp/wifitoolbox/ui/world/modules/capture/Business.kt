@@ -255,6 +255,7 @@ internal fun WorldCapturePanel(
     var detail by remember { mutableStateOf<MergedWifiGroup?>(null) }
     var detailOpen by remember { mutableStateOf(false) }
     var disconnections by remember { mutableStateOf(false) }
+    var showInjection by rememberSaveable { mutableStateOf(false) }
     var detailPoints by remember(module.id) { mutableStateOf(emptyList<io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorAccessPoint>()) }
     var disconnectionRecords by remember(module.id) { mutableStateOf(emptyList<io.github.bszapp.wifitoolbox.contract.world.modules.capture.MonitorDisconnectionRecord>()) }
     val latestCapture by androidx.compose.runtime.rememberUpdatedState(capture)
@@ -319,6 +320,7 @@ internal fun WorldCapturePanel(
         }
     }
     WorldFeatureLayout(module.title(), bottom, navigation, actions = {
+        WorldToolbarButton(ListToolbarAction.DEAUTH, true) { showInjection = true }
         WorldToolbarButton(ListToolbarAction.CAPTURE, current != null) {
             navigator.push(Route.Capture(module = module.id))
         }
@@ -438,6 +440,14 @@ internal fun WorldCapturePanel(
     MonitorCaptureClearSheet(current?.clearProgress) { id ->
         commands.run { controller.action(module.id, io.github.bszapp.wifitoolbox.contract.world.modules.capture.InterruptClearAction, id.toString()) }
     }
+    MonitorInjectionSheet(
+        show = showInjection,
+        onDismiss = { showInjection = false },
+        client = client,
+        scanResults = current?.networks.orEmpty(),
+        accessPoints = accessPoints,
+        communicationSession = current?.communicationSession ?: 0L,
+    )
     frequencySource?.let { source ->
         val scanRows = remember(current?.networks) { current?.networks.orEmpty().map(WorldNetwork::asScanResult) }
         MonitorCaptureSheet(

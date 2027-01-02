@@ -288,7 +288,8 @@ internal class WorldFlowBackends : AutoCloseable {
             override suspend fun setChannel(value: MonitorChannelSetting): FlowCommandResult = runCatching {
                 ensureValid()
                 val applied = backend.setFrequency(endpoint, value.primaryMhz, value)
-                mutableState.value = MonitorState(backend.state(endpoint).channels, applied)
+                val current = backend.state(endpoint)
+                mutableState.value = MonitorState(current.channels, applied, current.interfaceName)
             }.fold({ FlowCommandResult(true, null) }, { FlowCommandResult(false, it.message) })
 
             private fun ensureValid() {

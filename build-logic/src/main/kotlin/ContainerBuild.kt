@@ -42,7 +42,7 @@ abstract class StageTerminalLibTask : DefaultTask() {
         target.mkdirs()
 
         source.walkTopDown()
-            .filter { it.isFile && it.name in setOf("libterminal.so", "libhashcat.so", "libpcapparser.so") }
+            .filter { it.isFile && it.name in setOf("libterminal.so", "libhashcat.so", "libpcapparser.so", "libaireplay.so") }
             .forEach { file ->
                 val destination = target.resolve(file.relativeTo(source))
                 destination.parentFile.mkdirs()
@@ -244,23 +244,30 @@ fun Project.configureContainerBuild() {
           -DANDROID_STL=c++_static \
           -DAPP_GENERATED_JNI_DIR="${'$'}WORK_DIR/out"
         "${'$'}CMAKE_BIN" --build ./build/native --target terminal hashcat pcapparser
+        AIREPLAY_OUTPUT="${'$'}WORK_DIR/out/arm64-v8a/libaireplay.so" \
+          AIREPLAY_WORK_DIR="${'$'}WORK_DIR/build/aireplay-ng" \
+          ANDROID_NDK_DIR="${'$'}NDK_DIR" \
+          JOBS="${'$'}(nproc)" \
+          sh ./app/src/main/cpp/aireplay-ng/build-aireplay.sh
         mkdir -p "${'$'}OUTPUT_DIR/arm64-v8a"
-        find "${'$'}OUTPUT_DIR" -type f -name '*.so' ! -name 'libterminal.so' ! -name 'libhashcat.so' ! -name 'libpcapparser.so' -delete
+        find "${'$'}OUTPUT_DIR" -type f -name '*.so' ! -name 'libterminal.so' ! -name 'libhashcat.so' ! -name 'libpcapparser.so' ! -name 'libaireplay.so' -delete
         install -m 755 ./out/arm64-v8a/libterminal.so "${'$'}OUTPUT_DIR/arm64-v8a/libterminal.so"
         install -m 755 ./out/arm64-v8a/libhashcat.so "${'$'}OUTPUT_DIR/arm64-v8a/libhashcat.so"
         install -m 755 ./out/arm64-v8a/libpcapparser.so "${'$'}OUTPUT_DIR/arm64-v8a/libpcapparser.so"
+        install -m 755 ./out/arm64-v8a/libaireplay.so "${'$'}OUTPUT_DIR/arm64-v8a/libaireplay.so"
     """.trimIndent()
 
     val buildTerminal = tasks.register<Exec>("buildTerminal") {
         group = "build"
         description =
-            "Builds libterminal.so, libhashcat.so and the executable JNI libpcapparser.so with the Linux Android NDK."
+            "Builds libterminal.so, libhashcat.so, libpcapparser.so and libaireplay.so with the Linux Android NDK."
         dependsOn(buildRootfs)
         inputs.files(rootProject.fileTree("app/src/main/cpp"))
         inputs.file(rootProject.file("rftoolbuilder/downloads.sh"))
         outputs.file(generatedJniDir.map { it.file("arm64-v8a/libterminal.so") })
         outputs.file(generatedJniDir.map { it.file("arm64-v8a/libhashcat.so") })
         outputs.file(generatedJniDir.map { it.file("arm64-v8a/libpcapparser.so") })
+        outputs.file(generatedJniDir.map { it.file("arm64-v8a/libaireplay.so") })
 
         if (isWindowsHost) {
             commandLine(

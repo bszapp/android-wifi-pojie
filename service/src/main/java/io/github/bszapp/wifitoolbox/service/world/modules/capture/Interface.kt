@@ -38,17 +38,39 @@ private class CaptureRuntime(
         host::notifyChanged,
     )
 
+    private val deauth = WorldCaptureDeauth(
+        flows = host.flows,
+        executable = {
+            val nativeDirectory = requireNotNull(host.terminalManager().trustedApplication().nativeLibraryDir) {
+                "系统安装记录缺少原生库目录"
+            }
+            java.io.File(nativeDirectory, "libaireplay.so")
+        },
+        portId = CaptureInputPort.id,
+        onPrepareChannel = captures::disableHopping,
+        onChanged = host::notifyChanged,
+    )
+
     override fun capturePool(): WorldCapturePool = captures
     override fun start() = captures.start()
     override fun refresh() = captures.refresh()
     override fun detachInvalid() = captures.refresh()
-    override fun setContainerAvailable(available: Boolean) = captures.setContainerAvailable(available)
-    override fun activitySummary(): String? = captures.activitySummary()
+    override fun setContainerAvailable(available: Boolean) {
+        if (!available) deauth.stop()
+        captures.setContainerAvailable(available)
+    }
+    override fun activitySummary(): String? = listOfNotNull(
+        captures.activitySummary(),
+        deauth.state().takeIf { it.running }?.let { "监听模式（$module）无线注入执行中" },
+    ).joinToString("，").ifEmpty { null }
     override fun close() {
+        deauth.close()
         captures.close()
     }
 
-    override fun removed() = Unit
+    override fun removed() {
+        deauth.stop()
+    }
 
     override fun actionLabel(action: WorldAction): String? = when (action) {
         RecordAction -> "开始录制"
@@ -142,6 +164,16 @@ private class CaptureRuntime(
                 request.handshake,
                 request.disconnection,
                 request.subtypes.toTypedArray(),
+            )
+            is CaptureReadDeauthState -> PagedDataTransport.encode(deauth.state())
+            is CaptureReadMonitorInputs -> PagedDataTransport.encode(
+                CaptureMonitorInputs(deauth.monitorInputs()),
+            )
+            is CaptureStartDeauth -> PagedDataTransport.encode(
+                CaptureBoolean(deauth.start(request.request)),
+            )
+            is CaptureStopDeauth -> PagedDataTransport.encode(
+                CaptureBoolean(deauth.stop()),
             )
             else -> null
         }

@@ -1,6 +1,7 @@
 package io.github.bszapp.wifitoolbox.ui.world
 
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
@@ -20,6 +21,7 @@ import top.yukonga.miuix.kmp.icon.extended.Refresh
 
 internal enum class ListToolbarAction(val description: String, val icon: ImageVector) {
     HISTORY("检测历史", Icons.Rounded.History),
+    DEAUTH("无线注入", Icons.Rounded.Bolt),
     QR("扫码连接网络", Icons.Rounded.QrCodeScanner),
     PBC("WPS-PBC", Icons.Rounded.WifiProtectedSetup),
     MORE("更多", Icons.Rounded.MoreVert),
