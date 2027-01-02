@@ -52,7 +52,12 @@ private val MONITOR_COMMAND_PRESETS = listOf(
         id = "qualcomm_qca_cld3",
         title = "高通 qca_cld3",
         testedDevices = listOf(MonitorTestedDevice("OP5CFBL1", "一加 Ace 3V")),
-        processorPattern = Regex("sm7675|qca6750|qca_cld3", RegexOption.IGNORE_CASE),
+        // OPPO/一加高通机型（sm6225~sm8850）经官方源码确认均使用 qcacld con_mode 模块参数。
+        processorPattern = Regex(
+            "sm6225|sm6375|sm7325|sm7550|sm7635|sm7675|sm7750|sm8150|sm8250|sm8350|" +
+                "sm8450|sm8475|sm8550|sm8650|sm8735|sm8750|sm8850|qca6750|qca_cld3",
+            RegexOption.IGNORE_CASE,
+        ),
         command = """set -e
 con_mode=""
 for candidate in /sys/module/qca_cld3_qca6750/parameters/con_mode /sys/module/wlan/parameters/con_mode /sys/module/*/parameters/con_mode; do
